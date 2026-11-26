@@ -1,0 +1,118 @@
+# 数据模型
+
+> MongoDB 8.x。两个库、零跨库引用，一致性由应用层保证。
+
+## 1. 库与集合总览
+
+| 库 | 集合 | 作用 |
+|---|---|---|
+| `im_server` | `users` | 账号与凭据 |
+| | `friendships` | 好友关系（**双向各一条**） |
+| | `friend_requests` | 好友申请与处理状态 |
+| | `online_sessions` | 在线目录（内存为主，落库仅用于重启恢复） |
+| `im_client` | `messages` | 聊天消息 |
+| | `conversations` | 会话摘要（列表页直接读它，不扫 `messages`） |
+| | `settings` | 客户端配置 |
+| | `file_cache` | 文件传输索引 |
+
+**为什么好友关系存两条**：单边删除/拉黑、备注名各自独立。代价是插入时写两条，需在服务端用一次批量写入保证。
+
+## 2. `im_server`
+
+### 2.1 `users`
+
+| 字段 | 类型 | 必填 | 约束 | 说明 |
+|---|---|---|---|---|
+| `_id` | ObjectId | 是 | 主键 | — |
+| `username` | string | 是 | 唯一，3–20 位 `[a-zA-Z0-9_]` | 登录名 |
+| `passwordHash` | string | 是 | — | `pbkdf2$<iter>$<salt_b64>$<hash_b64>` |
+| `nickname` | string | 是 | 1–24 字符 | 显示名 |
+| `avatar` | string | 否 | — | 内置头像 id（`a1`…`a12`）或 `f:<fileId>` |
+| `signature` | string | 否 | ≤ 60 字符 | 个性签名 |
+| `createdAt` | Date | 是 | — | — |
+| `lastLoginAt` | Date | 否 | — | — |
+
+索引：`{username: 1}` unique。
+
+### 2.2 `friendships`
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `_id` | ObjectId | 是 | — |
+| `userId` | string | 是 | 归属方 |
+| `friendId` | string | 是 | 对方 |
+| `remark` | string | 否 | 备注名 |
+| `createdAt` | Date | 是 | — |
+
+索引：`{userId: 1, friendId: 1}` unique。
+
+### 2.3 `friend_requests`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `fromUserId` / `toUserId` | string | 方向 |
+| `message` | string | 验证消息，≤ 100 字符 |
+| `status` | string | `pending` / `accepted` / `rejected` |
+| `createdAt` / `handledAt` | Date | — |
+
+索引：`{toUserId: 1, status: 1}`；`{fromUserId: 1, toUserId: 1, status: 1}`（防重复申请）。
+
+### 2.4 `online_sessions`
+
+`{userId, ip, port, loginAt, lastSeen}`，`{userId: 1}` unique。
+服务端以内存 `HashMap` 为运行时真源，此集合只在启动时用于恢复（重启后 IP 可能已变，实际用途是审计与调试）。
+
+## 3. `im_client`
+
+### 3.1 `messages`
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `_id` | ObjectId | 是 | — |
+| `ownerId` | string | 是 | 本机当前账号，支持同机多账号 |
+| `convId` | string | 是 | 对方 `userId`（会话标识） |
+| `msgId` | string | 是 | UUID v4，幂等键 |
+| `direction` | string | 是 | `out` / `in` |
+| `type` | string | 是 | `text` / `file` / `image` |
+| `content` | string | 否 | 文本内容（`type=text` 必填） |
+| `fileMeta` | object | 否 | `{name, size, sha256, localPath}` |
+| `ts` | Date | 是 | 消息时间（毫秒精度） |
+| `status` | string | 是 | `sending` / `sent` / `delivered` / `failed` / `read` |
+| `deleted` | bool | 是 | 软删除，默认 `false` |
+
+索引：
+- `{ownerId: 1, msgId: 1}` unique（去重）
+- `{ownerId: 1, convId: 1, ts: -1}`（分页拉历史）
+
+> `convId` 存对方 `userId` 而非"两个 userId 拼的字符串"：单账号视角下天然唯一，且便于按人查。
+
+### 3.2 `conversations`
+
+`{ownerId, peerId, lastMsgAt, lastPreview, unread, pinned}`，索引 `{ownerId: 1, peerId: 1}` unique。
+`lastPreview` 冗余最后一条消息摘要（文件类型存 `[文件] name`），避免列表页扫 `messages`。
+
+### 3.3 `settings`
+
+`{ownerId, theme: 'dark'|'light', fontSize: 12..20, wallpaper, soundOn: bool, sendKey: 'Enter'|'Ctrl+Enter'}`，
+`{ownerId: 1}` unique。
+
+### 3.4 `file_cache`
+
+`{ownerId, fileId, name, size, sha256, localPath, direction, ts}`，索引 `{ownerId: 1, fileId: 1}` unique。
+`localPath` 指向 `%LOCALAPPDATA%\PeerLinkData\files\<sha256前缀>\<原文件名>`，同名文件靠 `sha256` 目录隔离。
+
+## 4. 一致性约定
+
+| 场景 | 约定 |
+|---|---|
+| 发消息 | 先落库（`status=sending`）→ 发帧 → 收 `ACK` 改 `delivered`；超时 10s 改 `failed` 并允许重发 |
+| 收消息 | 按 `(ownerId, msgId)` 去重 → 落库 → 更新 `conversations` 摘要 → 回 `ACK` |
+| 加好友通过 | 服务端在一个 `bulk_write` 里写两条 `friendships` + 更新申请状态 |
+| 未读数 | 收到消息时 `unread += 1`，进入会话时清零（不做"已读回执"以外的同步） |
+| 删除会话 | 只删 `conversations` 与本地 `messages` 的 `deleted=true`，不通知对方 |
+
+## 5. 密码处理
+
+1. 客户端用 `PBKDF2-HMAC-SHA256`（迭代 10 000 次、16 字节随机盐）派生 `passwordHash` 后传输 —— 明文口令不出本机。
+2. 服务端对收到的 `passwordHash` **再做一次**同算法哈希后落库 —— 即使数据库泄露也无法直接重放登录。
+3. 日志中禁止出现任何 `passwordHash` / `token` 原文。
