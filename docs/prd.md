@@ -373,7 +373,7 @@ PeerLine 把服务器降级为信令节点，它只回答两个问题：
 | `docs/architecture.md` | 新增 §9 | 传输加密与证书来源、校验方式 | 已同步 |
 | `docs/decisions.md` | 末尾追加 | ADR-008 全链路 TLS；离线排队改记 ADR-009 | TLS 已加；ADR-009 待 M3 前 |
 | `docs/data-model.md` | §3.1 `messages.status` | 增加 `queued`，表示已入本地待发队列 | 待 M3 前改 |
-| `docs/tasks/M0.md` | T0.4、T0.6 | 验收脚本为明文 TCP，接 TLS 后需改写 | 待你确认后改 |
+| `docs/tasks/M0.md` | T0.1–T0.10 | 重写为 TLS 版：新增证书身份（T0.4）与 TLS 封装（T0.5），T0.6/T0.8 验收改为 TLS 探针与指纹比对 | 已同步 |
 | `docs/protocol.md` | §4 `TEXT(21)` / `FILE_OFFER(30)`，新增 §8 | 增加 `burn`/`revealSec`/`aesKey`/`iv` 字段与焚毁状态机 | 已同步 |
 | `docs/data-model.md` | §3.1 `messages` | 增加 `burn`/`burnedAt`/`revealSec`/`enc`，`status` 增加 `burned` | 已同步 |
 | `docs/decisions.md` | 末尾追加 ADR-010 | 记录"闪照是交互保护，不是安全功能"的边界 | 已同步 |
