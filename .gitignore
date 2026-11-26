@@ -1,0 +1,39 @@
+# ---- Rust / Tauri ----
+target/
+**/target/
+*.pdb
+*.dSYM/
+
+# ---- Node / Vite ----
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+
+# ---- 本地运行时数据 ----
+data/
+logs/
+*.log
+.env
+.env.*
+!.env.example
+*.local
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 工具与缓存 ----
+.workbuddy/
+__pycache__/
+*.pyc
+
+# ---- 课程原始材料与含个人信息的交付物（不入库）----
+2026-2027-1期末考试-*.doc
+网络编程大作业提交要求.txt
+软件开发设计文档.docx
+docs/交付/
