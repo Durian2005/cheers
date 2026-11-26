@@ -12,6 +12,7 @@
 | [docs/protocol.md](docs/protocol.md) | **动任何网络帧之前必读**，它是 wire format 的唯一真源 |
 | [docs/data-model.md](docs/data-model.md) | 动数据库、加字段、写查询前 |
 | [docs/decisions.md](docs/decisions.md) | 想推翻既有方案前，先看当初为什么这么定 |
+| [docs/tasks/M0.md](docs/tasks/M0.md) | **开工第一件事**：M0 的 8 张任务卡，按序执行 |
 | 本文 | 开发顺序、编码规范、验收标准、禁止事项 |
 
 ---
@@ -107,6 +108,8 @@ peerline/
 | **M5 测试与文档** | 20+ 用例、全套截图、设计文档 | 见 §9 |
 
 铁律：**先打通端到端最小闭环，再扩功能**。不要先写 UI 再补网络。
+
+任务卡：M0 已拆细，见 [docs/tasks/M0.md](docs/tasks/M0.md)（T0.1–T0.8）。后续阶段在上一阶段完成后拆分。
 
 提交：每个能跑的状态 commit 一次，`feat|fix|docs(模块): 说明`。
 
