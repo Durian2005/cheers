@@ -1,0 +1,18 @@
+[package]
+name = "peerline-server"
+description = "PeerLine 信令服务端：账号、好友关系、在线状态与端点目录（不接触消息正文）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "peerline-server"
+path = "src/main.rs"
+
+[dependencies]
+peerline-protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
