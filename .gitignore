@@ -29,6 +29,7 @@ desktop.ini
 
 # ---- 工具与缓存 ----
 .workbuddy/
+.screenshots/
 __pycache__/
 *.pyc
 

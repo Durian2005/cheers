@@ -77,7 +77,11 @@
 | `content` | string | 否 | 文本内容（`type=text` 必填） |
 | `fileMeta` | object | 否 | `{name, size, sha256, localPath}` |
 | `ts` | Date | 是 | 消息时间（毫秒精度） |
-| `status` | string | 是 | `sending` / `sent` / `delivered` / `failed` / `read` |
+| `status` | string | 是 | `sending` / `queued` / `sent` / `delivered` / `failed` / `read` / `burned` |
+| `burn` | bool | 是 | 闪照标记，默认 `false` |
+| `burnedAt` | Date | 否 | 焚毁时间；非空即已焚毁，此后 `content` 与 `fileMeta.localPath` 一律清空 |
+| `revealSec` | int | 否 | 闪照揭开时长（秒），仅 `burn=true && type=text` |
+| `enc` | object | 否 | `{alg, key, iv}`，仅图片闪照：密文路径替代明文 `localPath` |
 | `deleted` | bool | 是 | 软删除，默认 `false` |
 
 索引：
@@ -109,6 +113,8 @@
 | 收消息 | 按 `(ownerId, msgId)` 去重 → 落库 → 更新 `conversations` 摘要 → 回 `ACK` |
 | 加好友通过 | 服务端在一个 `bulk_write` 里写两条 `friendships` + 更新申请状态 |
 | 未读数 | 收到消息时 `unread += 1`，进入会话时清零（不做"已读回执"以外的同步） |
+| 闪照焚毁 | 置 `burnedAt` + `status=burned` + 清空 `content`/`localPath` + 删磁盘密文；三步在同一事务性流程里，失败则下次启动重试 |
+| 闪照重传 | `burnedAt` 非空时收到同 `msgId`：只回 `ACK`，不改任何字段 |
 | 删除会话 | 只删 `conversations` 与本地 `messages` 的 `deleted=true`，不通知对方 |
 
 ## 5. 密码处理

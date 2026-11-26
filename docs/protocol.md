@@ -61,7 +61,7 @@ loop:
 | 3 | S→C | `LOGIN_ERR` | `{code, message}` |
 | 4 | C→S | `REGISTER` | `{username, passwordHash, nickname}` |
 | 5 | S→C | `REGISTER_RESULT` | `{ok, code, message}` |
-| 6 | C→S | `ENDPOINT` | `{listenPort, lanIp}` |
+| 6 | C→S | `ENDPOINT` | `{listenPort, lanIp, certFingerprint}` |
 | 7 | C→S | `FRIEND_LIST` | `{}` |
 | 8 | S→C | `FRIEND_LIST` | `{items:[{userId,nickname,avatar,signature,online}]}` |
 | 9 | C→S | `FRIEND_SEARCH` | `{keyword}` |
@@ -72,7 +72,7 @@ loop:
 | 14 | S→C | `FRIEND_ADDED` | `{friend:{userId,nickname,avatar}}` |
 | 15 | S→C | `PRESENCE` | `{userId, online}` |
 | 16 | C→S | `PEER_QUERY` | `{userId}` |
-| 17 | S→C | `PEER_ENDPOINT` | `{userId, ip, port, online}` |
+| 17 | S→C | `PEER_ENDPOINT` | `{userId, ip, port, online, certFingerprint}` |
 | 18 | C→S | `PING` | `{}` |
 | 19 | S→C | `PONG` | `{}` |
 
@@ -83,11 +83,11 @@ loop:
 | type | 名称 | payload |
 |---|---|---|
 | 20 | `HELLO` | `{userId, nickname, avatar, ts, sign}` |
-| 21 | `TEXT` | `{msgId, ts, content}` |
+| 21 | `TEXT` | `{msgId, ts, content, burn?, revealSec?}` |
 | 22 | `ACK` | `{msgId, ts}` |
 | 23 | `TYPING` | `{isTyping}` |
 | 24 | `READ` | `{msgId}` |
-| 30 | `FILE_OFFER` | `{fileId, name, size, sha256, chunkSize}` |
+| 30 | `FILE_OFFER` | `{fileId, name, size, sha256, chunkSize, burn?, aesKey?, iv?}` |
 | 31 | `FILE_ACCEPT` | `{fileId}` |
 | 32 | `FILE_REJECT` | `{fileId, reason}` |
 | 33 | `FILE_CHUNK` | 二进制：`fileId:u32 \| seq:u32 \| data` |
@@ -114,6 +114,7 @@ loop:
 - `msgId` 为 UUID v4，**发送方生成**。接收方按 `(ownerId, msgId)` 唯一索引去重：
   同一 `msgId` 收到两次视为重传，直接回 `ACK`、不重复落库。
 - 短期断线重连后，未收到 `ACK` 的消息按 `msgId` 重发一次。
+- **已焚毁的消息**：同一 `msgId` 重传到达时只回 `ACK`，不落库、不重新渲染 —— 否则"烧掉的消息会复活"。
 
 ## 5. 错误码
 
@@ -133,3 +134,58 @@ loop:
 - 新增**可选**字段：直接加，`serde` 默认值兜底，`ver` 不变。
 - 新增消息类型：分配未占用的 `type`，旧端按"未知类型丢弃"处理。
 - 破坏性变更（字段语义变化、删除字段）：`ver` 递增，握手时校验，不匹配直接断开并提示升级。
+
+## 7. 传输层与 TLS
+
+控制通道（§3）与 P2P 通道（§4）都运行在 TLS 之上。§2 的帧结构不变，只是这些字节来自加密连接。
+
+- `ENDPOINT(6)` 上报 P2P 监听端口时，一并将本机证书指纹（SHA-256，十六进制小写）报给服务端。
+- `PEER_ENDPOINT(17)` 返回对端端点时一并返回对端指纹；发起方在 TLS 握手后比对，不一致立即断开并回 `BYE{reason:"tls_fingerprint_mismatch"}`。
+- 客户端首次连接服务端时记录其指纹（TOFU），之后每次连接比对；不一致则断开并在界面提示"安全校验失败"。
+- 握手失败**不允许**回退为明文 TCP；私钥永不传输、不落日志。
+- 服务端只保存与转发公钥指纹，不接触任何私钥。
+
+> 指纹字段按§6约定属于"新增可选字段"，`ver` 仍为 `1`。
+
+## 8. 阅后即焚
+
+`TEXT(21)` 与 `FILE_OFFER(30)` 增加可选字段，**不新增消息类型**（避免枚举表重排）。
+
+| 字段 | 适用 | 说明 |
+|---|---|---|
+| `burn` | TEXT / FILE_OFFER | 默认 `false`；`true` 表示闪照 |
+| `revealSec` | TEXT | 揭开时长（秒），发送方计算后下发，接收方直接用，避免两端公式不一致 |
+| `aesKey` | FILE_OFFER | 32 字节密钥，Base64；与消息同帧传输（链路已 TLS） |
+| `iv` | FILE_OFFER | 8 字节随机前缀，Base64，用作分块 nonce 基底 |
+
+### 8.1 图片加密约定
+
+- 算法 `AES-256-GCM`；每块独立 nonce，**12 字节 = 8 字节 `iv` 前缀 + 4 字节块序号（大端）**。
+  块序号即 `FILE_CHUNK` 的 `seq`，天然唯一，杜绝 nonce 重用。
+- 每块密文末尾附 16 字节 GCM tag；接收方解密失败立即回 `FILE_ERROR{reason:"decrypt_failed"}` 并清理。
+- 密文按 `<sha256前缀>.burn` 落盘；`FILE_DONE` 校验整体 `sha256` 后保持密文形态，**不落地明文**。
+- 查看时按块解密到内存并渲染，渲染完成即释放；不写临时文件、不进日志。
+
+### 8.2 文字闪照
+
+- `content` 在传输中仍是明文（链路已 TLS），接收方**落库时加密存储**，或在遮罩期间只把密文送入渲染层。
+  两种实现都必须满足一条：**页面 DOM 中不出现明文字符**。
+- `revealSec` 由发送方按 `clamp(3 + ceil(字数/8), 3, 15)` 计算，接收方只读不重算。
+
+### 8.3 焚毁状态机
+
+```
+接收方：RECEIVED（密文/密文态，模糊） ──查看──→ REVEALING（倒计时） ──结束/松手──→ BURNED
+                         └──────── 24h 未查看 ────────────────────────────────→ BURNED
+发送方：SENT ──（发出即焚）──→ BURNED（只留占位）
+```
+
+`BURNED` 之后：DB 仅留 `burned=true` 与 `burnedAt`；磁盘密文删除；再次收到同 `msgId` 只回 `ACK`（§4.2）。
+
+### 8.4 失败路径
+
+| 情况 | 处理 |
+|---|---|
+| 解密失败 / 密文损坏 | 回 `FILE_ERROR`，气泡显示"闪照已损坏"，不重试 |
+| 焚毁时文件被占用 | 重试 3 次，仍失败则界面提示"闪照未能彻底删除"，并在下次启动时重试 |
+| 接收方从未上线 | 闪照留在发送方待发队列；因发送方已焚毁原文，**上线后无法补发** → 发送时若对端离线，直接提示"闪照需要对方在线才能发送"并拒绝入队 |
