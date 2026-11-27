@@ -55,9 +55,11 @@ PeerLine 把服务器降级为**信令节点**——它只回答两个问题：
 |---|---|
 | 桌面壳 | Tauri v2（Rust，产物为原生 `.exe`） |
 | 前端 | Vue 3 + Vite + Pinia + TypeScript |
-| 网络 | Rust `tokio`，自实现长度前缀帧（不用 RPC 框架） |
+| 客户端网络 | Rust `tokio`，自实现长度前缀帧（不用 RPC 框架） |
+| 服务端 | **C# / .NET 9**，`TcpListener` + `SslStream` |
+| 传输加密 | 自签证书 + 指纹校验，全链路 TLS（两端都不得回退明文） |
 | 数据库 | MongoDB 8.x（服务端存关系，客户端存会话） |
-| 构建 | `cargo` / `npm` / `tauri build`（NSIS 安装包） |
+| 构建 | `cargo` / `dotnet` / `npm` / `tauri build`（NSIS 安装包） |
 
 ## 文档
 
@@ -73,10 +75,11 @@ PeerLine 把服务器降级为**信令节点**——它只回答两个问题：
 
 ```
 peerline/
-├─ shared/peerline-protocol/    # 帧编解码与消息枚举（两侧共用的 crate）
-├─ server/                      # 信令服务端（独立二进制）
+├─ shared/peerline-protocol/    # Rust crate：帧编解码与消息定义（客户端依赖）
+├─ server/                      # 信令服务端（C# / .NET 9）
 ├─ client/                      # 桌面客户端（Vue + src-tauri）
 ├─ docs/                        # 设计与协议文档
+│  └─ protocol/fixtures/        # 契约样本：Rust 与 C# 的协议测试读同一批 JSON
 └─ scripts/                     # 建库脚本、本地多实例启动
 ```
 
@@ -91,7 +94,7 @@ peerline/
 mongosh --eval "db.adminCommand({ping:1})"
 
 # 2. 起信令服务端（默认 0.0.0.0:9000）
-cd server && cargo run
+dotnet run --project server
 
 # 3. 起客户端
 cd client && npm install && npm run tauri dev

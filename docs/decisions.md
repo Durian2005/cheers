@@ -173,3 +173,33 @@
 - 引入 `aes-gcm` 依赖与分块 nonce 管理（8 字节前缀 + 4 字节块序号），实现出错会导致解密失败；
 - 记录状态机（`RECEIVED`/`REVEALING`/`BURNED`）与"已焚毁重传只回 ACK"的幂等规则，M3.5 才能不返工。
 
+---
+
+## ADR-011 服务端改用 C# / .NET 9 `[已接受]`
+
+**背景**：原方案前后端同为 Rust，好处是协议只写一遍。但项目负责人需要在验收时逐段讲清代码，
+而 Rust 的泛型、生命周期与宏在口头解释时成本很高 —— 这一项直接对应评分里"程序符合逻辑 / 注释准确"，
+不是偏好问题。同时负责人对 .NET 生态本来就熟（此前用 ASP.NET Core + MongoDB 做过完整项目）。
+
+**决定**：服务端改为 **C# / .NET 9** 独立进程；客户端仍是 Tauri（Rust 内核 + Vue 视图）。
+Rust workspace 只保留 `shared/peerline-protocol`，`server/` 变成 C# 项目。
+
+**理由**
+- 可解释性：`record LoginRequest(string Username, string PasswordHash)` 本身就是文档，
+  `await stream.ReadExactlyAsync(...)` 与"读满 N 字节"的帧语义一一对应，比泛型 + 宏好讲；
+- 编译期检查：协议注定有两份实现，字段名写错在 C# 侧编译就红，Python 要等运行时才炸；
+- 环境成本为零（实测）：本机已有 .NET SDK 9.0.101，运行时 6/8/9 齐全，
+  `MongoDB.Driver 3.9.0` 及其传递依赖（`DnsClient 1.6.1`、`SharpCompress 0.48.1`、`System.Buffers` 等）全在 NuGet 缓存里；
+- 证书生成不需要第三方库：`X509Certificate2` + `CertificateRequest` 是 BCL 自带。
+
+**为什么不选 Python**：动态类型在"19 种消息 × 两种语言同步"这个场景下，把字段名错误推迟到运行时 ——
+而最可能暴露它的场合正是验收演示。省下的几百行代码，换不回一次现场崩溃。
+
+**代价（必须承担）**
+- **协议出现两份实现**：Rust（客户端）与 C#（服务端）。漂移风险由 `docs/protocol/fixtures/` 的契约样本兜住，
+  同一批 JSON 两侧测试都要跑；改协议时先改文档、再改样本、最后改两侧代码；
+- **TLS 也分两套**：客户端 `rustls` + 自定义 pinning verifier，服务端 `SslStream` + 证书回调。
+  指纹格式必须统一（DER 的 SHA-256、小写 hex、无分隔符），否则两侧永远对不上；
+- 交付依赖 .NET 运行时（本机齐全，且验收在本机演示，可接受）；
+- 编译循环比脚本语言慢，`dotnet build` 期间旧进程会锁文件（见 AGENTS.md §12.9）。
+

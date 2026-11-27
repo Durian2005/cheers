@@ -39,36 +39,44 @@ Windows 桌面端点对点 IM：登录、加好友、多会话聊天、基本配
 
 ## 3. 技术栈（已定）
 
-| 层 | 选型 |
+| 层 | 客户端 | 服务端 |
+|---|---|---|
+| 语言 | Rust（Tauri 内核） | **C# / .NET 9** |
+| 运行模型 | `tokio`，每好友一条 `TcpStream` | 每连接一个 `Task`，`TcpListener` |
+| TLS | `rustls` + 自定义 pinning verifier | `SslStream` + `RemoteCertificateValidationCallback` |
+| 数据库 | MongoDB 8.x（`mongodb` crate） | MongoDB 8.x（`MongoDB.Driver`） |
+| 序列化 | `serde` + `serde_json` | `System.Text.Json` |
+
+| 其他 | 选型 |
 |---|---|
-| 桌面壳 | Tauri v2（Rust） |
+| 桌面壳 | Tauri v2 |
 | 前端 | Vue 3 + Vite + Pinia + TS（`<script setup>`） |
 | 样式 | 设计 token + 手写 CSS（可选 Tailwind v4） |
-| 网络 | `tokio`；服务端 `TcpListener`，客户端每好友一条 `TcpStream` |
-| 数据库 | MongoDB 8.x（`mongodb` crate） |
-| 序列化 | `serde` + `serde_json`（控制帧）/ 裸二进制（文件块） |
 
-已验证的环境：`cargo 1.98.0`、`node v22.22.2`、`npm 10.9.7`、`mongod 8.2`（Windows 服务，`127.0.0.1:27017`）。
+已验证的环境：`cargo 1.98.0`、`dotnet 9.0.101`（运行时 6/8/9 齐全，`MongoDB.Driver 3.9.0` 及传递依赖已在 NuGet 缓存）、`node v22.22.2`、`npm 10.9.7`、`mongod 8.2`（Windows 服务，`127.0.0.1:27017`）。
+
+> **协议有两份实现**（Rust 给客户端、C# 给服务端），字段漂移由 `docs/protocol/fixtures/` 的契约样本锁住，见 `docs/protocol.md` §9。原因见 ADR-011。
 
 ## 4. 目录结构与边界
 
 ```
 peerline/
-├─ shared/peerline-protocol/   # crate：帧编解码 + 消息枚举（两侧 path 依赖它）
-├─ server/                     # im-server 二进制：session / handlers / db
+├─ shared/peerline-protocol/   # Rust crate：帧编解码 + 消息枚举（仅客户端依赖）
+├─ server/                     # C# 项目（.NET 9）：Net / Protocol / Session / Handlers / Db
 ├─ client/
 │  ├─ src/                     # Vue：views / components / stores / api
 │  └─ src-tauri/src/           # commands / net / store / events
-├─ docs/                       # 设计与协议
+├─ docs/protocol/fixtures/     # 契约样本：两侧测试读同一批 JSON
 └─ scripts/                    # init-db、本地多实例启动
 ```
 
 **边界纪律**
 
-- 协议类型只在 `shared/peerline-protocol` 里定义，两侧不许各自重复声明枚举。
+- 协议真源是 `docs/protocol.md`。Rust 侧实现在 `shared/peerline-protocol`，C# 侧在 `server/Protocol`；
+  两处字段名与 type 编号必须与文档逐条一致，由 `docs/protocol/fixtures/` 的契约样本校验。
 - Vue 只经 `client/src/api/tauri.ts` 与 Rust 交互，组件内禁止散落 `invoke`。
 - Rust 只经 `events.rs` 向 Vue 推事件，事件名用 `域:动作`（`msg:new`、`friend:presence`）。
-- 改协议顺序：`docs/protocol.md` → crate → 两侧使用点。单向依赖，不许反向。
+- 改协议顺序：`docs/protocol.md` → fixtures 样本 → Rust crate → C# 类型 → 两侧使用点。单向依赖，不许反向。
 
 ## 5. 界面清单与视觉要求
 
@@ -91,8 +99,12 @@ peerline/
 - 注释用中文，写**为什么**。反例 `// 发送消息`；正例
   `// 先回 ACK 再落库：UI 的"已送达"以对方回执为准，落库失败只影响本地历史`
 - Rust：`pub` 项必须有 `///`；`frame_io` 的粘包处理、P2P 握手竞态、文件分块校验三处必须有块注释讲清算法。
+- C#：public 类型与方法必须有 `///` XML 注释；`record` 的字段含义写在类型注释里；
+  TLS 证书回调与帧读写两处必须有块注释说明"为什么这样校验"。
 - Vue：每个组件顶部 3–5 行说明职责与依赖的 store。
-- 命名：Rust `snake_case`，组件 `PascalCase`，事件 `域:动作`，集合 `蛇形复数`。
+- 命名：Rust `snake_case`；C# 类型与方法 `PascalCase`、私有字段 `_camelCase`；
+  组件 `PascalCase`；事件 `域:动作`；集合 `蛇形复数`。
+  **C# 类型一律 PascalCase，线上的驼峰字段名用 `[JsonPropertyName]` 单独声明** —— 不要为迁就协议把 C# 代码写成驼峰。
 - 不留注释掉的死代码；`TODO` 交付前清零。
 - 不引入未使用的依赖；新依赖要能说清用途。
 
@@ -100,7 +112,7 @@ peerline/
 
 | 阶段 | 交付 | 验收 |
 |---|---|---|
-| **M0 骨架** | 目录结构、协议 crate、证书身份、TLS 封装、建库脚本、Tauri 空窗、server echo | 客户端经 TLS 连通并显示往返毫秒；改指纹一位被拒；`npm run tauri dev` 出窗口 |
+| **M0 骨架** | 目录结构、协议 crate + C# 协议类型、契约样本、两侧证书身份、两端 TLS、建库脚本、Tauri 空窗、C# 服务端 echo | 客户端经 TLS 连通并显示往返毫秒；改指纹一位被拒；两侧契约测试同绿 |
 | **M1 账号** | 注册/登录/登出、PBKDF2、token、控制通道常驻 + 重连 | 两账号注册登录；错密码有提示；杀掉服务端后自动重连；控制通道 TLS 握手成功 |
 | **M2 好友** | 搜索、申请、同意、列表、在线状态 | A 加 B，B 同意，两边同步；B 下线 A 头像变灰 |
 | **M3 P2P** | 端点上报、直连握手去重、文本 + ACK、本地落库、多会话 | 三端在线，A 同发 B、C 不串台；重启后历史还在；P2P TLS 与指纹校验通过 |
@@ -117,7 +129,7 @@ peerline/
 
 ```bash
 mongosh --eval "db.adminCommand({ping:1})"     # 依赖：MongoDB 服务在跑
-cd server && cargo run                        # 0.0.0.0:9000
+cd server && dotnet run                      # 0.0.0.0:9000
 cd client && npm install && npm run tauri dev
 cd client && npm run tauri build              # -> bundle/nsis/*.exe
 ```
@@ -135,7 +147,7 @@ cd client && npm run tauri build              # -> bundle/nsis/*.exe
 - [ ] 重启客户端后历史消息、主题设置仍在
 - [ ] 服务端日志无任何聊天正文
 - [ ] 测试用例 ≥ 20 条，含失败路径（错密码、重复加好友、超长消息、文件校验失败）
-- [ ] `TODO` 清零，`cargo clippy` 无明显告警
+- [ ] `TODO` 清零，`cargo clippy` 与 `dotnet build -warnaserror` 均无告警
 - [ ] 设计文档成稿（章节结构见 §10），截图 ≥ 12 张
 
 ## 10. 设计文档章节（交付物之一）
@@ -168,6 +180,10 @@ cd client && npm run tauri build              # -> bundle/nsis/*.exe
 5. NSIS 静默安装同版本会被跳过；验证新包要先卸载再装，且在同一进程内轮询产物，别用固定 `sleep`。
 6. 子进程长输出不要用管道缓冲（写满会卡死），重定向到文件。
 7. 截图判断"界面渲染成功"要看像素判据（颜色数 > 500、非黑占比 > 30%），白屏也是一张图。
+8. `dotnet restore` 会走 nuget.org。本机已缓存 `MongoDB.Driver 3.9.0` 及其传递依赖（`DnsClient`、`SharpCompress` 等），
+   但**新增任何 NuGet 包都要先确认能联网或已缓存**，否则会在交付前卡住。
+9. C# 侧改代码后必须重新 `dotnet build`；调试时不要开着旧的 `peerline-server.exe`，
+   Windows 会锁住输出文件导致 build 失败（`MSB3027`）。
 
 ## 13. 不要做的事
 

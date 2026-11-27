@@ -13,9 +13,11 @@
 ## 改动顺序（单向依赖，不许反向）
 
 ```
-docs/protocol.md  →  shared/peerline-protocol  →  server / client 使用点
-docs/data-model.md →  server/db.rs 或 client/src-tauri/src/store.rs
+docs/protocol.md  →  docs/protocol/fixtures/  →  shared/peerline-protocol (Rust)  →  server/Protocol (C#)  →  两侧使用点
+docs/data-model.md →  server/Db 或 client/src-tauri/src/store.rs
 ```
+
+协议有两份实现（Rust 客户端 / C# 服务端），靠 fixtures 契约样本对齐，不许只改一侧。
 
 ## 代码边界
 
