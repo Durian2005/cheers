@@ -8,10 +8,12 @@
 //!   内存 duplex 都能用同一份代码（T0.5 接 TLS 时这里零改动）。
 //! - [`msg`]：消息类型与序列化。
 //! - [`identity`]：本机自签证书、私钥与指纹（两侧格式必须逐字节一致）。
+//! - [`tls`]：客户端 TLS 配置，只以指纹为信任依据。
 
 pub mod frame;
 pub mod identity;
 pub mod msg;
+pub mod tls;
 
 /// 帧协议版本。握手时校验，不匹配直接断开。
 pub const PROTOCOL_VERSION: u8 = 1;
