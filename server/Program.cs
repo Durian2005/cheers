@@ -1,17 +1,16 @@
 using System.Net;
-using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Peerline.Server.Security;
 
 namespace Peerline.Server;
 
 /// <summary>
-/// 信令服务端进程入口：解析监听地址，接受 TCP 连接。
+/// 信令服务端进程入口：解析监听地址、加载身份、启动 TLS 监听。
 /// </summary>
 /// <remarks>
-/// 当前是 M0/T0.1 的最小骨架：只验证「进程能起、端口能 accept」。
-/// T0.6 会在 accept 之后套上 SslStream，并把连接交给按帧读写的会话循环。
-/// 服务端不接触消息正文（ADR-002），因此这里不需要、也不允许出现任何消息内容处理。
+/// 连接接入与帧处理在 <see cref="TlsServer"/> 与 <see cref="Session"/> 里；
+/// 服务端不接触消息正文（ADR-002），这里不需要、也不允许出现任何消息内容处理。
 /// </remarks>
 internal static class Program
 {
@@ -32,9 +31,11 @@ internal static class Program
 
         // 身份是 TLS 的根：先加载再开端口，证书坏了就别假装能提供服务。
         Identity identity;
+        X509Certificate2 certificate;
         try
         {
             identity = Identity.LoadOrCreate(Identity.DefaultDirectory);
+            certificate = identity.LoadCertificateWithPrivateKey();
         }
         catch (IdentityException ex)
         {
@@ -42,12 +43,12 @@ internal static class Program
             return 1;
         }
 
-        using var listener = new TcpListener(address, port);
-        listener.Start();
-        Console.WriteLine($"[peerline] 监听 {address}:{port}");
+        await using var server = new TlsServer(address, port, certificate);
+        server.Start();
+        Console.WriteLine($"[peerline] 监听 {address}:{server.Port}");
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");
 
-        // Ctrl+C 走正常退出路径：关掉 listener 让 AcceptTcpClientAsync 抛取消，而不是硬杀进程。
+        // Ctrl+C 走正常退出路径：取消后 accept 退出，连接与证书按序释放，而不是硬杀进程。
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {
@@ -55,19 +56,7 @@ internal static class Program
             cts.Cancel();
         };
 
-        try
-        {
-            while (!cts.IsCancellationRequested)
-            {
-                var client = await listener.AcceptTcpClientAsync(cts.Token).ConfigureAwait(false);
-                Console.WriteLine($"[peerline] 连接建立：{client.Client.RemoteEndPoint}（T0.1 只验证可达）");
-                client.Dispose();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // 正常停止。
-        }
+        await server.RunAsync(cts.Token).ConfigureAwait(false);
 
         Console.WriteLine("[peerline] 已停止");
         return 0;

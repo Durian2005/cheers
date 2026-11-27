@@ -87,16 +87,34 @@ public sealed class Identity
     /// <summary>
     /// 读出一份带私钥的证书，供 <c>SslStream.AuthenticateAsServerAsync</c> 使用。
     /// </summary>
-    /// <exception cref="IdentityException">文件无法解析。</exception>
+    /// <remarks>
+    /// Windows 的 Schannel **不支持临时私钥**：直接 <c>CreateFromPemFile</c> 得到的证书带 ephemeral key，
+    /// 握手时会报 "The platform does not support ephemeral keys"（实测 .NET 9 / Windows）。
+    /// 因此先内存导出 PKCS#12，再以 <see cref="X509KeyStorageFlags.UserKeySet"/> 导入，
+    /// 让私钥落到用户密钥容器的**临时项**；不设 <c>PersistKeySet</c>，
+    /// 证书 Dispose 时容器随之删除（实测不会随重启堆积）。
+    /// </remarks>
+    /// <exception cref="IdentityException">文件无法解析，或导入后仍没有私钥。</exception>
     public X509Certificate2 LoadCertificateWithPrivateKey()
     {
         try
         {
-            var certificate = X509Certificate2.CreateFromPemFile(CertificatePath, PrivateKeyPath);
+            using var pemCertificate = X509Certificate2.CreateFromPemFile(CertificatePath, PrivateKeyPath);
+            if (!pemCertificate.HasPrivateKey)
+            {
+                throw new IdentityException($"证书 {CertificatePath} 没有可用的私钥。");
+            }
+
+            var pkcs12 = pemCertificate.Export(X509ContentType.Pkcs12);
+            var certificate = X509CertificateLoader.LoadPkcs12(
+                pkcs12,
+                password: null,
+                X509KeyStorageFlags.UserKeySet);
+
             if (!certificate.HasPrivateKey)
             {
                 certificate.Dispose();
-                throw new IdentityException($"证书 {CertificatePath} 没有可用的私钥。");
+                throw new IdentityException($"证书 {CertificatePath} 导入后没有可用的私钥。");
             }
 
             return certificate;

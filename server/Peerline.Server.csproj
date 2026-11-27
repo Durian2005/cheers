@@ -16,4 +16,9 @@
     <PackageReference Include="MongoDB.Driver" Version="3.9.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- TlsServer / Session 保持 internal；测试需要起真实服务端做端到端验证。 -->
+    <InternalsVisibleTo Include="Peerline.Server.Tests" />
+  </ItemGroup>
+
 </Project>
