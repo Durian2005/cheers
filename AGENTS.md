@@ -12,7 +12,8 @@
 | [docs/protocol.md](docs/protocol.md) | **动任何网络帧之前必读**，它是 wire format 的唯一真源 |
 | [docs/data-model.md](docs/data-model.md) | 动数据库、加字段、写查询前 |
 | [docs/decisions.md](docs/decisions.md) | 想推翻既有方案前，先看当初为什么这么定 |
-| [docs/tasks/M0.md](docs/tasks/M0.md) | **开工第一件事**：M0 的 8 张任务卡，按序执行 |
+| [docs/prd.md](docs/prd.md) | 功能范围、优先级、验收标准（产品视角） |
+| [docs/tasks/M0.md](docs/tasks/M0.md) | **开工第一件事**：M0 的 10 张任务卡，按序执行 |
 | 本文 | 开发顺序、编码规范、验收标准、禁止事项 |
 
 ---
@@ -34,7 +35,7 @@ Windows 桌面端点对点 IM：登录、加好友、多会话聊天、基本配
 | 6 | 代码有注释 | 见 §6 |
 | 7 | 跨进程边界手写 | 帧编解码自己实现，不用 RPC/WebSocket 框架 |
 
-约束 1 的口径：外壳是原生程序、网络在 Rust 里、无地址栏无浏览器 —— 这就是桌面应用。
+约束 1 的口径：外壳是原生程序、客户端网络在 Rust 里、服务端是 C# 独立进程，无地址栏无浏览器 —— 这就是桌面应用。
 **禁止**把功能做成 `localhost` 页面演示。
 
 ## 3. 技术栈（已定）
@@ -80,13 +81,15 @@ peerline/
 
 ## 5. 界面清单与视觉要求
 
-必须有 5 个界面（也是文档截图对象）：
+必须有 5 个界面（也是文档截图对象），另有 1 类特殊气泡：
 
 1. **登录 / 注册**：左右分栏，错误提示内联，不弹 alert。
 2. **主窗口**：自绘标题栏 + 三栏（导航 / 会话列表 / 聊天区）。
 3. **加好友**：搜索 → 结果 → 申请 / 同意；待处理有红点。
 4. **设置**：个人资料、外观（深浅色 / 字号 / 背景）、消息（提示音）、关于。
 5. **文件卡片**：消息流内嵌进度、速率、取消、打开文件夹。
+6. **闪照气泡**：文字用等宽模糊块、图片用模糊缩略图 + 倒计时角标；
+   必须覆盖 4 种状态：未查看 / 揭开中 / 已焚毁 / 解密失败。
 
 视觉：8px 栅格、圆角 10–14px、深色底 `#12141a` 系、收发气泡双色、hover/active 齐全、
 动效 120–200ms、空状态有占位插画。
@@ -98,7 +101,8 @@ peerline/
 
 - 注释用中文，写**为什么**。反例 `// 发送消息`；正例
   `// 先回 ACK 再落库：UI 的"已送达"以对方回执为准，落库失败只影响本地历史`
-- Rust：`pub` 项必须有 `///`；`frame_io` 的粘包处理、P2P 握手竞态、文件分块校验三处必须有块注释讲清算法。
+- Rust：`pub` 项必须有 `///`；`shared/peerline-protocol/src/frame.rs` 的粘包处理、
+  `client/src-tauri/src/net/p2p.rs` 的握手竞态、文件分块校验三处必须有块注释讲清算法。
 - C#：public 类型与方法必须有 `///` XML 注释；`record` 的字段含义写在类型注释里；
   TLS 证书回调与帧读写两处必须有块注释说明"为什么这样校验"。
 - Vue：每个组件顶部 3–5 行说明职责与依赖的 store。
@@ -116,7 +120,7 @@ peerline/
 | **M1 账号** | 注册/登录/登出、PBKDF2、token、控制通道常驻 + 重连 | 两账号注册登录；错密码有提示；杀掉服务端后自动重连；控制通道 TLS 握手成功 |
 | **M2 好友** | 搜索、申请、同意、列表、在线状态 | A 加 B，B 同意，两边同步；B 下线 A 头像变灰 |
 | **M3 P2P** | 端点上报、直连握手去重、文本 + ACK、本地落库、多会话 | 三端在线，A 同发 B、C 不串台；重启后历史还在；P2P TLS 与指纹校验通过 |
-| **M4 文件 + 配置** | 分块传输 + SHA-256、设置页、主题、界面精修 | 传 50MB 文件哈希一致；取消不卡死 |
+| **M4 文件 + 配置** | 分块传输 + SHA-256、设置页、主题、界面精修 | 传 20MB 文件哈希一致；超 200MB 在选择时被拒；取消不卡死 |
 | **M5 测试与文档** | 20+ 用例、全套截图、设计文档 | 见 §9 |
 
 铁律：**先打通端到端最小闭环，再扩功能**。不要先写 UI 再补网络。
@@ -129,14 +133,14 @@ peerline/
 
 ```bash
 mongosh --eval "db.adminCommand({ping:1})"     # 依赖：MongoDB 服务在跑
-cd server && dotnet run                      # 0.0.0.0:9000
+dotnet run --project server                   # 0.0.0.0:9000
 cd client && npm install && npm run tauri dev
 cd client && npm run tauri build              # -> bundle/nsis/*.exe
 ```
 
 **同机多实例**：Tauri 数据目录按 `identifier` 固定在 `%LOCALAPPDATA%\<identifier>`，
 两个实例会抢同一个 WebView2 目录。支持 `--profile b` 参数，把 WebView2 目录与本地库名
-（`im_client_b`）分开，由 `scripts/run-two-clients.sh` 使用。
+（`im_client_b`）分开，由 `scripts/run-two-clients.bat` 使用（Windows 环境，不用 `.sh`）。
 
 ## 9. 验收（Definition of Done）
 
@@ -147,6 +151,8 @@ cd client && npm run tauri build              # -> bundle/nsis/*.exe
 - [ ] 重启客户端后历史消息、主题设置仍在
 - [ ] 服务端日志无任何聊天正文
 - [ ] 测试用例 ≥ 20 条，含失败路径（错密码、重复加好友、超长消息、文件校验失败）
+- [ ] 闪照：文字拖选后整条揭开并倒计时，重启后显示「消息已销毁」；图片松手即焚，
+      数据目录检索不到明文原图；已焚毁 `msgId` 重投不重复显示
 - [ ] `TODO` 清零，`cargo clippy` 与 `dotnet build -warnaserror` 均无告警
 - [ ] 设计文档成稿（章节结构见 §10），截图 ≥ 12 张
 

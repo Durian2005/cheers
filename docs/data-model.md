@@ -15,7 +15,8 @@
 | | `settings` | 客户端配置 |
 | | `file_cache` | 文件传输索引 |
 
-**为什么好友关系存两条**：单边删除/拉黑、备注名各自独立。代价是插入时写两条，需在服务端用一次批量写入保证。
+**为什么好友关系存两条**：查"我的好友"只需一次单键索引命中，不必用 `$or` 同时匹配两个字段
+（那会退化成两次索引扫描再合并）。代价是建立关系时写两条，服务端用一次 `bulk_write` 保证原子性。
 
 ## 2. `im_server`
 
@@ -60,7 +61,8 @@
 ### 2.4 `online_sessions`
 
 `{userId, ip, port, loginAt, lastSeen}`，`{userId: 1}` unique。
-服务端以内存 `HashMap` 为运行时真源，此集合只在启动时用于恢复（重启后 IP 可能已变，实际用途是审计与调试）。
+运行时真源是服务端进程内的并发字典（C# `ConcurrentDictionary<string, Endpoint>`）；此集合只在启动时用于恢复，
+且重启后 IP 可能已变，实际用途是审计与调试。
 
 ## 3. `im_client`
 
@@ -103,7 +105,7 @@
 ### 3.4 `file_cache`
 
 `{ownerId, fileId, name, size, sha256, localPath, direction, ts}`，索引 `{ownerId: 1, fileId: 1}` unique。
-`localPath` 指向 `%LOCALAPPDATA%\PeerLinkData\files\<sha256前缀>\<原文件名>`，同名文件靠 `sha256` 目录隔离。
+`localPath` 指向 `%LOCALAPPDATA%\PeerLineData\files\<sha256前缀>\<原文件名>`，同名文件靠 `sha256` 目录隔离。
 
 ## 4. 一致性约定
 

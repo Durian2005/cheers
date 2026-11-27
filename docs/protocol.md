@@ -1,7 +1,8 @@
 # 应用层协议（wire format）
 
-> 本文是**唯一的协议真源**。改协议：先改本文 → 再改 `shared/peerline-protocol` → 最后改两侧使用点。
-> 版本：`v1`。实现见 `shared/peerline-protocol/src/frame.rs`（M0 落地）。
+> 本文是**唯一的协议真源**。改协议：先改本文 → 加 `docs/protocol/fixtures/` 样本 →
+> 改 `shared/peerline-protocol`（Rust）→ 改 `server/Protocol`（C#）→ 最后改两侧使用点。
+> 版本：`v1`。实现见 `shared/peerline-protocol/src/frame.rs` 与 `server/Net/FrameReader.cs`。
 
 ## 1. 为什么手写帧而不是 WebSocket / gRPC
 
@@ -48,9 +49,9 @@ loop:
 | 情况 | 处理 |
 |---|---|
 | `body_len` 超限 | 记日志 → 关闭连接。不尝试丢弃继续读（流已不可信） |
-| JSON 解析失败 | 回 `ERROR` 帧（若可识别 `seq`）→ 丢弃该帧，连接保留 |
+| JSON 解析失败 | 记 `warn` → 丢弃该帧，连接保留。**协议不设通用 ERROR 帧**（旧端无法识别），错误只能通过具体消息的 `code` 字段回传 |
 | 未知 `type` | 丢弃并记 `warn`，不 panic（向前兼容） |
-| 读超时（90s 无任何帧） | 发 `PING`，两次无 `PONG` 判掉线 |
+| 读超时 | 控制通道：90s 无任何帧则发 `PING`，两次无 `PONG` 判掉线；P2P 通道：无心跳帧，靠 90s 读超时与 TCP 断开判定 |
 
 ## 3. 控制通道（客户端 ↔ 服务端，type 1–19）
 
@@ -62,7 +63,7 @@ loop:
 | 4 | C→S | `REGISTER` | `{username, passwordHash, nickname}` |
 | 5 | S→C | `REGISTER_RESULT` | `{ok, code, message}` |
 | 6 | C→S | `ENDPOINT` | `{listenPort, lanIp, certFingerprint}` |
-| 7 | C→S | `FRIEND_LIST` | `{}` |
+| 7 | C→S | `FRIEND_LIST_REQ` | `{}` |
 | 8 | S→C | `FRIEND_LIST` | `{items:[{userId,nickname,avatar,signature,online}]}` |
 | 9 | C→S | `FRIEND_SEARCH` | `{keyword}` |
 | 10 | S→C | `FRIEND_SEARCH_RESULT` | `{items:[{userId,nickname,avatar,relation}]}` |
@@ -125,7 +126,7 @@ loop:
 | `1003` | token 无效或过期 | 任意 C→S 帧 |
 | `1004` | 用户不存在 | `FRIEND_ADD` / `PEER_QUERY` |
 | `1005` | 已经是好友 / 已有待处理申请 | `FRIEND_ADD` |
-| `1006` | 对方不在线，无法直连 | `PEER_ENDPOINT` 后客户端提示 |
+| `1006` | 对方不在线，无法直连 | `PEER_ENDPOINT` 返回 `online=false` 后由客户端**本地**映射为提示文案，不占用线上字段 |
 | `2001` | 文件校验失败 | `FILE_ERROR` |
 | `2002` | 磁盘空间不足 | `FILE_ERROR` |
 
@@ -194,7 +195,7 @@ loop:
 |---|---|
 | 解密失败 / 密文损坏 | 回 `FILE_ERROR`，气泡显示"闪照已损坏"，不重试 |
 | 焚毁时文件被占用 | 重试 3 次，仍失败则界面提示"闪照未能彻底删除"，并在下次启动时重试 |
-| 接收方从未上线 | 闪照留在发送方待发队列；因发送方已焚毁原文，**上线后无法补发** → 发送时若对端离线，直接提示"闪照需要对方在线才能发送"并拒绝入队 |
+| 接收方离线 | **闪照不允许发送**（FR-B11）：发送方发出即焚，原文不复存在，补发无从谈起 → 直接提示"闪照需要对方在线"，**不入待发队列** |
 
 ## 9. 跨语言一致性与契约样本
 
@@ -205,10 +206,10 @@ loop:
 
 ```
 docs/protocol/fixtures/
+├─ README.md                   # 格式说明与新增样本的步骤
 ├─ control/login.json          # {"type":1,"body":{...}}
 ├─ control/login_ok.json
-├─ p2p/text_burn.json
-└─ ...
+└─ p2p/text_burn.json
 ```
 
 每个样本是一个小 JSON，只有两个字段：
@@ -217,6 +218,9 @@ docs/protocol/fixtures/
 |---|---|
 | `type` | 帧头里的 type 编号 |
 | `body` | 期望的负载对象（**已展开的可读形式**，不是字符串） |
+
+`FILE_CHUNK(33)` 不在样本范围内 —— 它的负载是二进制（`fileId:u32 | seq:u32 | data`），
+由两侧各自的二进制解码单测覆盖。
 
 ### 9.2 两侧各跑什么断言
 
@@ -237,4 +241,4 @@ docs/protocol/fixtures/
 
 协议漂移的典型症状是"字段名差一个下划线，对端收到空值"，本地各测各的都能过，一联调就懵。
 契约样本把这种错误提前到单元测试，而且**用同一批文件约束两种语言**，比写两遍文档可靠。
-这个机制本身也是答辩里能讲清的一个点：两端不是靠默契，是靠同一批样本。
+这个机制本身也是讲代码时能说清的一个点：两端不是靠默契，是靠同一批样本。

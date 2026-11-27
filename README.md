@@ -1,16 +1,17 @@
 # PeerLine
 
-**桌面端点对点即时通信。消息在客户端之间直连传输，服务器只做信令。**
+**桌面端点对点即时通信。消息在客户端之间直连传输，服务端只做信令。**
 
-![status](https://img.shields.io/badge/status-design--phase-blue)
+![status](https://img.shields.io/badge/status-M0%20in%20progress-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2B-lightgrey)
 ![stack](https://img.shields.io/badge/Rust-Tauri%20v2-orange)
 ![frontend](https://img.shields.io/badge/Vue-3%20%2B%20Vite-42b883)
+![server](https://img.shields.io/badge/server-C%23%20%2F%20.NET%209-512bd4)
 ![db](https://img.shields.io/badge/MongoDB-8.x-4ea94b)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-> 当前状态：**设计阶段（M0 之前）**。架构、协议、数据模型已定稿，代码尚未开始。
-> 本 README 描述的是设计目标与验收标准，不含"已完成"的虚假声明。
+> 当前状态：**M0 进行中**。架构、协议、数据模型已定稿；协议层（Rust crate）已落地并有测试，
+> C# 服务端与桌面客户端尚未开始。本 README 描述设计目标与验收标准，不含"已完成"的虚假声明。
 
 ---
 
@@ -18,7 +19,7 @@
 
 常见的即时通信是「客户端 → 服务器 → 客户端」：服务器转发了每一句话，也就看见了每一句话。
 
-PeerLine 把服务器降级为**信令节点**——它只回答两个问题：
+PeerLine 把服务端降级为**信令节点**——它只回答两个问题：
 
 1. 这个账号的密码对不对？
 2. 这个好友在线吗？他的直连地址是什么？
@@ -45,9 +46,10 @@ PeerLine 把服务器降级为**信令节点**——它只回答两个问题：
 - [x] **同时与多个好友聊天**（每对好友一条独立连接）
 - [x] 文件与图片传输（64 KiB 分块 + SHA-256 校验）
 - [x] 全链路 TLS 加密（控制通道 + P2P，自签证书 + 指纹校验）
+- [x] 阅后即焚（文字 / 图片，单条可选；双方同焚，图片仅密文落盘）
 - [x] 本地消息历史、会话列表、未读数
 - [x] 基本配置：头像、昵称、签名、深/浅色主题、字号、提示音
-- [ ] 群聊、离线补发、云同步 —— 不在当前范围（见[已知限制](#已知限制)）
+- [ ] 群聊、云同步 —— 不在当前范围（见[已知限制](#已知限制)）
 
 ## 技术栈
 
@@ -66,9 +68,11 @@ PeerLine 把服务器降级为**信令节点**——它只回答两个问题：
 | 文件 | 内容 |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 角色划分、连接时序、并发模型、架构风险 |
-| [docs/protocol.md](docs/protocol.md) | 帧格式、消息类型表、错误码、版本演进 |
+| [docs/protocol.md](docs/protocol.md) | 帧格式、消息类型表、错误码、TLS、契约样本 |
 | [docs/data-model.md](docs/data-model.md) | 集合与字段、索引、一致性约定 |
-| [docs/decisions.md](docs/decisions.md) | 7 条设计决策的背景 / 决定 / 代价 |
+| [docs/prd.md](docs/prd.md) | 产品需求：决策记录、7 组功能需求、验收标准 |
+| [docs/decisions.md](docs/decisions.md) | 11 条设计决策的背景 / 决定 / 代价 |
+| [docs/tasks/M0.md](docs/tasks/M0.md) | M0 的 10 张任务卡（可执行、可验收） |
 | [AGENTS.md](AGENTS.md) | 开发约定、里程碑、验收清单（面向协作的 AI 代理） |
 
 ## 目录结构（规划）
@@ -85,7 +89,7 @@ peerline/
 
 ## 快速开始
 
-> M0 完成后补充。当前仓库只有设计与协议，尚无源码。
+> 客户端与服务端尚未落地（M0 进行中），以下命令是目标形态，当前只有协议 crate 可 `cargo test`。
 
 预期步骤（不会变）：
 
@@ -108,13 +112,14 @@ cd client && npm install && npm run tauri dev
 | 只支持同一局域网 / 双方公网可达 | 未实现 NAT 穿透；TURN 中继会重新引入"服务器转发"，与设计目标冲突 |
 | 换机器看不到聊天历史 | 消息只存在本地库，不做云同步 |
 | 对方离线时消息只能在本地排队 | 服务端不代存代发，避免持有消息正文；对方上线后由发送方客户端补发 |
+| 闪照防不住截图 / 录屏 | 它降低的是"随手另存"与"长期留存"，不是密码学保护；文档见 [PRD §11](docs/prd.md) |
 | Windows only（当前） | 打包与验证链路只在 Windows 上跑通，其他平台未测 |
 
 ## 路线图
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 仓库骨架、协议 crate、建库脚本、服务端 echo、桌面空窗 | 进行中 |
+| M0 | 骨架、协议层（Rust + C#）、契约样本、两端 TLS、建库脚本、桌面空窗 | 进行中 |
 | M1 | 注册 / 登录 / 会话 token / 断线重连 | 未开始 |
 | M2 | 好友体系与在线状态 | 未开始 |
 | M3 | P2P 直连、文本收发、多会话并发、本地落库 | 未开始 |

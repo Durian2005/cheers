@@ -6,7 +6,8 @@
 
 1. 交付物是**原生 Windows 程序**（Tauri），不是网页。禁止把功能做成 `localhost` 页面演示，禁止引入 Electron。
 2. **聊天消息不经服务端转发**。服务端只做鉴权、好友关系、在线状态、端点查询。禁止把消息正文写入服务端数据库或日志。
-3. 帧编解码**手写**（`shared/peerline-protocol`），不用 WebSocket / gRPC / 现成 IM SDK。
+3. 帧编解码**手写**（Rust 侧 `shared/peerline-protocol`、C# 侧 `server/Protocol`），
+   不用 WebSocket / gRPC / 现成 IM SDK。
 4. 数据库 Access 只走 MongoDB 8.x，双库：`im_server`（账号/好友/在线）、`im_client`（消息/会话/设置）。
 5. 一好友一条独立 TCP 连接，不做多连接复用。
 
@@ -21,14 +22,16 @@ docs/data-model.md →  server/Db 或 client/src-tauri/src/store.rs
 
 ## 代码边界
 
-- 协议类型只在 `shared/peerline-protocol` 定义，两侧不许重复声明枚举。
+- 协议真源是 `docs/protocol.md`；Rust 侧实现在 `shared/peerline-protocol`，C# 侧在 `server/Protocol`。
+  两处必须与文档逐条一致，由 `docs/protocol/fixtures/` 的契约样本校验，**不许只改一侧**。
 - Vue 只经 `client/src/api/tauri.ts` 调 Rust；组件内禁止散落 `invoke`。
 - Rust 只经 `events.rs` 向 Vue 推事件，事件名 `域:动作`（`msg:new`、`friend:presence`）。
 
 ## 注释
 
 - 中文，写"为什么"不写"是什么"。
-- `pub` 项必须有 `///`；帧粘包处理、P2P 握手竞态、文件分块校验三处必须有块注释讲清算法。
+- Rust：`pub` 项必须有 `///`；C#：public 类型与方法必须有 `///` XML 注释。
+  帧粘包处理、P2P 握手竞态、文件分块校验三处必须有块注释讲清算法。
 - 不留注释掉的死代码；`TODO` 交付前清零。
 
 ## 提交
