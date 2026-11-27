@@ -1,0 +1,8 @@
+{
+  "type": 6,
+  "body": {
+    "listenPort": 51234,
+    "lanIp": "192.168.1.5",
+    "certFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

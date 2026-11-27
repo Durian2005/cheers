@@ -1,0 +1,14 @@
+{
+  "type": 8,
+  "body": {
+    "items": [
+      {
+        "userId": "u_1002",
+        "nickname": "Bob",
+        "avatar": null,
+        "signature": "hi",
+        "online": true
+      }
+    ]
+  }
+}

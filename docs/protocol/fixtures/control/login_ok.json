@@ -1,0 +1,9 @@
+{
+  "type": 2,
+  "body": {
+    "userId": "u_1001",
+    "token": "tok_demo",
+    "nickname": "Alice",
+    "avatar": null
+  }
+}

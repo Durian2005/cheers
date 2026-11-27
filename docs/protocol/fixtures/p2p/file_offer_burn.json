@@ -1,0 +1,13 @@
+{
+  "type": 30,
+  "body": {
+    "fileId": 8,
+    "name": "burn.jpg",
+    "size": 1024,
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "chunkSize": 65536,
+    "burn": true,
+    "aesKey": "a2V5",
+    "iv": "aXY="
+  }
+}

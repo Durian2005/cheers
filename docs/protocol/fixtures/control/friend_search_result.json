@@ -1,0 +1,13 @@
+{
+  "type": 10,
+  "body": {
+    "items": [
+      {
+        "userId": "u_1002",
+        "nickname": "Bob",
+        "avatar": null,
+        "relation": "pending_in"
+      }
+    ]
+  }
+}

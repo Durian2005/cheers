@@ -1,0 +1,7 @@
+{
+  "type": 32,
+  "body": {
+    "fileId": 7,
+    "reason": "disk_full"
+  }
+}

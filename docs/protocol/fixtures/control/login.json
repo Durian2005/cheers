@@ -1,0 +1,7 @@
+{
+  "type": 1,
+  "body": {
+    "username": "alice",
+    "passwordHash": "pbkdf2$120000$c2FsdA==$aGFzaA=="
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "type": 20,
+  "body": {
+    "userId": "u_1001",
+    "nickname": "Alice",
+    "avatar": null,
+    "ts": 1730000000000,
+    "sign": "sig"
+  }
+}

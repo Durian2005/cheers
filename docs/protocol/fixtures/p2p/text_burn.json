@@ -1,0 +1,10 @@
+{
+  "type": 21,
+  "body": {
+    "msgId": "m_2",
+    "ts": 1730000000000,
+    "content": "secret",
+    "burn": true,
+    "revealSec": 5
+  }
+}

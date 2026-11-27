@@ -1,0 +1,10 @@
+{
+  "type": 30,
+  "body": {
+    "fileId": 7,
+    "name": "photo.png",
+    "size": 2048,
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "chunkSize": 65536
+  }
+}

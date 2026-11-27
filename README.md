@@ -10,8 +10,9 @@
 ![db](https://img.shields.io/badge/MongoDB-8.x-4ea94b)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-> 当前状态：**M0 进行中**。架构、协议、数据模型已定稿；协议层（Rust crate）已落地并有测试，
-> C# 服务端与桌面客户端尚未开始。本 README 描述设计目标与验收标准，不含"已完成"的虚假声明。
+> 当前状态：**M0 进行中**。架构、协议、数据模型已定稿；协议层两侧（Rust crate 与 C# 项目）已落地，
+> 并用同一批契约样本互相校验。传输层（TLS）与桌面客户端尚未开始。本 README 描述设计目标与验收标准，
+> 不含"已完成"的虚假声明。
 
 ---
 
@@ -89,7 +90,8 @@ peerline/
 
 ## 快速开始
 
-> 客户端与服务端尚未落地（M0 进行中），以下命令是目标形态，当前只有协议 crate 可 `cargo test`。
+> 服务端目前只有骨架（能启动、能在 9000 端口 accept），客户端尚未落地。
+> 当前可跑的是两侧协议层测试：`cargo test` 与 `dotnet test server.Tests`。
 
 预期步骤（不会变）：
 
