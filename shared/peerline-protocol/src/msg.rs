@@ -1,0 +1,675 @@
+//! 消息类型与序列化。
+//!
+//! 与 `docs/protocol.md` §3 / §4 一一对应；改协议的顺序是「先改文档，再改这里」。
+//!
+//! 帧头里的 `type` 字段决定负载怎么解，所以这里不把类型塞进 JSON（不重复表达），
+//! 而是用一个宏把「编号 ↔ 变体 ↔ 负载结构体」绑在一起 —— 三处写错任何一处都编译不过。
+
+use serde::{Deserialize, Serialize};
+
+/// 协议层错误。JSON 解析失败必须变成错误返回，**不能 panic**：
+/// 对端一个畸形帧就能让服务端整个进程退出，是 DoS 入口。
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolError {
+    /// 负载不是合法 JSON，或字段类型不符。
+    #[error("负载解析失败: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// 空负载。`PING` / `PONG` 这类纯信号帧用它，序列化为 `{}`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Empty {}
+
+/// 好友列表 / 搜索结果里的一条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendItem {
+    pub user_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    pub online: bool,
+}
+
+/// 搜索结果里与当前账号的关系。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    /// 不是好友，可以添加
+    None,
+    /// 已是好友
+    Friend,
+    /// 我已申请，等待对方处理
+    PendingOut,
+    /// 对方申请了我，待我处理
+    PendingIn,
+}
+
+/// 搜索结果项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchItem {
+    pub user_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    pub relation: Relation,
+}
+
+// ---------------------------------------------------------------------------
+// 控制通道负载（客户端 ↔ 服务端）
+// ---------------------------------------------------------------------------
+
+/// 登录请求。`password_hash` 是客户端 PBKDF2 派生的结果，明文口令不出本机。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Login {
+    pub username: String,
+    pub password_hash: String,
+}
+
+/// 登录成功。`token` 用于后续所有控制帧的归属校验。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginOk {
+    pub user_id: String,
+    pub token: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// 登录失败。`code` 见 `docs/protocol.md` §5。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginErr {
+    pub code: u16,
+    pub message: String,
+}
+
+/// 注册请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Register {
+    pub username: String,
+    pub password_hash: String,
+    pub nickname: String,
+}
+
+/// 注册结果。失败时 `code` / `message` 才有值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<u16>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// 上报 P2P 监听端点。
+///
+/// 服务端只是把这份信息转给好友，**不参与连接**；`cert_fingerprint` 让对端能校验
+/// TLS 证书归属，是 P2P 身份校验的信任起点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Endpoint {
+    pub listen_port: u16,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    pub cert_fingerprint: String,
+}
+
+/// 好友列表响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendListResp {
+    pub items: Vec<FriendItem>,
+}
+
+/// 搜索用户请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendSearch {
+    pub keyword: String,
+}
+
+/// 搜索用户响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendSearchResult {
+    pub items: Vec<SearchItem>,
+}
+
+/// 发送好友申请。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendAdd {
+    pub to_user_id: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// 收到好友申请（服务端推给被申请方）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendReq {
+    pub from_user_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// 同意好友申请。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendAccept {
+    pub from_user_id: String,
+}
+
+/// 好友关系已建立（双方都会收到）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendAdded {
+    pub friend: FriendItem,
+}
+
+/// 在线状态变化。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Presence {
+    pub user_id: String,
+    pub online: bool,
+}
+
+/// 查询某好友的直连端点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerQuery {
+    pub user_id: String,
+}
+
+/// 好友直连端点。`online == false` 时其它字段无意义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerEndpoint {
+    pub user_id: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub port: u16,
+    pub online: bool,
+    #[serde(default)]
+    pub cert_fingerprint: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// P2P 通道负载（客户端 ↔ 客户端）
+// ---------------------------------------------------------------------------
+
+/// 建连后的第一个帧：声明自己是谁。
+///
+/// 注意它只是「声明」。被动方必须拿这里声明的 `user_id` 去和 TLS 证书指纹反查出的身份比对，
+/// 否则任何人都能自称是别人（见 `docs/protocol.md` §7 的待决项）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hello {
+    pub user_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    pub ts: i64,
+    #[serde(default)]
+    pub sign: Option<String>,
+}
+
+/// 文本消息。
+///
+/// `burn` 与 `reveal_sec` 是阅后即焚的可选字段：老版本客户端不认识它们，靠 `#[serde(default)]`
+/// 兼容 —— 反序列化不会因为缺字段失败，只是当作普通消息处理。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Text {
+    pub msg_id: String,
+    pub ts: i64,
+    pub content: String,
+    #[serde(default)]
+    pub burn: Option<bool>,
+    #[serde(default)]
+    pub reveal_sec: Option<u8>,
+}
+
+/// 送达回执。收到它才把气泡从「发送中」改成「已送达」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ack {
+    pub msg_id: String,
+    pub ts: i64,
+}
+
+/// 正在输入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Typing {
+    pub is_typing: bool,
+}
+
+/// 已读回执（本期协议保留、产品暂不使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Read {
+    pub msg_id: String,
+}
+
+/// 文件提议。闪照图片时 `burn = true`，并带上 AES-256-GCM 的密钥与 nonce 前缀。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOffer {
+    /// 会话内自增的文件编号。二进制块帧头也是 u32，两处必须一致。
+    pub file_id: u32,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub chunk_size: u32,
+    #[serde(default)]
+    pub burn: Option<bool>,
+    #[serde(default)]
+    pub aes_key: Option<String>,
+    #[serde(default)]
+    pub iv: Option<String>,
+}
+
+/// 同意接收。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileAccept {
+    pub file_id: u32,
+}
+
+/// 拒绝接收。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileReject {
+    pub file_id: u32,
+    pub reason: String,
+}
+
+/// 文件发送完毕，接收方据此校验整体 SHA-256。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDone {
+    pub file_id: u32,
+    pub sha256: String,
+}
+
+/// 文件通道错误。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileError {
+    pub file_id: u32,
+    pub reason: String,
+}
+
+/// 关闭会话前的礼貌帧。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bye {
+    pub reason: String,
+}
+
+// ---------------------------------------------------------------------------
+// 枚举生成
+// ---------------------------------------------------------------------------
+
+/// 把「type 编号 / 变体名 / 负载类型」三者绑定，自动生成 `ty()`、`encode()`、`decode()`。
+///
+/// 手写 31 个 match 分支最容易出的是「编号写错」和「漏了一个」，
+/// 而这两种错误编译器帮不上忙 —— 用一处声明生成全部实现就没这个空间。
+macro_rules! msg_set {
+    ($name:ident, [$(($ty:literal, $doc:literal, $variant:ident, $payload:ty)),* $(,)?]) => {
+        /// 协议消息。编号与 `docs/protocol.md` 的表一一对应。
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum $name {
+            $(
+                #[doc = $doc]
+                $variant($payload),
+            )*
+        }
+
+        impl $name {
+            /// 该消息在帧头里占用的 `type` 编号。
+            pub fn ty(&self) -> u8 {
+                match self {
+                    $(Self::$variant(_) => $ty,)*
+                }
+            }
+
+            /// 序列化为 JSON 负载（不含 8 字节帧头，帧头由 `frame` 模块负责）。
+            pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+                Ok(match self {
+                    $(Self::$variant(payload) => serde_json::to_vec(payload)?,)*
+                })
+            }
+
+            /// 按 type 反序列化。
+            ///
+            /// 未知 type 返回 `Ok(None)`：新版本定义的消息到达旧版本时，旧版本应忽略而非断开，
+            /// 这是 `docs/protocol.md` §6 的向前兼容契约。
+            pub fn decode(ty: u8, body: &[u8]) -> Result<Option<Self>, ProtocolError> {
+                Ok(Some(match ty {
+                    $($ty => Self::$variant(serde_json::from_slice(body)?),)*
+                    _ => return Ok(None),
+                }))
+            }
+        }
+    };
+}
+
+msg_set!(
+    ControlMsg,
+    [
+        (1, "登录请求", Login, Login),
+        (2, "登录成功", LoginOk, LoginOk),
+        (3, "登录失败", LoginErr, LoginErr),
+        (4, "注册请求", Register, Register),
+        (5, "注册结果", RegisterResult, RegisterResult),
+        (6, "上报 P2P 端点", Endpoint, Endpoint),
+        (7, "请求好友列表", FriendListReq, Empty),
+        (8, "好友列表响应", FriendListResp, FriendListResp),
+        (9, "搜索用户", FriendSearch, FriendSearch),
+        (10, "搜索结果", FriendSearchResult, FriendSearchResult),
+        (11, "发送好友申请", FriendAdd, FriendAdd),
+        (12, "收到好友申请", FriendReq, FriendReq),
+        (13, "同意好友申请", FriendAccept, FriendAccept),
+        (14, "好友关系已建立", FriendAdded, FriendAdded),
+        (15, "在线状态变化", Presence, Presence),
+        (16, "查询对端端点", PeerQuery, PeerQuery),
+        (17, "对端端点响应", PeerEndpoint, PeerEndpoint),
+        (18, "心跳", Ping, Empty),
+        (19, "心跳应答", Pong, Empty),
+    ]
+);
+
+msg_set!(
+    P2pMsg,
+    [
+        (20, "建连后声明身份", Hello, Hello),
+        (21, "文本消息", Text, Text),
+        (22, "送达回执", Ack, Ack),
+        (23, "正在输入", Typing, Typing),
+        (24, "已读回执", Read, Read),
+        (30, "文件提议", FileOffer, FileOffer),
+        (31, "同意接收", FileAccept, FileAccept),
+        (32, "拒绝接收", FileReject, FileReject),
+        (34, "文件传输完成", FileDone, FileDone),
+        (35, "文件通道错误", FileError, FileError),
+        (39, "关闭会话", Bye, Bye),
+    ]
+);
+
+// ---------------------------------------------------------------------------
+// 二进制块帧（不走 JSON）
+// ---------------------------------------------------------------------------
+
+/// `FILE_CHUNK(33)` 的 8 字节二进制头。
+///
+/// 文件块若 base64 进 JSON，体积膨胀 33%、解析也慢，所以这一种消息的负载是裸字节：
+/// `[file_id:u32][seq:u32][data...]`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileChunkHeader {
+    /// 与 `FileOffer.file_id` 对应。
+    pub file_id: u32,
+    /// 块序号，从 0 开始；同时用作闪照分块加密的 nonce 计数。
+    pub seq: u32,
+}
+
+/// `FILE_CHUNK` 的 type 编号。
+pub const FILE_CHUNK: u8 = 33;
+
+impl FileChunkHeader {
+    /// 固定长度。
+    pub const LEN: usize = 8;
+
+    /// 序列化为 8 字节（大端）。
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut buf = [0u8; Self::LEN];
+        buf[0..4].copy_from_slice(&self.file_id.to_be_bytes());
+        buf[4..8].copy_from_slice(&self.seq.to_be_bytes());
+        buf
+    }
+
+    /// 从负载前 8 字节解析。
+    pub fn decode(body: &[u8]) -> Option<(Self, &[u8])> {
+        if body.len() < Self::LEN {
+            return None;
+        }
+        let header = Self {
+            file_id: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+            seq: u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+        };
+        Some((header, &body[Self::LEN..]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn friend() -> FriendItem {
+        FriendItem {
+            user_id: "u2".into(),
+            nickname: "二号".into(),
+            avatar: Some("a3".into()),
+            signature: None,
+            online: true,
+        }
+    }
+
+    /// 每种控制消息各一个样本。数量断言放在测试里，防止新增类型时忘了补样本。
+    fn control_samples() -> Vec<ControlMsg> {
+        vec![
+            ControlMsg::Login(Login {
+                username: "alice".into(),
+                password_hash: "pbkdf2$1$x$y".into(),
+            }),
+            ControlMsg::LoginOk(LoginOk {
+                user_id: "u1".into(),
+                token: "t".into(),
+                nickname: "一号".into(),
+                avatar: None,
+            }),
+            ControlMsg::LoginErr(LoginErr {
+                code: 1001,
+                message: "用户名或密码错误".into(),
+            }),
+            ControlMsg::Register(Register {
+                username: "bob".into(),
+                password_hash: "h".into(),
+                nickname: "三号".into(),
+            }),
+            ControlMsg::RegisterResult(RegisterResult {
+                ok: false,
+                code: Some(1002),
+                message: Some("用户名已存在".into()),
+            }),
+            ControlMsg::Endpoint(Endpoint {
+                listen_port: 51234,
+                lan_ip: Some("192.168.1.5".into()),
+                cert_fingerprint: "ab".repeat(32),
+            }),
+            ControlMsg::FriendListReq(Empty {}),
+            ControlMsg::FriendListResp(FriendListResp {
+                items: vec![friend()],
+            }),
+            ControlMsg::FriendSearch(FriendSearch {
+                keyword: "bo".into(),
+            }),
+            ControlMsg::FriendSearchResult(FriendSearchResult {
+                items: vec![SearchItem {
+                    user_id: "u3".into(),
+                    nickname: "四号".into(),
+                    avatar: None,
+                    relation: Relation::PendingIn,
+                }],
+            }),
+            ControlMsg::FriendAdd(FriendAdd {
+                to_user_id: "u2".into(),
+                message: "我是隔壁的".into(),
+            }),
+            ControlMsg::FriendReq(FriendReq {
+                from_user_id: "u1".into(),
+                nickname: "一号".into(),
+                message: String::new(),
+            }),
+            ControlMsg::FriendAccept(FriendAccept {
+                from_user_id: "u1".into(),
+            }),
+            ControlMsg::FriendAdded(FriendAdded { friend: friend() }),
+            ControlMsg::Presence(Presence {
+                user_id: "u2".into(),
+                online: false,
+            }),
+            ControlMsg::PeerQuery(PeerQuery {
+                user_id: "u2".into(),
+            }),
+            ControlMsg::PeerEndpoint(PeerEndpoint {
+                user_id: "u2".into(),
+                ip: "10.0.0.2".into(),
+                port: 41000,
+                online: true,
+                cert_fingerprint: Some("cd".repeat(32)),
+            }),
+            ControlMsg::Ping(Empty {}),
+            ControlMsg::Pong(Empty {}),
+        ]
+    }
+
+    /// 每种 P2P 消息各一个样本（`FILE_CHUNK` 是二进制，单独测）。
+    fn p2p_samples() -> Vec<P2pMsg> {
+        vec![
+            P2pMsg::Hello(Hello {
+                user_id: "u1".into(),
+                nickname: "一号".into(),
+                avatar: None,
+                ts: 1_700_000_000_000,
+                sign: None,
+            }),
+            P2pMsg::Text(Text {
+                msg_id: "m1".into(),
+                ts: 1_700_000_000_001,
+                content: "在吗".into(),
+                burn: Some(true),
+                reveal_sec: Some(6),
+            }),
+            P2pMsg::Ack(Ack {
+                msg_id: "m1".into(),
+                ts: 1_700_000_000_002,
+            }),
+            P2pMsg::Typing(Typing { is_typing: true }),
+            P2pMsg::Read(Read {
+                msg_id: "m1".into(),
+            }),
+            P2pMsg::FileOffer(FileOffer {
+                file_id: 7,
+                name: "报告.pdf".into(),
+                size: 1024,
+                sha256: "ef".repeat(32),
+                chunk_size: 65536,
+                burn: Some(false),
+                aes_key: None,
+                iv: None,
+            }),
+            P2pMsg::FileAccept(FileAccept { file_id: 7 }),
+            P2pMsg::FileReject(FileReject {
+                file_id: 7,
+                reason: "空间不足".into(),
+            }),
+            P2pMsg::FileDone(FileDone {
+                file_id: 7,
+                sha256: "ef".repeat(32),
+            }),
+            P2pMsg::FileError(FileError {
+                file_id: 7,
+                reason: "校验失败".into(),
+            }),
+            P2pMsg::Bye(Bye {
+                reason: "正常关闭".into(),
+            }),
+        ]
+    }
+
+    #[test]
+    fn control_roundtrip_all_types() {
+        let samples = control_samples();
+        // 数量断言：`docs/protocol.md` §3 是 19 种，少了或多了一个都会在这里暴露。
+        assert_eq!(samples.len(), 19);
+        for msg in samples {
+            let body = msg.encode().unwrap();
+            let back = ControlMsg::decode(msg.ty(), &body).unwrap().unwrap();
+            assert_eq!(back, msg, "控制消息 type={} 往返失败", msg.ty());
+        }
+    }
+
+    #[test]
+    fn p2p_roundtrip_all_types() {
+        let samples = p2p_samples();
+        // §4 的 JSON 消息是 11 种，第 12 种 `FILE_CHUNK` 是二进制帧。
+        assert_eq!(samples.len(), 11);
+        for msg in samples {
+            let body = msg.encode().unwrap();
+            let back = P2pMsg::decode(msg.ty(), &body).unwrap().unwrap();
+            assert_eq!(back, msg, "P2P 消息 type={} 往返失败", msg.ty());
+        }
+    }
+
+    #[test]
+    fn unknown_type_is_ignored() {
+        // 契约：旧版本遇到新版本的消息，应忽略而不是断开连接。
+        assert!(ControlMsg::decode(99, b"{}").unwrap().is_none());
+        assert!(P2pMsg::decode(200, b"{}").unwrap().is_none());
+        // 已分配但未在枚举里的编号（如 25）同样走忽略分支。
+        assert!(P2pMsg::decode(25, b"{}").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_text_without_burn_fields_parses() {
+        // 模拟 M3.5 之前的老客户端发来的 TEXT：没有 burn / revealSec 两个字段。
+        let legacy = r#"{"msgId":"m9","ts":1,"content":"老版本"}"#.as_bytes();
+        let msg = P2pMsg::decode(21, legacy).unwrap().unwrap();
+        match msg {
+            P2pMsg::Text(t) => {
+                assert_eq!(t.content, "老版本");
+                assert_eq!(t.burn, None);
+                assert_eq!(t.reveal_sec, None);
+            }
+            other => panic!("应当是 Text，实际是 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_json_returns_error_not_panic() {
+        // 对端一个畸形帧不能让进程退出（DoS 入口）。
+        assert!(ControlMsg::decode(1, b"{not json").is_err());
+    }
+
+    #[test]
+    fn file_chunk_header_roundtrip() {
+        let mut body = FileChunkHeader {
+            file_id: 7,
+            seq: 42,
+        }
+        .encode()
+        .to_vec();
+        body.extend_from_slice(b"payload");
+
+        let (header, data) = FileChunkHeader::decode(&body).unwrap();
+        assert_eq!(header.file_id, 7);
+        assert_eq!(header.seq, 42);
+        assert_eq!(data, b"payload");
+
+        // 不足 8 字节要返回 None，不能越界 panic。
+        assert!(FileChunkHeader::decode(&body[..7]).is_none());
+    }
+}

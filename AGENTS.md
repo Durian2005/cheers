@@ -109,7 +109,7 @@ peerline/
 
 铁律：**先打通端到端最小闭环，再扩功能**。不要先写 UI 再补网络。
 
-任务卡：M0 已拆细，见 [docs/tasks/M0.md](docs/tasks/M0.md)（T0.1–T0.8）。后续阶段在上一阶段完成后拆分。
+任务卡：M0 已拆细，见 [docs/tasks/M0.md](docs/tasks/M0.md)（T0.1–T0.10）。后续阶段在上一阶段完成后拆分。
 
 提交：每个能跑的状态 commit 一次，`feat|fix|docs(模块): 说明`。
 

@@ -1,12 +1,15 @@
 //! PeerLine 应用层协议。
 //!
-//! 本 crate 是 `docs/protocol.md` 的可执行版本：帧格式、消息类型、错误码都在这里落地，
+//! 本 crate 是 `docs/protocol.md` 的可执行版本：帧格式、消息类型都在这里落地，
 //! 服务端与客户端共用同一份定义，避免两处各自声明枚举后悄悄漂移。
 //!
 //! 分两层：
 //! - [`frame`]：传输层无关的定界逻辑，泛型 `AsyncRead`/`AsyncWrite`，因此明文、TLS、
-//!   内存 duplex 都能用同一份代码（TLS 改造时这里零改动）。
-//! - `msg`：消息类型与序列化（T0.3 落地）。
+//!   内存 duplex 都能用同一份代码（T0.5 接 TLS 时这里零改动）。
+//! - [`msg`]：消息类型与序列化。
+
+pub mod frame;
+pub mod msg;
 
 /// 帧协议版本。握手时校验，不匹配直接断开。
 pub const PROTOCOL_VERSION: u8 = 1;
