@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["shared/peerline-protocol", "server"]
+# 服务端是 C# 项目（ADR-011），Rust workspace 只保留客户端要用的协议 crate。
+members = ["shared/peerline-protocol"]
 
 [workspace.package]
 version = "0.1.0"

@@ -4,6 +4,11 @@ target/
 *.pdb
 *.dSYM/
 
+# ---- .NET ----
+bin/
+obj/
+*.user
+
 # ---- Node / Vite ----
 node_modules/
 dist/
