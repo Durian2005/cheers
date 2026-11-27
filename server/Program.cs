@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Peerline.Server.Security;
 
 namespace Peerline.Server;
 
@@ -29,9 +30,22 @@ internal static class Program
             return 2;
         }
 
+        // 身份是 TLS 的根：先加载再开端口，证书坏了就别假装能提供服务。
+        Identity identity;
+        try
+        {
+            identity = Identity.LoadOrCreate(Identity.DefaultDirectory);
+        }
+        catch (IdentityException ex)
+        {
+            Console.Error.WriteLine($"[peerline] 身份不可用：{ex.Message}");
+            return 1;
+        }
+
         using var listener = new TcpListener(address, port);
         listener.Start();
         Console.WriteLine($"[peerline] 监听 {address}:{port}");
+        Console.WriteLine($"server fingerprint = {identity.Fingerprint}");
 
         // Ctrl+C 走正常退出路径：关掉 listener 让 AcceptTcpClientAsync 抛取消，而不是硬杀进程。
         using var cts = new CancellationTokenSource();

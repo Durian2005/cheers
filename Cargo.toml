@@ -35,7 +35,15 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
 ] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-rcgen = "0.13"
+
+# 证书生成：同样走 ring，避免把 aws-lc-rs 带回来。
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+# PEM 读取：与 rcgen 的写出格式配套使用，避免手写 base64 解析。
+rustls-pemfile = "2"
+
+# 证书有效期计算（rcgen 用 time 的 OffsetDateTime）。
+time = "0.3"
 
 # 摘要与编码
 sha2 = "0.10"
