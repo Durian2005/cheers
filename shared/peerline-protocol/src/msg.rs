@@ -16,6 +16,23 @@ pub enum ProtocolError {
     Json(#[from] serde_json::Error),
 }
 
+/// 解析负载；空负载按 `{}` 处理。
+///
+/// 协议 §2.1 允许 `body_len = 0` 的纯信号帧（`FRIEND_LIST_REQ` / `PING` / `PONG`）。
+/// 对需要字段的消息，`{}` 同样解不出来，错误会照常返回 —— 这里只是让「空对象」与「零字节」
+/// 两种写法等价，不放松字段校验。
+fn decode_body<T>(body: &[u8]) -> Result<T, ProtocolError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    if body.is_empty() {
+        if let Ok(value) = serde_json::from_slice(b"{}") {
+            return Ok(value);
+        }
+    }
+    Ok(serde_json::from_slice(body)?)
+}
+
 /// 空负载。`PING` / `PONG` 这类纯信号帧用它，序列化为 `{}`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
@@ -339,6 +356,12 @@ macro_rules! msg_set {
         }
 
         impl $name {
+            /// 本枚举覆盖的全部 type 编号（`FILE_CHUNK` 单独走二进制，不在其中）。
+            ///
+            /// 契约样本测试用它与 `fixtures` 目录的实际类型集合比对：新增消息会自动出现在这里，
+            /// 样本没跟上测试就红。
+            pub const ALL_TYPES: &'static [u8] = &[$($ty),*];
+
             /// 该消息在帧头里占用的 `type` 编号。
             pub fn ty(&self) -> u8 {
                 match self {
@@ -359,7 +382,7 @@ macro_rules! msg_set {
             /// 这是 `docs/protocol.md` §6 的向前兼容契约。
             pub fn decode(ty: u8, body: &[u8]) -> Result<Option<Self>, ProtocolError> {
                 Ok(Some(match ty {
-                    $($ty => Self::$variant(serde_json::from_slice(body)?),)*
+                    $($ty => Self::$variant(decode_body(body)?),)*
                     _ => return Ok(None),
                 }))
             }
@@ -605,6 +628,8 @@ mod tests {
         let samples = control_samples();
         // 数量断言：`docs/protocol.md` §3 是 19 种，少了或多了一个都会在这里暴露。
         assert_eq!(samples.len(), 19);
+        // 与宏生成的类型清单对齐：新增消息但没补样本时，这两个数字会对不上。
+        assert_eq!(samples.len(), ControlMsg::ALL_TYPES.len());
         for msg in samples {
             let body = msg.encode().unwrap();
             let back = ControlMsg::decode(msg.ty(), &body).unwrap().unwrap();
@@ -617,6 +642,7 @@ mod tests {
         let samples = p2p_samples();
         // §4 的 JSON 消息是 11 种，第 12 种 `FILE_CHUNK` 是二进制帧。
         assert_eq!(samples.len(), 11);
+        assert_eq!(samples.len(), P2pMsg::ALL_TYPES.len());
         for msg in samples {
             let body = msg.encode().unwrap();
             let back = P2pMsg::decode(msg.ty(), &body).unwrap().unwrap();
@@ -631,6 +657,25 @@ mod tests {
         assert!(P2pMsg::decode(200, b"{}").unwrap().is_none());
         // 已分配但未在枚举里的编号（如 25）同样走忽略分支。
         assert!(P2pMsg::decode(25, b"{}").unwrap().is_none());
+    }
+
+    #[test]
+    fn empty_body_decodes_signal_messages() {
+        // 协议 §2.1 允许 body_len = 0：纯信号帧等价于空对象。
+        assert_eq!(
+            ControlMsg::decode(7, b"").unwrap(),
+            Some(ControlMsg::FriendListReq(Empty {}))
+        );
+        assert_eq!(
+            ControlMsg::decode(18, b"").unwrap(),
+            Some(ControlMsg::Ping(Empty {}))
+        );
+        assert_eq!(
+            ControlMsg::decode(19, b"").unwrap(),
+            Some(ControlMsg::Pong(Empty {}))
+        );
+        // 需要字段的消息不能因为「空」就凭空成功。
+        assert!(ControlMsg::decode(1, b"").is_err());
     }
 
     #[test]
