@@ -1,0 +1,22 @@
+[package]
+name = "peerline-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PeerLine 桌面客户端（Tauri v2 外壳）"
+
+[lib]
+# Tauri v2 的约定：业务逻辑放 lib，main 只做入口。
+# 这样移动端与测试都能直接链接 lib，而不必启动一个窗口。
+name = "peerline_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+# 默认特性包含 wry（Windows 上走 WebView2），不要关。
+tauri = { version = "2.11.5", features = [] }
+serde.workspace = true
+serde_json.workspace = true

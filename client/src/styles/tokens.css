@@ -1,0 +1,67 @@
+/**
+ * 设计 token —— 唯一真源。
+ *
+ * 组件里禁止出现裸色值、裸圆角、裸间距：改主题只改这里。
+ * 与 docs/tasks/M0.md T0.7 的最小集一一对应，新增/改值要同步任务卡，
+ * 否则「设计 token 驱动」这句话就不成立。
+ */
+:root {
+  /* 底色与层次：从最深到最浅，界面层次只靠这五级拉开 */
+  --bg: #12141a;
+  --bg-elevated: #151821;
+  --panel: #181b23;
+  --panel-hover: #1e222c;
+  --panel-active: #232833;
+  --border: #242833;
+  --border-strong: #2f3543;
+
+  /* 文本三级：正文 / 次要 / 不可用 */
+  --text: #e6e8ef;
+  --text-dim: #8b90a0;
+  --text-faint: #5d6474;
+
+  /* 主色与语义色 */
+  --accent: #4f7cff;
+  --accent-hover: #6a90ff;
+  --accent-soft: rgba(79, 124, 255, 0.14);
+  --danger: #e5484d;
+  --danger-soft: rgba(229, 72, 77, 0.16);
+  --ok: #35c07f;
+  --warn: #e0a33e;
+
+  /* 圆角：10–14px，胶囊用 full */
+  --r-sm: 10px;
+  --r-md: 12px;
+  --r-lg: 14px;
+  --r-full: 999px;
+
+  /* 间距：8px 栅格；--sp-1 只用于图标与文字的微调 */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+
+  /* 字号 */
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 20px;
+
+  /* 动效：120–200ms，节奏只在这里调 */
+  --ease: cubic-bezier(0.2, 0, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+
+  /* 结构尺寸：三栏宽度与两条横条，组件不得各写各的 */
+  --titlebar-h: 40px;
+  --statusbar-h: 28px;
+  --rail-w: 64px;
+  --list-w: 280px;
+
+  /* 阴影只给浮层用，平面区域靠边框分层 */
+  --shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.32);
+}

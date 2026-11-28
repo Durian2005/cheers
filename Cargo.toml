@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
-# 服务端是 C# 项目（ADR-011），Rust workspace 只保留客户端要用的协议 crate。
-members = ["shared/peerline-protocol"]
+# 服务端是 C# 项目（ADR-011），Rust workspace 只含客户端相关 crate。
+# 客户端壳挂在这里而不是自带独立 workspace：共享一份 Cargo.lock，
+# 协议 crate 与 Tauri 用同一套依赖解析结果，避免两处 rustls 版本漂移。
+members = ["shared/peerline-protocol", "client/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
