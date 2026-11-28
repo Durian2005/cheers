@@ -20,3 +20,17 @@ tauri-build = { version = "2.6.3", features = [] }
 tauri = { version = "2.11.5", features = [] }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+
+# 协议与传输：帧编解码、消息类型、TLS pinning 全部复用协议 crate，
+# 客户端不另写一份 —— 两份实现必然漂移，契约样本也就白做了。
+peerline-protocol.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+# 信任记录里的 first_seen 时间戳。只用于排查，不参与判断。
+time.workspace = true
+
+[dev-dependencies]
+# 测试里要起一个本地 TLS 服务端，需要自己解 PEM。
+rustls-pemfile.workspace = true

@@ -13,7 +13,7 @@
 > 当前状态：**M0 进行中**。架构、协议、数据模型已定稿；协议层两侧（Rust crate 与 C# 项目）已落地，
 > 并用同一批契约样本互相校验；两侧身份（自签证书、私钥、指纹）已落地并做过跨语言比对；
 > 服务端控制通道已用 TLS 接入，PING/PONG 可往返；桌面客户端外壳（Tauri v2 + Vue 3）已出窗口，
-> 自绘标题栏可最小化/最大化/关闭。客户端与业务功能尚未接入，正在进行 T0.8（联接服务端 + TOFU 指纹）。
+> 并能连上服务端、按 TOFU 记录并校验指纹、测出往返毫秒。账号、好友、P2P 聊天尚未开始。
 > 本 README 描述设计目标与验收标准，不含"已完成"的虚假声明。
 
 ---
@@ -92,9 +92,9 @@ peerline/
 
 ## 快速开始
 
-> 现在能跑的是：服务端（TLS 控制通道 + PING/PONG）与客户端界面外壳（三栏布局与自绘标题栏，
-> 尚未联接服务端）。第 1 步的 MongoDB 要到 M1 接账号时才用得上；三步命令本身不会再变。
-> 自动化测试：`cargo test -p peerline-protocol` 与 `dotnet test server.Tests`。
+> 现在能跑的是：服务端（TLS 控制通道 + PING/PONG）与客户端（界面外壳 + 点状态栏探测连通性，
+> 首次连接记录服务端指纹，之后严格比对）。第 1 步的 MongoDB 要到 M1 接账号时才用得上；三步命令本身不会再变。
+> 自动化测试：`cargo test -p peerline-protocol`、`cargo test -p peerline-client`、`dotnet test server.Tests`。
 
 预期步骤（不会变）：
 

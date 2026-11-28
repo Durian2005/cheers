@@ -2299,10 +2299,17 @@ dependencies = [
 name = "peerline-client"
 version = "0.1.0"
 dependencies = [
+ "peerline-protocol",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

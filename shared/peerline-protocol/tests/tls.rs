@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use peerline_protocol::identity::Identity;
-use peerline_protocol::tls::{build_client_config, peer_fingerprint, TlsError};
+use peerline_protocol::tls::{
+    build_client_config, build_client_config_tofu, peer_fingerprint, TlsError,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ServerConfig, SupportedProtocolVersion};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -212,4 +214,49 @@ fn peer_fingerprint_requires_a_certificate() {
         peer_fingerprint(Some(std::slice::from_ref(&cert))).as_deref(),
         Some(identity.fingerprint())
     );
+}
+
+/// TOFU 配置是"先握手、后认人"：接受未知证书，但必须能把指纹报出来。
+/// 客户端据此落库；下次连接换回 `build_client_config` 的严格模式。
+#[tokio::test]
+async fn tofu_config_accepts_unknown_cert_and_reports_fingerprint() {
+    let dir = TempDir::new("tofu");
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let (cert, key) = key_material(&identity);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let acceptor = TlsAcceptor::from(server_config(cert, key, None));
+    let server_task = tokio::spawn(async move {
+        let mut stream = acceptor.accept(server_io).await?;
+        stream.write_all(b"pong").await?;
+        stream.shutdown().await
+    });
+
+    let client = build_client_config_tofu().expect("TOFU 配置应能构建");
+    let connector = TlsConnector::from(Arc::new(client));
+    let mut stream = connector
+        .connect(
+            ServerName::try_from("localhost").expect("localhost 不是合法 SNI"),
+            client_io,
+        )
+        .await
+        .expect("TOFU 配置应接受未知证书");
+
+    let observed = peer_fingerprint(stream.get_ref().1.peer_certificates())
+        .expect("握手后应能取到对端证书指纹");
+    assert_eq!(
+        observed,
+        identity.fingerprint(),
+        "TOFU 报出的指纹必须与证书真实指纹一致"
+    );
+
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.expect("应收到服务端数据");
+    assert_eq!(&buf, b"pong");
+
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("服务端任务超时")
+        .expect("服务端任务 panic")
+        .expect("服务端写回应失败");
 }

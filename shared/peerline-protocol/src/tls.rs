@@ -53,6 +53,27 @@ pub fn build_client_config(expected_fingerprint: &str) -> Result<ClientConfig, T
     Ok(config)
 }
 
+/// 构建首次连接（TOFU）用的客户端配置：**接受未知证书，但签名照常校验**。
+///
+/// 与 [`build_client_config`] 的分工（调用方必须遵守，否则 TOFU 会退化成"随便谁都能连"）：
+/// - 信任存储里**没有**该地址时，握手前无从得知指纹，只能用这个配置；
+/// - 握手后立刻用 [`peer_fingerprint`] 取指纹落库；
+/// - 一旦存储里**有**记录，必须换回 [`build_client_config`]——指纹不符会在握手阶段就失败，
+///   不会走到应用层。
+///
+/// 这不是"降级明文"：TLS 照常、签名照常，只是把"对端是谁"的判断推迟到拿到证书之后。
+pub fn build_client_config_tofu() -> Result<ClientConfig, TlsError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TofuVerifier { provider }))
+        .with_no_client_auth();
+
+    Ok(config)
+}
+
 /// 从对端证书链里取出叶子证书的指纹。
 ///
 /// 空链返回 `None`：调用方应把它当作校验失败，而不是「没有指纹所以放行」。
@@ -99,12 +120,7 @@ impl ServerCertVerifier for PinnedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        check_tls12_signature(&self.provider, message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -113,12 +129,7 @@ impl ServerCertVerifier for PinnedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        check_tls13_signature(&self.provider, message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -126,6 +137,85 @@ impl ServerCertVerifier for PinnedVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+/// 首次连接用的校验器：照单全收证书，但要求对端能正确签名。
+///
+/// 存在的理由只有一个——TOFU 在握手前不可能知道指纹。它把身份判断推迟到
+/// 握手之后（`peer_fingerprint` + 落库），而不是省掉判断。
+#[derive(Debug)]
+struct TofuVerifier {
+    /// 与 [`PinnedVerifier`] 共用同一套算法集合。
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for TofuVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        // 故意放行证书链：此时还不知道该信谁。调用方拿到连接后必须立刻
+        // 用 peer_fingerprint 取值并写入信任存储；已有记录时不允许走到这里。
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        check_tls12_signature(&self.provider, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        check_tls13_signature(&self.provider, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+// 签名校验只有这一处实现，两个 verifier 都调它：
+// 想"少写点"而在这里返回 Ok，等于让整条 TLS 只剩加密、没有身份。
+fn check_tls12_signature(
+    provider: &CryptoProvider,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, Error> {
+    rustls::crypto::verify_tls12_signature(
+        message,
+        cert,
+        dss,
+        &provider.signature_verification_algorithms,
+    )
+}
+
+fn check_tls13_signature(
+    provider: &CryptoProvider,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, Error> {
+    rustls::crypto::verify_tls13_signature(
+        message,
+        cert,
+        dss,
+        &provider.signature_verification_algorithms,
+    )
 }
 
 /// 指纹格式：64 位、仅 0-9a-f。
