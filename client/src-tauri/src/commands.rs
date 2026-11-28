@@ -88,7 +88,13 @@ pub async fn ping_server(state: State<'_, AppState>, addr: String) -> Result<Pin
 
     let mut store = match TrustStore::open(&state.trust_path) {
         Ok(store) => store,
-        Err(err) => return Ok(PingResult::failure("trust_storage", err.to_string())),
+        // 带上路径：信任记录坏了的时候，用户唯一能做的动作就是去检查这个文件
+        Err(err) => {
+            return Ok(PingResult::failure(
+                "trust_storage",
+                format!("{err}（{}）", state.trust_path.display()),
+            ))
+        }
     };
 
     Ok(match ctrl::ping(&addr, &mut store).await {

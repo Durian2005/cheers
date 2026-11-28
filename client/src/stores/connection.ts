@@ -11,7 +11,7 @@
 
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { pingServer } from '../api/tauri'
+import { pingServer, type PingResult } from '../api/tauri'
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'failed'
 
@@ -66,6 +66,8 @@ export const useConnectionStore = defineStore('connection', () => {
         return 'TLS 握手失败'
       case 'not_in_tauri':
         return '当前不在桌面外壳内运行'
+      case 'invoke_failed':
+        return '后台调用失败，详情见日志'
       default:
         return raw ?? '连接失败'
     }
@@ -81,7 +83,18 @@ export const useConnectionStore = defineStore('connection', () => {
     errorText.value = null
     notice.value = null
 
-    const result = await pingServer(target)
+    // invoke 失败会 reject（命令 panic、序列化出错、命令未注册）。不接住的话
+    // 状态会永远停在 connecting，按钮永久禁用，看起来像卡死。
+    let result: PingResult
+    try {
+      result = await pingServer(target)
+    } catch (err) {
+      status.value = 'failed'
+      errorCode.value = 'invoke_failed'
+      errorText.value = err instanceof Error ? err.message : String(err)
+      flash('后台调用失败，详情见日志')
+      return
+    }
 
     if (result.ok) {
       status.value = 'connected'

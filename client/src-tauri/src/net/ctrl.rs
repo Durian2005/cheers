@@ -137,12 +137,18 @@ pub async fn ping(addr: &str, store: &mut TrustStore) -> Result<PingReport, Ctrl
         .map_err(|err| CtrlError::Protocol(err.to_string()))?;
 
     let started = Instant::now();
-    write_frame(
-        &mut stream,
-        Header::new(ping.ty(), body.len() as u32),
-        &body,
+    // 写也要设超时：对端不读时 send buffer 会满，write_all 会一直阻塞。
+    // 只给读设超时的话，界面会永久停在"连接中"，而互斥锁还握在命令手里。
+    timeout(
+        PING_TIMEOUT,
+        write_frame(
+            &mut stream,
+            Header::new(ping.ty(), body.len() as u32),
+            &body,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| CtrlError::Timeout("发送心跳", PING_TIMEOUT))??;
 
     let (header, payload) = timeout(PING_TIMEOUT, read_frame(&mut stream))
         .await

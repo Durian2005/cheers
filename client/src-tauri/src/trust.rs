@@ -9,8 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -112,24 +112,9 @@ impl TrustStore {
             .join(TRUST_FILE_NAME)
     }
 
-    /// 存储文件位置，出错时用于提示"删哪个文件"。
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// 已记录的指纹。
     pub fn expected(&self, host: &str) -> Option<&str> {
         self.hosts.get(host).map(|entry| entry.fingerprint.as_str())
-    }
-
-    /// 记录条数。
-    pub fn len(&self) -> usize {
-        self.hosts.len()
-    }
-
-    /// 是否为空表。
-    pub fn is_empty(&self) -> bool {
-        self.hosts.is_empty()
     }
 
     /// 比对指纹，首次见到就落盘记录。
@@ -168,7 +153,16 @@ impl TrustStore {
         })?;
 
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, payload)?;
+
+        // 先写进临时文件并 fsync，再改名覆盖。
+        // 只 rename 不 fsync 的话，断电后可能得到一个 0 字节文件：
+        // 下次启动会把它当成"没有记录"，于是重新 TOFU——静默丢掉了信任根。
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(payload.as_bytes())?;
+            file.sync_all()?;
+        }
+
         fs::rename(&tmp, &self.path)?;
         Ok(())
     }
