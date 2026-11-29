@@ -93,14 +93,16 @@ peerline/
 ## 快速开始
 
 > 现在能跑的是：服务端（TLS 控制通道 + PING/PONG）与客户端（界面外壳 + 点状态栏探测连通性，
-> 首次连接记录服务端指纹，之后严格比对）。第 1 步的 MongoDB 要到 M1 接账号时才用得上；三步命令本身不会再变。
+> 首次连接记录服务端指纹，之后严格比对）。数据库初始化脚本已就绪，账号相关的读写要等 M1。
 > 自动化测试：`cargo test -p peerline-protocol`、`cargo test -p peerline-client`、`dotnet test server.Tests`。
+> 前置工具：除 MongoDB Server 外还要装 **mongosh**（官方 zip 解压即可，Server 安装包不含它）。
 
 预期步骤（不会变）：
 
 ```bash
-# 1. 确保本机 MongoDB 在运行
+# 1. 确保本机 MongoDB 在运行，并初始化库、索引与演示账号（可重复执行）
 mongosh --eval "db.adminCommand({ping:1})"
+mongosh --file scripts/init-db.js
 
 # 2. 起信令服务端（默认 0.0.0.0:9000）
 dotnet run --project server
