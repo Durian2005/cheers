@@ -134,5 +134,5 @@
    落库格式与 §2.1 一致：`pbkdf2$<iter>$<salt_b64>$<hash_b64>`（盐 16 字节、派生 32 字节）。
 3. 日志中禁止出现任何 `passwordHash` / `token` 原文。
 
-> 演示账号的固定哈希（口令 `Demo#2026`）在 `scripts/init-db.js` 里，盐为常量以保证脚本幂等；
+> 演示账号的固定哈希（口令 `Demo#2026`）在 `scripts/init-db.js` 里，盐由 username 确定性派生（同第 1 条规则）以保证脚本幂等；
 > Node 与 Python 两种实现复算结果一致。
