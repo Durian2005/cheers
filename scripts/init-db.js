@@ -23,18 +23,30 @@ const client = db.getSiblingDB(CLIENT_DB);
  * 生产/真实使用不需要也不应该保留这两个账号。
  *
  * passwordHash 的算法（docs/data-model.md §5）：
- *   1. 客户端：PBKDF2-HMAC-SHA256(明文, 盐A, 10000 次, 32B) → 拼成 `pbkdf2$10000$<盐A>$<结果>`
+ *   1. 客户端：saltA = SHA-256("peerline:" + username) 前 16 字节（确定性派生，不是随机数——
+ *      服务端二次哈希是对整串的确定性函数，客户端每次换随机盐就永远登录不上）；
+ *      PBKDF2-HMAC-SHA256(明文, saltA, 10000 次, 32B) → 拼成 `pbkdf2$10000$<盐A>$<结果>`
  *   2. 服务端：对上一步那**整串字符串**再做一次同样的 PBKDF2（盐B）→ 落库
  * 因此库里存的不是明文的哈希，而是"客户端哈希的哈希"：即使库泄露，也不能直接拿去重放登录。
  *
- * 这两个盐是写死的常量而不是随机生成：脚本必须幂等，每次跑出来的 passwordHash 要一模一样，
- * 否则重复执行会把演示账号的凭据改掉，M1 联调时就会莫名其妙登录失败。
- * 复算方式（node -e ...）见提交说明；Python/Node 两种实现算出的值一致。
+ * 盐A/盐B 都从 username 确定性派生（盐B 加 "peerline:stage2:" 前缀避免与盐A 同源）：
+ * 脚本幂等要求每次复算结果一致，而确定性派生让"复算"不需要任何秘密，
+ * 任何人拿这份脚本都能逐字节重算出这些常量——演示账号本就只有演示价值，这正是想要的性质。
+ * 复算方式（node -e 与 python 各一份）见提交说明；两套实现输出逐字符一致。
  */
+// 落库值：对上面整串再做一次 PBKDF2 的结果（demo_a 旧常量是一段式格式，2026-11-29 修正，见 M1.md T1.0）
 const DEMO_PASSWORD_HASH_A =
-  'pbkdf2$10000$cGVlcmxpbmUtc3RvcmUtMQ==$BwSpAqYGofU+PT5AYzsu82KkZfMiWpqyYxLbeNvrbys=';
+  'pbkdf2$10000$G20VFVoyXOOKNCOhH9lbqg==$LIb6v+DK7KGTnRqKLy5GP3L0iKUtyHsGA/rvotgo38s=';
 const DEMO_PASSWORD_HASH_B =
-  'pbkdf2$10000$cGVlcmxpbmUtc3RvcmUtMg==$BWhFFFXPF6Ta3mouU+I5bESIQ2v0lbuzpdTvuGle2Vo=';
+  'pbkdf2$10000$NtZDGWTFbHNfnzL+E1cNTA==$3qwqpTJSnvA4puMQ7yC99/RJd7TnL2ZpOYz/BojRTT0=';
+
+// 期望的客户端一段式整串（不落库，仅作对拍基准）：
+// 客户端登录时用确定性盐派生出的 stage1 应与这里的值逐字符相同，
+// 服务端对它二次哈希后应恰好等于上面对应的落库值——三条常量构成一条可独立验证的链。
+const DEMO_STAGE1_A =
+  'pbkdf2$10000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8=';
+const DEMO_STAGE1_B =
+  'pbkdf2$10000$OVbVWwU0z1Lhiy7WhRb7Pg==$RKdliW6bY9m6/rcV+p8SCNM9ocXyyLYG2KsCSWSVxLM=';
 
 const DEMO_USERS = [
   {
