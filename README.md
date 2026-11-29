@@ -3,7 +3,7 @@
 **桌面端点对点即时通信。消息在客户端之间直连传输，服务端只做信令。**
 
 ![ci](https://github.com/Durian2005/peerline/actions/workflows/ci.yml/badge.svg)
-![status](https://img.shields.io/badge/status-M0%20in%20progress-blue)
+![status](https://img.shields.io/badge/status-M0%20complete-brightgreen)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2B-lightgrey)
 ![stack](https://img.shields.io/badge/Rust-Tauri%20v2-orange)
 ![frontend](https://img.shields.io/badge/Vue-3%20%2B%20Vite-42b883)
@@ -11,10 +11,11 @@
 ![db](https://img.shields.io/badge/MongoDB-8.x-4ea94b)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-> 当前状态：**M0 进行中**。架构、协议、数据模型已定稿；协议层两侧（Rust crate 与 C# 项目）已落地，
-> 并用同一批契约样本互相校验；两侧身份（自签证书、私钥、指纹）已落地并做过跨语言比对；
-> 服务端控制通道已用 TLS 接入，PING/PONG 可往返；桌面客户端外壳（Tauri v2 + Vue 3）已出窗口，
-> 并能连上服务端、按 TOFU 记录并校验指纹、测出往返毫秒。账号、好友、P2P 聊天尚未开始。
+> 当前状态：**M0 完成，M1（账号体系）未开始**。架构、协议、数据模型已定稿；协议层两侧
+> （Rust crate 与 C# 项目）已落地，并用同一批契约样本互相校验；两侧身份（自签证书、私钥、指纹）
+> 已落地并做过跨语言比对；服务端控制通道已用 TLS 接入，PING/PONG 可往返；桌面客户端（Tauri v2 + Vue 3）
+> 能连上服务端、按 TOFU 记录并校验指纹、测出往返毫秒；建库脚本幂等可重复执行。
+> 账号、好友、P2P 聊天尚未开始。
 > CI 覆盖协议层、客户端、服务端与前端四条构建链，全部在 Windows 上跑（服务端依赖 Schannel、
 > 客户端依赖 WebView2，换平台跑绿没有意义）。
 > 本 README 描述设计目标与验收标准，不含"已完成"的虚假声明。
