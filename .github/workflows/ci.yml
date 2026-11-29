@@ -1,0 +1,178 @@
+# PeerLine CI
+#
+# 四个 job 互不依赖，任一红了都能直接定位到是哪一侧的问题，
+# 不用在一段长日志里翻找。
+#
+# 为什么全跑 Windows（windows-2025）而不是 ubuntu：
+#   服务端依赖 Schannel（Windows 的 TLS 实现）与 UserKeySet 密钥容器，
+#   客户端依赖 WebView2。在 Linux 上跑绿了不代表目标平台能跑 —— 那是假信号，
+#   比没有 CI 更糟。代价是分钟数大约翻倍，这个代价换的是「CI 绿 == 这台机器能跑」。
+#
+# 为什么故意不装 NASM：
+#   rustls 的默认后端 aws-lc-rs 在 Windows 上编译需要 NASM/CMake，
+#   所以 Cargo.toml 里显式关掉默认特性、只启 ring。镜像本身也不带 NASM，
+#   于是「有人把 default-features 开回去」这件事会在这里直接编译失败。
+#   另外还有一步显式检查 Cargo.lock，把话说得更明白。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# CI 只读仓库；写权限一概不给（缓存由 actions/cache 走自己的令牌）
+permissions:
+  contents: read
+
+# 同一分支连续推送时取消上一次未跑完的运行，避免排队烧分钟数
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  protocol:
+    name: 协议层（Rust）
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # 钉在本地同一个版本：fmt 的判定会随 rustfmt 版本漂移，
+      # 用 stable 的话某天 CI 会因为格式化规则变化而红，与本项目改动无关。
+      - name: 安装 Rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: rustfmt, clippy
+
+      # 两个 Rust job 共用 ~/.cargo 会互相覆盖 target，用 prefix-key 分桶
+      - name: 恢复 Cargo 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: protocol
+
+      - name: 格式检查
+        run: cargo fmt --all --check
+
+      - name: Clippy（告警即错误）
+        run: cargo clippy -p peerline-protocol --all-targets -- -D warnings
+
+      # 含契约样本：两侧读同一批 JSON，样本缺一个就会红
+      - name: 测试
+        run: cargo test -p peerline-protocol
+
+      - name: 断言 TLS 后端仍是 ring
+        shell: bash
+        run: |
+          if grep -q '^name = "aws-lc' Cargo.lock; then
+            echo "::error::Cargo.lock 里出现了 aws-lc，ring 后端配置已被破坏"
+            exit 1
+          fi
+          echo "Cargo.lock 无 aws-lc，TLS 后端保持 ring"
+
+  frontend:
+    name: 前端（Vue + TS）
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      # ci 而不是 install：严格按 package-lock.json 装，锁文件与 package.json
+      # 不一致时直接失败，而不是悄悄升级出一个本地没有的依赖树
+      - name: 按锁文件安装依赖
+        run: npm ci
+
+      # vue-tsc --noEmit && vite build：类型不过就不出产物
+      - name: 类型检查 + 构建
+        run: npm run build
+
+  client:
+    name: 客户端（Tauri + Rust）
+    runs-on: windows-2025
+    # 首次要全量编译 Tauri 依赖，给足时间；有缓存后通常 5 分钟内
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      # 必须先生成前端产物：tauri::generate_context! 在编译期读 tauri.conf.json
+      # 里的 frontendDist（../dist），目录不存在会直接编译失败。
+      # 所以这一步不是「顺便检查前端」，而是本 job 的硬前提。
+      - name: 构建前端产物
+        working-directory: client
+        run: |
+          npm ci
+          npm run build
+
+      - name: 安装 Rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: 恢复 Cargo 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: client
+
+      - name: Clippy（告警即错误）
+        run: cargo clippy -p peerline-client --all-targets -- -D warnings
+
+      # 含 TOFU 与指纹不符的用例：真的起一个回环 TLS 服务端，不 mock
+      - name: 测试
+        run: cargo test -p peerline-client
+
+  server:
+    name: 服务端（C# / .NET 9）
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 .NET 9
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 9.0.x
+
+      # 万一 SDK 没装成或选错版本，这条日志是第一手证据
+      - name: 打印实际使用的 SDK
+        run: dotnet --list-sdks
+
+      - name: 恢复 NuGet 缓存
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('server/Peerline.Server.csproj', 'server.Tests/Peerline.Server.Tests.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: 构建服务端（告警即错误）
+        run: dotnet build server -warnaserror
+
+      - name: 构建测试项目（告警即错误）
+        run: dotnet build server.Tests -warnaserror
+
+      # 含四项真实回环 TLS 端到端：握手、PING/PONG、错误指纹、畸形帧后存活
+      - name: 测试
+        run: dotnet test server.Tests --no-build
