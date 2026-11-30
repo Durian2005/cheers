@@ -173,6 +173,7 @@ jobs:
       - name: 构建测试项目（告警即错误）
         run: dotnet build server.Tests -warnaserror
 
-      # 含四项真实回环 TLS 端到端：握手、PING/PONG、错误指纹、畸形帧后存活
+      # 含四项真实回环 TLS 端到端。Category=Integration 的用例打本机 MongoDB，
+      # runner 上没有 Mongo，故排除——这些用例在本地验收时必跑（M1.md T1.1 的取舍）。
       - name: 测试
-        run: dotnet test server.Tests --no-build
+        run: dotnet test server.Tests --no-build --filter "Category!=Integration"
