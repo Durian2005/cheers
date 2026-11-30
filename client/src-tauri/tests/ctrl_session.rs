@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use peerline_client_lib::net::ctrl_session::{ConnState, CtrlSession, Credentials, SessionEvent};
+use peerline_client_lib::net::ctrl_session::{ConnState, Credentials, CtrlSession, SessionEvent};
 use peerline_client_lib::trust::{TrustDecision, TrustStore};
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
@@ -156,9 +156,13 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                         if opts.respond_pings.load(Ordering::SeqCst) {
                             let pong = ControlMsg::Pong(Empty {});
                             let payload = pong.encode().expect("PONG 编码失败");
-                            write_frame(&mut stream, Header::new(TY_PONG, payload.len() as u32), &payload)
-                                .await
-                                .expect("PONG 写出失败");
+                            write_frame(
+                                &mut stream,
+                                Header::new(TY_PONG, payload.len() as u32),
+                                &payload,
+                            )
+                            .await
+                            .expect("PONG 写出失败");
                         }
                     }
                     _ => {} // 未知帧忽略，保持连接（协议 §2.3 向前兼容）
@@ -192,8 +196,9 @@ fn test_credentials(username: &str) -> Credentials {
     Credentials {
         username: username.to_owned(),
         // 格式合法的占位派生串：测试服务端不做哈希校验，只走流程。
-        password_hash: "pbkdf2$10000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8="
-            .to_owned(),
+        password_hash:
+            "pbkdf2$10000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8="
+                .to_owned(),
     }
 }
 
@@ -222,7 +227,10 @@ async fn 登录后杀服务端_重启后自动重连并重新登录() {
         10,
     )
     .await;
-    let SessionEvent::LoginOk { user_id, nickname, .. } = first else {
+    let SessionEvent::LoginOk {
+        user_id, nickname, ..
+    } = first
+    else {
         unreachable!()
     };
     assert_eq!(user_id, "u_test_1");

@@ -147,10 +147,20 @@ async fn run(
 
     loop {
         match connect_and_login(&addr, &trust_path, &credentials).await {
-            Attempt::Connected { mut stream, rtt_ms, user_id, nickname, avatar } => {
+            Attempt::Connected {
+                mut stream,
+                rtt_ms,
+                user_id,
+                nickname,
+                avatar,
+            } => {
                 let _ = events.send(SessionEvent::State(ConnState::Connected));
                 let _ = events.send(SessionEvent::Rtt(rtt_ms));
-                let _ = events.send(SessionEvent::LoginOk { user_id, nickname, avatar });
+                let _ = events.send(SessionEvent::LoginOk {
+                    user_id,
+                    nickname,
+                    avatar,
+                });
 
                 match serve(stream.as_mut(), &mut cmd_rx).await {
                     Serve::Logout => {
@@ -233,17 +243,27 @@ enum Attempt {
 async fn connect_and_login(addr: &str, trust_path: &PathBuf, credentials: &Credentials) -> Attempt {
     let mut store = match TrustStore::open(trust_path) {
         Ok(store) => store,
-        Err(err) => return Attempt::TrustBroken { message: err.to_string() },
+        Err(err) => {
+            return Attempt::TrustBroken {
+                message: err.to_string(),
+            }
+        }
     };
 
     let (mut stream, _fingerprint, _decision) = match establish_tls(addr, &mut store).await {
         Ok(ok) => ok,
         Err(CtrlError::Trust(crate::trust::TrustError::Mismatch { expected, actual })) => {
-            return Attempt::TlsMismatch { expected: Some(expected), actual: Some(actual) };
+            return Attempt::TlsMismatch {
+                expected: Some(expected),
+                actual: Some(actual),
+            };
         }
         Err(CtrlError::FingerprintMismatch) => {
             // pinning 校验器在握手期就拒绝了：拿不到对端证书，actual 记 None。
-            return Attempt::TlsMismatch { expected: store.expected(addr).map(str::to_owned), actual: None };
+            return Attempt::TlsMismatch {
+                expected: store.expected(addr).map(str::to_owned),
+                actual: None,
+            };
         }
         Err(err) => return Attempt::Network(err.to_string()),
     };

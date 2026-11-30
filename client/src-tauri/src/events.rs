@@ -28,7 +28,11 @@ pub fn spawn_forwarder(app: AppHandle, mut rx: UnboundedReceiver<SessionEvent>) 
 
                 SessionEvent::Rtt(rtt_ms) => app.emit("conn:rtt", json!({ "rttMs": rtt_ms })),
 
-                SessionEvent::LoginOk { user_id, nickname, avatar } => app.emit(
+                SessionEvent::LoginOk {
+                    user_id,
+                    nickname,
+                    avatar,
+                } => app.emit(
                     "auth:login_result",
                     json!({
                         "ok": true,
