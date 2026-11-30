@@ -14,13 +14,18 @@ namespace Peerline.Server.Tests;
 /// </remarks>
 public sealed class ContractTests
 {
+    /// <summary>控制通道样本：基础段 1–19 + 好友域扩展段 60–69（同一目录、同一连接）。</summary>
     [Fact]
-    public void ControlFixturesRoundTrip() => CheckFixtures("control", 1, 19, expectedCount: 19);
+    public void ControlFixturesRoundTrip() =>
+        CheckFixtures("control", new[] { (1, 19), (60, 69) }, expectedCount: 25);
 
     [Fact]
-    public void P2pFixturesRoundTrip() => CheckFixtures("p2p", 20, 49, expectedCount: 11);
+    public void P2pFixturesRoundTrip() => CheckFixtures("p2p", new[] { (20, 49) }, expectedCount: 11);
 
-    private static void CheckFixtures(string directoryName, int minType, int maxType, int expectedCount)
+    private static void CheckFixtures(
+        string directoryName,
+        (int Min, int Max)[] ranges,
+        int expectedCount)
     {
         var directory = Path.Combine(AppContext.BaseDirectory, "fixtures", directoryName);
         Assert.True(Directory.Exists(directory), $"缺少样本目录：{directory}");
@@ -34,7 +39,12 @@ public sealed class ContractTests
         {
             using var document = JsonDocument.Parse(File.ReadAllBytes(file));
             var rawType = document.RootElement.GetProperty("type").GetInt32();
-            Assert.InRange(rawType, minType, maxType);
+
+            // 一个目录可以容纳多段编号（control 就是 1–19 + 60–69），
+            // 但每段都必须显式声明，落到段外说明文件放错了目录。
+            Assert.True(
+                ranges.Any(r => rawType >= r.Min && rawType <= r.Max),
+                $"{Path.GetFileName(file)} 的 type={rawType} 不在 {directoryName} 目录声明的段落内");
 
             var type = (MessageType)rawType;
             var bodyElement = document.RootElement.GetProperty("body");
@@ -57,7 +67,8 @@ public sealed class ContractTests
         Assert.Equal(expectedCount, seen.Count);
 
         var expectedTypes = Enum.GetValues<MessageType>()
-            .Where(t => (byte)t >= minType && (byte)t <= maxType && t != MessageType.FileChunk)
+            .Where(t => ranges.Any(r => (byte)t >= r.Min && (byte)t <= r.Max))
+            .Where(t => t != MessageType.FileChunk)
             .ToHashSet();
 
         Assert.True(

@@ -66,6 +66,27 @@ public enum MessageType : byte
     /// <summary>19 · 心跳应答（S→C）。</summary>
     Pong = 19,
 
+    // 60–69：好友域扩展段（协议 §3.1）。1–19 已连续占满，20–49 是 P2P，
+    // 50–59 预留给 P2P 被动方身份反查（协议 §7），因此好友域从 60 起。
+
+    /// <summary>60 · 请求待处理好友申请列表（C→S）。</summary>
+    FriendPendingReq = 60,
+
+    /// <summary>61 · 待处理好友申请列表（S→C）。</summary>
+    FriendPending = 61,
+
+    /// <summary>62 · 好友申请结果（S→C）。</summary>
+    FriendAddResult = 62,
+
+    /// <summary>63 · 同意好友申请的结果（S→C）。</summary>
+    FriendAcceptResult = 63,
+
+    /// <summary>64 · 拒绝好友申请（C→S）。</summary>
+    FriendReject = 64,
+
+    /// <summary>65 · 拒绝好友申请的结果（S→C）。</summary>
+    FriendRejectResult = 65,
+
     /// <summary>20 · 建连后声明身份（P2P）。</summary>
     Hello = 20,
 

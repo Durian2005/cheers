@@ -193,6 +193,54 @@ pub struct FriendAdded {
     pub friend: FriendItem,
 }
 
+/// 待处理申请列表里的一条：谁申请的、验证消息、什么时候。
+///
+/// `nickname` / `avatar` / `signature` 是服务端在响应时补齐的（`friend_requests` 里只存 id），
+/// 目的是让客户端拿到就能直接渲染"新的朋友"列表，不必再按 id 回查资料。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingItem {
+    pub from_user_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    /// 申请创建时间的 Unix 秒。
+    pub ts: i64,
+}
+
+/// 待处理好友申请列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendPending {
+    pub items: Vec<PendingItem>,
+}
+
+/// 好友操作结果（申请 / 同意 / 拒绝三帧共用）。
+///
+/// 三者语义同构：`ok=false` 时 `code` 必填、`message` 给用户看。
+/// 共用同一个结构体是为了让客户端三处处理走同一条路径，
+/// 但**不复用 `RegisterResult`** —— 类型名会把"注册结果"的含义带进好友域。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendOpResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<u16>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// 拒绝一条好友申请（不通知申请方，见 PRD FR-F3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendReject {
+    pub from_user_id: String,
+}
+
 /// 在线状态变化。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -412,6 +460,13 @@ msg_set!(
         (17, "对端端点响应", PeerEndpoint, PeerEndpoint),
         (18, "心跳", Ping, Empty),
         (19, "心跳应答", Pong, Empty),
+        // 60–69：好友域扩展。1–19 已连续占满，20–49 是 P2P，50–59 预留给 P2P 被动方身份反查。
+        (60, "请求待处理申请列表", FriendPendingReq, Empty),
+        (61, "待处理申请列表", FriendPending, FriendPending),
+        (62, "好友申请结果", FriendAddResult, FriendOpResult),
+        (63, "同意申请结果", FriendAcceptResult, FriendOpResult),
+        (64, "拒绝好友申请", FriendReject, FriendReject),
+        (65, "拒绝申请结果", FriendRejectResult, FriendOpResult),
     ]
 );
 
@@ -566,6 +621,36 @@ mod tests {
             }),
             ControlMsg::Ping(Empty {}),
             ControlMsg::Pong(Empty {}),
+            // 60–69：好友域扩展段
+            ControlMsg::FriendPendingReq(Empty {}),
+            ControlMsg::FriendPending(FriendPending {
+                items: vec![PendingItem {
+                    from_user_id: "u1".into(),
+                    nickname: "一号".into(),
+                    avatar: Some("a1".into()),
+                    signature: Some("签名".into()),
+                    message: "我是隔壁的".into(),
+                    ts: 1_700_000_000,
+                }],
+            }),
+            ControlMsg::FriendAddResult(FriendOpResult {
+                ok: false,
+                code: Some(1005),
+                message: Some("已有待处理申请".into()),
+            }),
+            ControlMsg::FriendAcceptResult(FriendOpResult {
+                ok: true,
+                code: None,
+                message: None,
+            }),
+            ControlMsg::FriendReject(FriendReject {
+                from_user_id: "u1".into(),
+            }),
+            ControlMsg::FriendRejectResult(FriendOpResult {
+                ok: true,
+                code: None,
+                message: None,
+            }),
         ]
     }
 
@@ -626,8 +711,8 @@ mod tests {
     #[test]
     fn control_roundtrip_all_types() {
         let samples = control_samples();
-        // 数量断言：`docs/protocol.md` §3 是 19 种，少了或多了一个都会在这里暴露。
-        assert_eq!(samples.len(), 19);
+        // 数量断言：§3 基础段 19 种 + §3.1 好友域扩展段 6 种 = 25，少了或多了一个都会暴露。
+        assert_eq!(samples.len(), 25);
         // 与宏生成的类型清单对齐：新增消息但没补样本时，这两个数字会对不上。
         assert_eq!(samples.len(), ControlMsg::ALL_TYPES.len());
         for msg in samples {

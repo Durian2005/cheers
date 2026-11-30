@@ -1,0 +1,15 @@
+{
+  "type": 61,
+  "body": {
+    "items": [
+      {
+        "fromUserId": "u_1001",
+        "nickname": "示例甲",
+        "avatar": "a1",
+        "signature": "签名示例",
+        "message": "我是隔壁班的",
+        "ts": 1764547200
+      }
+    ]
+  }
+}

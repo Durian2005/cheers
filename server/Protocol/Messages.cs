@@ -213,6 +213,104 @@ public sealed record Presence(
     public MessageType Type => MessageType.Presence;
 }
 
+// ---------------------------------------------------------------------------
+// 好友域扩展段（type 60–69，协议 §3.1）
+// ---------------------------------------------------------------------------
+
+/// <summary>待处理好友申请里的一条。</summary>
+/// <param name="FromUserId">申请人账号 id。</param>
+/// <param name="Nickname">申请人昵称，由服务端在响应时补齐（申请记录里只存 id）。</param>
+/// <param name="Ts">申请创建时间的 Unix 秒。</param>
+/// <param name="Avatar">申请人头像，未设置时为 <c>null</c>。</param>
+/// <param name="Signature">申请人签名，未设置时为 <c>null</c>。</param>
+/// <param name="Message">验证消息，可为空串。</param>
+/// <remarks>
+/// 昵称/头像/签名不冗余进 <c>friend_requests</c>：申请人随时可能改资料，
+/// 列表每次都要显示最新值，所以读的时候才补齐。
+/// </remarks>
+public sealed record PendingItem(
+    [property: JsonPropertyName("fromUserId")] string FromUserId,
+    [property: JsonPropertyName("nickname")] string Nickname,
+    [property: JsonPropertyName("ts")] long Ts,
+    [property: JsonPropertyName("avatar")] string? Avatar = null,
+    [property: JsonPropertyName("signature")] string? Signature = null,
+    [property: JsonPropertyName("message")] string Message = "")
+{
+}
+
+/// <summary>待处理好友申请列表（type 61）。</summary>
+public sealed record FriendPending(
+    [property: JsonPropertyName("items")] IReadOnlyList<PendingItem> Items) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendPending;
+}
+
+/// <summary>请求待处理好友申请列表（type 60，空负载）。</summary>
+/// <remarks>
+/// 与 <see cref="FriendListReq"/>、<see cref="Ping"/> 同类：纯信号帧，负载是空对象。
+/// 客户端登录后与收到申请推送时各拉一次，用于离线期间的申请也能补上。
+/// </remarks>
+public sealed record FriendPendingReq : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendPendingReq;
+}
+
+/// <summary>好友申请结果（type 62）。</summary>
+/// <param name="Ok">是否受理。</param>
+/// <param name="Code">失败原因，取值见协议 §5；<paramref name="Ok"/> 为 <c>true</c> 时无意义。</param>
+/// <param name="Message">面向用户的失败说明。</param>
+public sealed record FriendAddResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("code")] ushort? Code = null,
+    [property: JsonPropertyName("message")] string? Message = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendAddResult;
+}
+
+/// <summary>同意好友申请的结果（type 63）。</summary>
+/// <remarks>
+/// 与 <see cref="FriendAddResult"/>、<see cref="FriendRejectResult"/> 字段完全同构。
+/// 不抽公共基类：C# record 的位置参数继承会生成同名重复属性，接线语义反而更模糊；
+/// 三份只读结构各写一遍，改动时一起改（契约样本会同时红）。
+/// </remarks>
+public sealed record FriendAcceptResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("code")] ushort? Code = null,
+    [property: JsonPropertyName("message")] string? Message = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendAcceptResult;
+}
+
+/// <summary>拒绝一条好友申请（type 64）。</summary>
+/// <param name="FromUserId">被拒绝的申请人 id。</param>
+/// <remarks>拒绝不通知申请方（PRD FR-F3），只回执给拒绝方。</remarks>
+public sealed record FriendReject(
+    [property: JsonPropertyName("fromUserId")] string FromUserId) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendReject;
+}
+
+/// <summary>拒绝好友申请的结果（type 65）。</summary>
+public sealed record FriendRejectResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("code")] ushort? Code = null,
+    [property: JsonPropertyName("message")] string? Message = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendRejectResult;
+}
+
 /// <summary>查询某个好友的直连端点。</summary>
 public sealed record PeerQuery(
     [property: JsonPropertyName("userId")] string UserId) : IMessage

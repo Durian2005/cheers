@@ -1,0 +1,8 @@
+{
+  "type": 65,
+  "body": {
+    "ok": false,
+    "code": 1005,
+    "message": "该申请已处理"
+  }
+}

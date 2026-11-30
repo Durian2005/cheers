@@ -129,6 +129,14 @@ public sealed class MessageCodecTests
         MessageType.Ping => new Ping(),
         MessageType.Pong => new Pong(),
 
+        MessageType.FriendPendingReq => new FriendPendingReq(),
+        MessageType.FriendPending => new FriendPending(
+            [new PendingItem("u1", "一号", 1_730_000_000, "a1", "签名", "我是隔壁的")]),
+        MessageType.FriendAddResult => new FriendAddResult(false, 1005, "已有待处理申请"),
+        MessageType.FriendAcceptResult => new FriendAcceptResult(true),
+        MessageType.FriendReject => new FriendReject("u1"),
+        MessageType.FriendRejectResult => new FriendRejectResult(true),
+
         MessageType.Hello => new Hello("u1", "一号", 1_730_000_000_000, "a1", "sign"),
         MessageType.Text => new Text("m1", 1_730_000_000_000, "你好", true, 5),
         MessageType.Ack => new Ack("m1", 1_730_000_000_000),

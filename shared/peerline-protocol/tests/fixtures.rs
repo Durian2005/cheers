@@ -41,6 +41,16 @@ fn strip_nulls(value: &Value) -> Value {
     }
 }
 
+/// 该 type 是否属于控制通道。
+///
+/// 控制通道的编号**不连续**：1–19 是基础段，20–49 属于 P2P，60–69 是好友域扩展
+/// （见 `docs/protocol.md` §3.1 与 §6 的编号分段落约定）。
+/// 所以这里必须按段落判断 —— 写成 `ty <= 19` 会把 60–65 误送进 P2P 解码器直接失败。
+/// C# 侧的 `ContractTests` 用同样的段落划分，两处注释互相指认。
+fn is_control(ty: u8) -> bool {
+    ty <= 19 || (60..=69).contains(&ty)
+}
+
 fn check(dir_name: &str, expected_types: &[u8]) {
     let dir = fixtures_dir().join(dir_name);
     let files = sample_files(&dir);
@@ -67,7 +77,7 @@ fn check(dir_name: &str, expected_types: &[u8]) {
             .unwrap_or_else(|| panic!("{} 缺少 body 字段", file.display()));
         let body_bytes = serde_json::to_vec(&body).expect("body 无法重新序列化");
 
-        let encoded = if ty <= 19 {
+        let encoded = if is_control(ty) {
             ControlMsg::decode(ty, &body_bytes)
                 .unwrap_or_else(|e| panic!("{} 解码失败：{e}", file.display()))
                 .unwrap_or_else(|| panic!("{} 的 type={ty} 不是已定义的控制消息", file.display()))
@@ -108,8 +118,8 @@ fn check(dir_name: &str, expected_types: &[u8]) {
 fn control_fixtures_roundtrip() {
     assert_eq!(
         ControlMsg::ALL_TYPES.len(),
-        19,
-        "协议 §3 应有 19 种控制消息"
+        25,
+        "协议 §3 应有 25 种控制消息（19 基础段 + 6 好友域扩展段）"
     );
     check("control", ControlMsg::ALL_TYPES);
 }

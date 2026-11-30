@@ -82,6 +82,27 @@ loop:
 
 `relation` 取值：`none` / `friend` / `pending_out` / `pending_in`。
 
+### 3.1 控制扩展段（type 60–69，好友域）
+
+1–19 已连续占满，20–49 是 P2P，50–59 预留给 §7 的 P2P 被动方身份反查，
+因此好友阶段的补充帧占用 **60–69**。它们与控制段 1–19 同跑在一条 TLS 连接上，
+帧结构（§2）与演进规则（§6）完全一致，只是编号分段。
+
+| type | 方向 | 名称 | payload | 为什么需要 |
+|---|---|---|---|---|
+| 60 | C→S | `FRIEND_PENDING_REQ` | `{}` | `FRIEND_REQ(12)` 只在对方在线时推送，离线期间到达的申请没有获取途径 |
+| 61 | S→C | `FRIEND_PENDING` | `{items:[{fromUserId,nickname,avatar,signature,message,ts}]}` | 待处理列表 + 红点数量 |
+| 62 | S→C | `FRIEND_ADD_RESULT` | `{ok, code?, message?}` | 申请方需要知道成功还是被拒（不存在/已是好友/重复申请） |
+| 63 | S→C | `FRIEND_ACCEPT_RESULT` | `{ok, code?, message?}` | 同意方需要知道是否真的建立（申请可能已被撤销） |
+| 64 | C→S | `FRIEND_REJECT` | `{fromUserId}` | 不通知申请方（FR-F3），但双方状态都要落库 |
+| 65 | S→C | `FRIEND_REJECT_RESULT` | `{ok, code?, message?}` | 拒绝一条已处理的申请时，界面要知道"没删成"，否则本地白删 |
+
+`FRIEND_ADD_RESULT` / `FRIEND_ACCEPT_RESULT` / `FRIEND_REJECT_RESULT` 三者**同构**（同一个 `FriendOpResult`），
+`ok=false` 时 `code` 必填，取值见 §5。三帧共用一个结构体是为了让客户端三处处理逻辑一致，
+但类型名不复用 `REGISTER_RESULT` 的 —— 那不是注册结果。
+
+`FRIEND_PENDING.items[].ts` 是 `createdAt` 的 Unix 秒。
+
 ## 4. P2P 通道（客户端 ↔ 客户端，type 20–49）
 
 | type | 名称 | payload |
@@ -130,7 +151,7 @@ loop:
 | `1004` | 用户不存在 | `FRIEND_ADD` / `PEER_QUERY` |
 | `1005` | 已经是好友 / 已有待处理申请 | `FRIEND_ADD` |
 | `1006` | 对方不在线，无法直连 | `PEER_ENDPOINT` 返回 `online=false` 后由客户端**本地**映射为提示文案，不占用线上字段 |
-| `1007` | 输入格式非法 | `REGISTER_RESULT`（username / nickname / passwordHash 任一不符合格式约束） |
+| `1007` | 输入格式非法 | `REGISTER_RESULT`（username / nickname / passwordHash 任一不符合格式约束）；`FRIEND_ADD_RESULT`（加自己为好友、验证消息超 100 字符） |
 | `2001` | 文件校验失败 | `FILE_ERROR` |
 | `2002` | 磁盘空间不足 | `FILE_ERROR` |
 
@@ -138,6 +159,8 @@ loop:
 
 - 新增**可选**字段：直接加，`serde` 默认值兜底，`ver` 不变。
 - 新增消息类型：分配未占用的 `type`，旧端按"未知类型丢弃"处理。
+- **编号分段**（新增消息时先看这里）：`1–19` 基础控制段（已满）、`20–49` P2P、`50–59` 控制通道反查/扩展预留、
+  `60–69` 好友域扩展（部分占用）、`70+` 未分配。新消息只能落在本段边界内，不得跨段插空号复用。
 - 破坏性变更（字段语义变化、删除字段）：`ver` 递增，握手时校验，不匹配直接断开并提示升级。
 
 ## 7. 传输层与 TLS

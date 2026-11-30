@@ -54,6 +54,14 @@ public static class MessageCodec
         MessageType.Ping => Read<Ping>(body),
         MessageType.Pong => Read<Pong>(body),
 
+        // 60–69：好友域扩展段（协议 §3.1）。与 1–19 同属控制通道，只是编号分段。
+        MessageType.FriendPendingReq => Read<FriendPendingReq>(body),
+        MessageType.FriendPending => Read<FriendPending>(body),
+        MessageType.FriendAddResult => Read<FriendAddResult>(body),
+        MessageType.FriendAcceptResult => Read<FriendAcceptResult>(body),
+        MessageType.FriendReject => Read<FriendReject>(body),
+        MessageType.FriendRejectResult => Read<FriendRejectResult>(body),
+
         MessageType.Hello => Read<Hello>(body),
         MessageType.Text => Read<Text>(body),
         MessageType.Ack => Read<Ack>(body),
