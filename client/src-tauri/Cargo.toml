@@ -34,3 +34,5 @@ time.workspace = true
 [dev-dependencies]
 # 测试里要起一个本地 TLS 服务端，需要自己解 PEM。
 rustls-pemfile.workspace = true
+# 心跳判死用例用 start_paused + advance 推进虚拟时钟，等待真实 270 秒不可接受。
+tokio = { workspace = true, features = ["test-util"] }

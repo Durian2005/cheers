@@ -1,0 +1,73 @@
+//! 前端事件转发：把会话内部事件翻译成 `域:动作` 命名的 Tauri 事件（AGENTS §4）。
+//!
+//! 会话核心（`net::ctrl_session`）不依赖 Tauri——事件先走 tokio channel，
+//! 这里的转发任务再推给 WebView。这样 Rust 侧测试可以不起窗口直接断言事件流。
+//!
+//! 事件清单（前端只认名字与载荷，不认内部枚举）：
+//!
+//! | 事件名 | 载荷 | 何时发 |
+//! |---|---|---|
+//! | `conn:state` | `offline / connecting / connected / reconnecting` | 每次状态变化 |
+//! | `conn:rtt` | `{ rttMs }` | 每次登录往返完成 |
+//! | `auth:login_result` | `{ ok, userId?, nickname?, avatar?, code?, message? }` | 登录成功或被拒 |
+//! | `auth:tls_mismatch` | `{ expected?, actual? }` | 指纹不符（终态） |
+//! | `auth:trust_broken` | `{ message }` | 信任存储损坏（终态） |
+
+use serde_json::json;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::net::ctrl_session::{ConnState, SessionEvent};
+
+/// 启动转发任务。会话任务结束（channel 关闭）后转发任务自然退出。
+pub fn spawn_forwarder(app: AppHandle, mut rx: UnboundedReceiver<SessionEvent>) {
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let result = match &event {
+                SessionEvent::State(state) => app.emit("conn:state", state),
+
+                SessionEvent::Rtt(rtt_ms) => app.emit("conn:rtt", json!({ "rttMs": rtt_ms })),
+
+                SessionEvent::LoginOk { user_id, nickname, avatar } => app.emit(
+                    "auth:login_result",
+                    json!({
+                        "ok": true,
+                        "userId": user_id,
+                        "nickname": nickname,
+                        "avatar": avatar,
+                    }),
+                ),
+
+                SessionEvent::LoginRejected { code, message } => app.emit(
+                    "auth:login_result",
+                    json!({ "ok": false, "code": code, "message": message }),
+                ),
+
+                SessionEvent::TlsMismatch { expected, actual } => app.emit(
+                    "auth:tls_mismatch",
+                    json!({ "expected": expected, "actual": actual }),
+                ),
+
+                SessionEvent::TrustBroken { message } => {
+                    app.emit("auth:trust_broken", json!({ "message": message }))
+                }
+            };
+
+            // 单个事件推送失败只影响这一次 UI 刷新，不值得中断转发循环。
+            if let Err(err) = result {
+                eprintln!("[peerline] 事件推送失败：{err}");
+            }
+        }
+    });
+}
+
+/// 供日志/调试用：状态的可读名。保持与 `conn:state` 载荷一致的 snake_case。
+#[allow(dead_code)]
+pub fn state_name(state: &ConnState) -> &'static str {
+    match state {
+        ConnState::Offline => "offline",
+        ConnState::Connecting => "connecting",
+        ConnState::Connected => "connected",
+        ConnState::Reconnecting => "reconnecting",
+    }
+}

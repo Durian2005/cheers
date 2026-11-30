@@ -3,21 +3,19 @@
 //! 不 mock：T0.8 要验的就是"两个实现能不能对上"。用回环端口而不是 `duplex`，
 //! 因为这里同时要覆盖 TCP 建连、指纹落盘与错误码映射。
 
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use peerline_client_lib::net::ctrl::{ping, CtrlError};
 use peerline_client_lib::trust::{TrustDecision, TrustStore};
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
 use peerline_protocol::msg::{ControlMsg, Empty};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+
+mod common;
+use common::{server_config, TempDir};
 
 /// 服务端在这次连接里看到了什么。用来断言"没握手成功时一个业务帧都不发"。
 #[derive(Debug, PartialEq, Eq)]
@@ -28,62 +26,6 @@ enum Verdict {
     NoPing,
     /// 握手就失败了（客户端拒绝证书）。
     HandshakeFailed,
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("系统时间早于 1970")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "peerline-ctrl-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("创建临时目录失败");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn key_material(identity: &Identity) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-    let mut cert_reader = std::io::Cursor::new(identity.cert_pem().as_bytes());
-    let cert = rustls_pemfile::certs(&mut cert_reader)
-        .next()
-        .expect("cert.pem 里没有证书")
-        .expect("证书解析失败");
-
-    let mut key_reader = std::io::Cursor::new(identity.key_pem().as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .expect("私钥解析失败")
-        .expect("key.pem 里没有私钥");
-
-    (cert, key)
-}
-
-fn server_config(identity: &Identity) -> Arc<ServerConfig> {
-    let (cert, key) = key_material(identity);
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("默认协议版本不可用")
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("服务端证书与私钥不匹配");
-
-    Arc::new(config)
 }
 
 /// 起一个本地服务端处理 `accepts` 次连接，返回实际端口与可等待的判据。

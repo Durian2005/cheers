@@ -7,6 +7,7 @@
 //! 事件名统一 `域:动作`（如 `msg:new`），不要直接把内部结构体丢给前端。
 
 pub mod commands;
+pub mod events;
 pub mod net;
 pub mod trust;
 
@@ -18,7 +19,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(commands::AppState::new(trust_path))
-        .invoke_handler(tauri::generate_handler![commands::ping_server])
+        .invoke_handler(tauri::generate_handler![
+            commands::ping_server,
+            commands::session_start,
+            commands::session_stop
+        ])
         .run(tauri::generate_context!())
         .expect("Tauri 应用启动失败：检查 tauri.conf.json 与窗口配置");
 }

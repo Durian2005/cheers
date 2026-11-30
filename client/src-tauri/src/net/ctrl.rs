@@ -99,37 +99,7 @@ pub struct PingReport {
 ///
 /// 信任存储里已有记录时用严格 pinning；没有记录时走 TOFU，握手后立刻记录。
 pub async fn ping(addr: &str, store: &mut TrustStore) -> Result<PingReport, CtrlError> {
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| CtrlError::Timeout("连接", CONNECT_TIMEOUT))??;
-
-    // 心跳是小包。开着 Nagle 会把两次小写合并，测出来的 RTT 反映的是算法而不是链路。
-    let _ = tcp.set_nodelay(true);
-
-    let known = store.expected(addr).map(str::to_owned);
-    let config = match known.as_deref() {
-        Some(fingerprint) => build_client_config(fingerprint),
-        None => build_client_config_tofu(),
-    }
-    .map_err(|err| CtrlError::Handshake(err.to_string()))?;
-
-    let connector = TlsConnector::from(Arc::new(config));
-
-    // 只做指纹 pinning，不看主机名；这个 SNI 值只是为了满足 rustls 的参数要求，
-    // 换掉它不会放宽也不会收紧校验。
-    let server_name =
-        ServerName::try_from("peerline").map_err(|err| CtrlError::Handshake(err.to_string()))?;
-
-    let mut stream = timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| CtrlError::Timeout("TLS 握手", HANDSHAKE_TIMEOUT))?
-        .map_err(|err| classify_handshake_error(&err))?;
-
-    let fingerprint = peer_fingerprint(stream.get_ref().1.peer_certificates())
-        .ok_or_else(|| CtrlError::Handshake("对端没有提供证书".to_owned()))?;
-
-    // 先认人，再说话。首次见到会在这里落盘；不一致会直接返回 Mismatch 并断开。
-    let decision = store.decide(addr, &fingerprint)?;
+    let (mut stream, fingerprint, decision) = establish_tls(addr, store).await?;
 
     let ping = ControlMsg::Ping(Empty {});
     let body = ping
@@ -162,7 +132,7 @@ pub async fn ping(addr: &str, store: &mut TrustStore) -> Result<PingReport, Ctrl
         Err(err) => return Err(CtrlError::Protocol(err.to_string())),
     }
 
-    // 探测完就关：M0 只验"能连、能验、能量 RTT"。常驻连接与重连在 M1。
+    // 探测完就关：一次性探测是 T0.8 的验收资产，与常驻会话（`ctrl_session`）并存。
     let _ = stream.shutdown().await;
 
     Ok(PingReport {
@@ -170,6 +140,51 @@ pub async fn ping(addr: &str, store: &mut TrustStore) -> Result<PingReport, Ctrl
         fingerprint,
         first_seen: matches!(decision, crate::trust::TrustDecision::FirstSeen),
     })
+}
+
+/// 已完成指纹校验、可直接收发帧的 TLS 流类型别名。
+pub type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// 完成「TCP 建连 → TLS 握手（TOFU/pinning）→ 指纹比对」的完整建连，
+/// 返回 TLS 流、对端指纹与本次信任判定。一次性探测（[`ping`]）与常驻会话共用
+/// 这一条路径——信任判断必须只有一份实现，两条入口各写一遍必然漂移。
+pub async fn establish_tls(
+    addr: &str,
+    store: &mut TrustStore,
+) -> Result<(TlsStream, String, crate::trust::TrustDecision), CtrlError> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| CtrlError::Timeout("连接", CONNECT_TIMEOUT))??;
+
+    // 心跳是小包。开着 Nagle 会把两次小写合并，测出来的 RTT 反映的是算法而不是链路。
+    let _ = tcp.set_nodelay(true);
+
+    let known = store.expected(addr).map(str::to_owned);
+    let config = match known.as_deref() {
+        Some(fingerprint) => build_client_config(fingerprint),
+        None => build_client_config_tofu(),
+    }
+    .map_err(|err| CtrlError::Handshake(err.to_string()))?;
+
+    let connector = TlsConnector::from(Arc::new(config));
+
+    // 只做指纹 pinning，不看主机名；这个 SNI 值只是为了满足 rustls 的参数要求，
+    // 换掉它不会放宽也不会收紧校验。
+    let server_name =
+        ServerName::try_from("peerline").map_err(|err| CtrlError::Handshake(err.to_string()))?;
+
+    let stream = timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| CtrlError::Timeout("TLS 握手", HANDSHAKE_TIMEOUT))?
+        .map_err(|err| classify_handshake_error(&err))?;
+
+    let fingerprint = peer_fingerprint(stream.get_ref().1.peer_certificates())
+        .ok_or_else(|| CtrlError::Handshake("对端没有提供证书".to_owned()))?;
+
+    // 先认人，再说话。首次见到会在这里落盘；不一致会直接返回 Mismatch 并断开。
+    let decision = store.decide(addr, &fingerprint)?;
+
+    Ok((stream, fingerprint, decision))
 }
 
 /// 把握手错误分类。
