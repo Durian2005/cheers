@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Peerline.Server.Db;
+using Peerline.Server.Security;
 
 namespace Peerline.Server;
 
@@ -19,13 +20,15 @@ internal sealed class TlsServer : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly X509Certificate2 _certificate;
     private readonly IUserStore _userStore;
+    private readonly TokenIssuer _tokenIssuer;
     private readonly CancellationTokenSource _shutdown = new();
 
-    public TlsServer(IPAddress address, int port, X509Certificate2 certificate, IUserStore userStore)
+    public TlsServer(IPAddress address, int port, X509Certificate2 certificate, IUserStore userStore, TokenIssuer tokenIssuer)
     {
         _listener = new TcpListener(address, port);
         _certificate = certificate;
         _userStore = userStore;
+        _tokenIssuer = tokenIssuer;
     }
 
     /// <summary>实际监听端口。构造时传 0 可让系统分配，测试用它取真实端口。</summary>
@@ -96,7 +99,7 @@ internal sealed class TlsServer : IAsyncDisposable
 
                 Console.WriteLine($"[peerline] TLS 握手完成：{remote}");
 
-                await new Session(ssl, remote, _userStore).RunAsync(cancellationToken).ConfigureAwait(false);
+                await new Session(ssl, remote, _userStore, _tokenIssuer).RunAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

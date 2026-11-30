@@ -4,6 +4,7 @@ using Peerline.Server.Db;
 using Peerline.Server.Handlers;
 using Peerline.Server.Net;
 using Peerline.Server.Protocol;
+using Peerline.Server.Security;
 
 namespace Peerline.Server;
 
@@ -20,17 +21,25 @@ internal sealed class Session
     private readonly Stream _stream;
     private readonly string _remote;
     private readonly IUserStore _userStore;
+    private readonly TokenIssuer _tokenIssuer;
 
     /// <summary>写队列。单读者（写任务），多写者（本会话与未来的跨会话推送）。</summary>
     private readonly Channel<OutboundFrame> _outbound = Channel.CreateUnbounded<OutboundFrame>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-    public Session(Stream stream, string remote, IUserStore userStore)
+    public Session(Stream stream, string remote, IUserStore userStore, TokenIssuer tokenIssuer)
     {
         _stream = stream;
         _remote = remote;
         _userStore = userStore;
+        _tokenIssuer = tokenIssuer;
     }
+
+    /// <summary>
+    /// 登录成功后绑定的 userId；未登录为 null。生命周期与本会话一致，
+    /// 连接断开会话对象被丢弃、身份随之消失——token 登记在 <see cref="TokenIssuer"/> 里另行保留。
+    /// </summary>
+    public string? UserId { get; private set; }
 
     /// <summary>对端地址，仅用于日志。</summary>
     public string Remote => _remote;
@@ -124,6 +133,19 @@ internal sealed class Session
             case Ping:
                 await PingHandler.HandleAsync(this, cancellationToken).ConfigureAwait(false);
                 break;
+
+            case Login login:
+            {
+                var result = await LoginHandler.HandleAsync(
+                    _userStore, _tokenIssuer, login, UserId, cancellationToken).ConfigureAwait(false);
+                if (result is LoginOk ok)
+                {
+                    UserId = ok.UserId;
+                }
+
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
 
             case Register register:
             {

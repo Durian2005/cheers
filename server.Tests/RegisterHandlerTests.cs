@@ -17,6 +17,8 @@ internal sealed class FakeUserStore : IUserStore
 
     public int InsertCalls { get; private set; }
 
+    public int TouchCalls { get; private set; }
+
     public Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default)
         => Task.FromResult(_users.TryGetValue(username, out var user) ? user : null);
 
@@ -32,7 +34,10 @@ internal sealed class FakeUserStore : IUserStore
     }
 
     public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
-        => Task.CompletedTask;
+    {
+        TouchCalls++;
+        return Task.CompletedTask;
+    }
 }
 
 /// <summary>注册处理单测：handler 只依赖 <see cref="IUserStore"/>，全部用例不打真库。</summary>

@@ -51,7 +51,8 @@ internal static class Program
         using var database = new Database();
         await ProbeMongoAsync(database);
 
-        await using var server = new TlsServer(address, port, certificate, new MongoUserStore(database.ServerDb));
+        await using var server = new TlsServer(
+            address, port, certificate, new MongoUserStore(database.ServerDb), new TokenIssuer());
         server.Start();
         Console.WriteLine($"[peerline] 监听 {address}:{server.Port}");
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");
