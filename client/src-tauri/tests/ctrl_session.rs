@@ -110,7 +110,11 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
             };
 
             // 每条连接独立服务，直到对端关闭或闸门放下（放下即掐断=模拟服务端死亡）。
+            // watch 克隆继承源接收端的 seen 版本：闸门 false→true 一个周期后，
+            // 新连接的 changed() 会被积压变更立即误触发、秒断连接（CI 上表现为
+            // 重连后收到 EOF）。先同步到当前值，changed() 只等下一次变化。
             let mut up_changed = opts.up.clone();
+            up_changed.borrow_and_update();
             loop {
                 let frame = tokio::select! {
                     _ = up_changed.changed() => break, // 服务端"死了"：断开所有已有连接
@@ -174,21 +178,46 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
     addr
 }
 
-/// 按谓词等待事件，超时 panic。跳过不匹配的事件（状态噪声不干扰断言）。
+/// 事件收集器：转发任务把会话事件全部落进共享缓冲，等待时从历史里找。
+///
+/// 直接在 channel 上 `recv` 会漏掉「等待调用之前已经到达」的事件——重试恰好
+/// 落在闸门窗口内时，`Connected`/`LoginOk` 可能先于断言发出。CI 慢机器上
+/// 这个窗口放大成真实 flake（run #6 红的根因），本地快反而测不出来。
+type Collector = Arc<StdMutex<Vec<SessionEvent>>>;
+
+fn collect(mut events: mpsc::UnboundedReceiver<SessionEvent>) -> Collector {
+    let buf: Collector = Arc::new(StdMutex::new(Vec::new()));
+    let sink = Arc::clone(&buf);
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            sink.lock().expect("事件缓冲锁中毒").push(event);
+        }
+    });
+    buf
+}
+
+/// 从收集器的历史里按谓词找事件，找不到就轮询等新事件，超时 panic。
+/// 命中的事件从缓冲移除（同一事件不会被两次断言命中）。
 async fn wait_event(
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    collected: &Collector,
     pred: impl Fn(&SessionEvent) -> bool,
     what: &str,
     secs: u64,
 ) -> SessionEvent {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let pred = &pred;
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(event)) if pred(&event) => return event,
-            Ok(Some(_)) => continue,
-            Ok(None) => panic!("会话任务在等待 {what} 时退出"),
-            Err(_) => panic!("等待 {what} 超时（{secs}s）"),
+        {
+            let mut buf = collected.lock().expect("事件缓冲锁中毒");
+            if let Some(i) = buf.iter().position(pred) {
+                return buf.swap_remove(i);
+            }
         }
+        if tokio::time::Instant::now() >= deadline {
+            let buf = collected.lock().expect("事件缓冲锁中毒");
+            panic!("等待 {what} 超时（{secs}s），已收到的事件：{buf:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -210,18 +239,19 @@ async fn 登录后杀服务端_重启后自动重连并重新登录() {
     let addr = spawn_server(&identity, opts.clone()).await;
     let trust_path = dir.path().join("known_hosts.json");
 
-    let (session, mut events) = CtrlSession::spawn(addr, trust_path, test_credentials("alice"));
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("alice"));
+    let events = collect(events);
 
     // 1. 首次连接并登录成功（会话先广播 Connected，再广播 LoginOk）。
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Connected)),
         "Connected",
         10,
     )
     .await;
     let first = wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::LoginOk { .. }),
         "首次 LoginOk",
         10,
@@ -239,7 +269,7 @@ async fn 登录后杀服务端_重启后自动重连并重新登录() {
     // 2. 杀服务端：闸门放下 → 已有连接被掐断 → 客户端进入重连。
     gate.send(false).expect("闸门已关");
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Reconnecting)),
         "Reconnecting",
         10,
@@ -249,14 +279,14 @@ async fn 登录后杀服务端_重启后自动重连并重新登录() {
     // 3. 重启服务端：闸门抬起。客户端固定 3s 重试，应在 10s 内恢复并重新登录。
     gate.send(true).expect("闸门已关");
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Connected)),
         "恢复 Connected",
         10,
     )
     .await;
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::LoginOk { .. }),
         "重连后的 LoginOk",
         10,
@@ -282,10 +312,11 @@ async fn 凭据被拒_停止重连不再尝试() {
     let addr = spawn_server(&identity, opts.clone()).await;
     let trust_path = dir.path().join("known_hosts.json");
 
-    let (session, mut events) = CtrlSession::spawn(addr, trust_path, test_credentials("bob"));
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("bob"));
+    let events = collect(events);
 
     let rejected = wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::LoginRejected { .. }),
         "LoginRejected",
         10,
@@ -297,7 +328,7 @@ async fn 凭据被拒_停止重连不再尝试() {
     assert_eq!(code, 1001);
     assert_eq!(message, "用户名或密码错误");
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Offline)),
         "Offline",
         10,
@@ -331,17 +362,18 @@ async fn 指纹不符_不自动重连且不发登录帧() {
         TrustDecision::FirstSeen
     );
 
-    let (session, mut events) = CtrlSession::spawn(addr, trust_path, test_credentials("carol"));
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("carol"));
+    let events = collect(events);
 
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::TlsMismatch { .. }),
         "TlsMismatch",
         10,
     )
     .await;
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Offline)),
         "Offline",
         10,
@@ -372,10 +404,11 @@ async fn 心跳_两次无Pong判掉线后自动重连() {
     let addr = spawn_server(&identity, opts.clone()).await;
     let trust_path = dir.path().join("known_hosts.json");
 
-    let (session, mut events) = CtrlSession::spawn(addr, trust_path, test_credentials("dave"));
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("dave"));
+    let events = collect(events);
 
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::LoginOk { .. }),
         "LoginOk",
         10,
@@ -390,7 +423,7 @@ async fn 心跳_两次无Pong判掉线后自动重连() {
     }
 
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Reconnecting)),
         "心跳判死后 Reconnecting",
         10,
@@ -421,10 +454,11 @@ async fn 登出_回到Offline并停止会话() {
     let addr = spawn_server(&identity, opts.clone()).await;
     let trust_path = dir.path().join("known_hosts.json");
 
-    let (session, mut events) = CtrlSession::spawn(addr, trust_path, test_credentials("erin"));
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("erin"));
+    let events = collect(events);
 
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::LoginOk { .. }),
         "LoginOk",
         10,
@@ -433,7 +467,7 @@ async fn 登出_回到Offline并停止会话() {
 
     session.logout();
     wait_event(
-        &mut events,
+        &events,
         |e| matches!(e, SessionEvent::State(ConnState::Offline)),
         "登出后 Offline",
         10,
