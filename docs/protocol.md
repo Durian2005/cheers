@@ -130,6 +130,7 @@ loop:
 | `1004` | 用户不存在 | `FRIEND_ADD` / `PEER_QUERY` |
 | `1005` | 已经是好友 / 已有待处理申请 | `FRIEND_ADD` |
 | `1006` | 对方不在线，无法直连 | `PEER_ENDPOINT` 返回 `online=false` 后由客户端**本地**映射为提示文案，不占用线上字段 |
+| `1007` | 输入格式非法 | `REGISTER_RESULT`（username / nickname / passwordHash 任一不符合格式约束） |
 | `2001` | 文件校验失败 | `FILE_ERROR` |
 | `2002` | 磁盘空间不足 | `FILE_ERROR` |
 

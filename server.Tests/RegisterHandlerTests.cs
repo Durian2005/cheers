@@ -1,0 +1,178 @@
+using Peerline.Server.Db;
+using Peerline.Server.Handlers;
+using Peerline.Server.Protocol;
+using Peerline.Server.Security;
+using Xunit;
+
+namespace Peerline.Server.Tests;
+
+/// <summary>
+/// 内存 fake：唯一性靠字典模拟。撞名抛 <see cref="UsernameTakenException"/>，
+/// 与 MongoUserStore 撞 E11000 时的行为完全一致——处理器对两者的响应路径必须相同。
+/// 记录调用次数，让「格式非法不碰库」「重名友好路径不发起插入」可断言。
+/// </summary>
+internal sealed class FakeUserStore : IUserStore
+{
+    private readonly Dictionary<string, UserRecord> _users = [];
+
+    public int InsertCalls { get; private set; }
+
+    public Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default)
+        => Task.FromResult(_users.TryGetValue(username, out var user) ? user : null);
+
+    public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)
+    {
+        InsertCalls++;
+        if (!_users.TryAdd(user.Username, user))
+        {
+            throw new UsernameTakenException(user.Username);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+}
+
+/// <summary>注册处理单测：handler 只依赖 <see cref="IUserStore"/>，全部用例不打真库。</summary>
+public sealed class RegisterHandlerTests
+{
+    private const string TestPassword = "Test#12345";
+
+    private static Register NewRegister(string username, string nickname = "测试昵称", string? stage1 = null)
+        => new(username, stage1 ?? PasswordHasherTests.DeriveStage1(username, TestPassword), nickname);
+
+    [Fact]
+    public async Task 注册成功_落库为二次哈希且可验证()
+    {
+        var store = new FakeUserStore();
+        var stage1 = PasswordHasherTests.DeriveStage1("alice_1", TestPassword);
+
+        var result = await RegisterHandler.HandleAsync(store, NewRegister("alice_1", stage1: stage1));
+
+        Assert.True(result.Ok);
+        Assert.Null(result.Code);
+        Assert.Null(result.Message);
+
+        var stored = await store.FindByUsernameAsync("alice_1");
+        Assert.NotNull(stored);
+        // 落库的绝不是客户端发来的原串（data-model §5：拿到库也换不到登录态）。
+        Assert.NotEqual(stage1, stored!.PasswordHash);
+        Assert.True(PasswordHasher.Verify(stage1, stored.PasswordHash));
+        // createdAt 是服务端时钟；avatar/signature 注册阶段恒为空。
+        Assert.True((stored.CreatedAt - DateTime.UtcNow).Duration() < TimeSpan.FromSeconds(5));
+        Assert.Null(stored.Avatar);
+        Assert.Null(stored.Signature);
+    }
+
+    [Fact]
+    public async Task 注册成功_昵称trim生效()
+    {
+        var store = new FakeUserStore();
+
+        _ = await RegisterHandler.HandleAsync(store, NewRegister("bob_1", nickname: "  鲍勃  "));
+
+        var stored = await store.FindByUsernameAsync("bob_1");
+        Assert.Equal("鲍勃", stored!.Nickname);
+    }
+
+    [Fact]
+    public async Task 重名_回1002_友好路径不发起插入()
+    {
+        var store = new FakeUserStore();
+        _ = await RegisterHandler.HandleAsync(store, NewRegister("carol_1"));
+
+        var result = await RegisterHandler.HandleAsync(store, NewRegister("carol_1"));
+
+        Assert.False(result.Ok);
+        Assert.Equal(ErrorCodes.UsernameTaken, result.Code);
+        Assert.Equal(1, store.InsertCalls); // 第二次在查询就被挡下，没有发起插入
+    }
+
+    [Fact]
+    public async Task 并发撞唯一索引_同样回1002()
+    {
+        // 绕过友好路径：先手工塞入同名记录，再让 handler 走「查询未见 → 插入撞索引」。
+        // 并发注册同名时两个请求都能通过查询，只有索引兜底能保证只成功一个。
+        var store = new FakeUserStore();
+        await store.InsertAsync(new UserRecord
+        {
+            Username = "dave_1",
+            PasswordHash = "pbkdf2$10000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8=",
+            Nickname = "先到者",
+            CreatedAt = DateTime.UtcNow,
+        });
+        // 让查询"看不到"已存在的记录，模拟查询与插入之间另一请求抢先落库的窗口。
+        var handlerStore = new OverwritingStore(store);
+
+        var result = await RegisterHandler.HandleAsync(
+            handlerStore, NewRegister("dave_1", stage1: PasswordHasherTests.DeriveStage1("dave_1", TestPassword)));
+
+        Assert.False(result.Ok);
+        Assert.Equal(ErrorCodes.UsernameTaken, result.Code);
+    }
+
+    [Theory]
+    [InlineData("ab")]                        // 太短
+    [InlineData("abcdefghijklmnopqrstuv")]    // 太长（22 位）
+    [InlineData("含中文的名字")]                 // 字符集外
+    [InlineData("has space")]                 // 字符集外
+    [InlineData("")]                          // 空
+    public async Task 用户名非法_回1007且不碰库(string username)
+    {
+        var store = new FakeUserStore();
+
+        var result = await RegisterHandler.HandleAsync(store, NewRegister(username));
+
+        Assert.False(result.Ok);
+        Assert.Equal(ErrorCodes.InvalidInput, result.Code);
+        Assert.Equal(0, store.InsertCalls);
+    }
+
+    [Theory]
+    [InlineData("")]                          // trim 后为空
+    [InlineData("   ")]                       // 全空白
+    [InlineData("昵称超长测试用例这个字符串必须正好超过二十四个字符的长度限制")] // 30 字符
+    public async Task 昵称非法_回1007(string nickname)
+    {
+        var store = new FakeUserStore();
+
+        var result = await RegisterHandler.HandleAsync(store, NewRegister("erin_1", nickname: nickname));
+
+        Assert.False(result.Ok);
+        Assert.Equal(ErrorCodes.InvalidInput, result.Code);
+        Assert.Equal(0, store.InsertCalls);
+    }
+
+    [Theory]
+    [InlineData("not-a-hash")]
+    [InlineData("pbkdf2$1000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8=")] // 迭代低于下限
+    [InlineData("pbkdf2$10000$c2FsdA==$aGFzaA==")]                                                    // 盐/哈希长度不对
+    public async Task 哈希格式非法_回1007(string stage1)
+    {
+        var store = new FakeUserStore();
+
+        var result = await RegisterHandler.HandleAsync(store, NewRegister("frank_1", stage1: stage1));
+
+        Assert.False(result.Ok);
+        Assert.Equal(ErrorCodes.InvalidInput, result.Code);
+        Assert.Equal(0, store.InsertCalls);
+    }
+
+    /// <summary>
+    /// 查询永远返回「不存在」，插入走真存储——用最小手段复现
+    /// 「查询通过后、插入前，另一请求抢先落库」的并发窗口。
+    /// </summary>
+    private sealed class OverwritingStore(FakeUserStore inner) : IUserStore
+    {
+        public Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default)
+            => Task.FromResult<UserRecord?>(null);
+
+        public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)
+            => inner.InsertAsync(user, cancellationToken);
+
+        public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
+            => inner.TouchLastLoginAsync(username, at, cancellationToken);
+    }
+}

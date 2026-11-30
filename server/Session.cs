@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Threading.Channels;
+using Peerline.Server.Db;
 using Peerline.Server.Handlers;
 using Peerline.Server.Net;
 using Peerline.Server.Protocol;
@@ -18,15 +19,17 @@ internal sealed class Session
 {
     private readonly Stream _stream;
     private readonly string _remote;
+    private readonly IUserStore _userStore;
 
     /// <summary>写队列。单读者（写任务），多写者（本会话与未来的跨会话推送）。</summary>
     private readonly Channel<OutboundFrame> _outbound = Channel.CreateUnbounded<OutboundFrame>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-    public Session(Stream stream, string remote)
+    public Session(Stream stream, string remote, IUserStore userStore)
     {
         _stream = stream;
         _remote = remote;
+        _userStore = userStore;
     }
 
     /// <summary>对端地址，仅用于日志。</summary>
@@ -121,6 +124,13 @@ internal sealed class Session
             case Ping:
                 await PingHandler.HandleAsync(this, cancellationToken).ConfigureAwait(false);
                 break;
+
+            case Register register:
+            {
+                var result = await RegisterHandler.HandleAsync(_userStore, register, cancellationToken).ConfigureAwait(false);
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
 
             default:
                 // M0 只实现 PING；其余消息在 M1–M3 逐个接入处理器。

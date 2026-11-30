@@ -119,8 +119,8 @@ public sealed class PasswordHasherTests
         Assert.Equal(DemoStage1B, DeriveStage1("demo_b", "Demo#2026"));
     }
 
-    /// <summary>复现客户端派生算法（data-model §5 第 1 条）：盐 = SHA-256("peerline:" + username) 前 16 字节。仅在测试里使用。</summary>
-    private static string DeriveStage1(string username, string password)
+    /// <summary>复现客户端派生算法（data-model §5 第 1 条）：盐 = SHA-256("peerline:" + username) 前 16 字节。注册集成测试也复用它。</summary>
+    internal static string DeriveStage1(string username, string password)
     {
         var prefix = "peerline:"u8.ToArray();
         var name = System.Text.Encoding.UTF8.GetBytes(username);

@@ -1,4 +1,3 @@
-using MongoDB.Bson;
 using MongoDB.Driver;
 using Peerline.Server.Db;
 using Xunit;
@@ -13,26 +12,6 @@ namespace Peerline.Server.Tests;
 [Trait("Category", "Integration")]
 public sealed class UserStoreTests
 {
-    private static async Task<Database> RequireMongoAsync()
-    {
-        var database = new Database();
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            await database.ServerDb.RunCommandAsync(
-                new BsonDocumentCommand<BsonDocument>(new BsonDocument("ping", 1)),
-                cancellationToken: timeout.Token);
-            return database;
-        }
-        catch (Exception ex)
-        {
-            Assert.Fail($"MongoDB 不可达（127.0.0.1:27017）：{ex.Message}——集成用例需要本地 MongoDB 服务。");
-            throw; // Assert.Fail 必抛；此行仅为满足编译器。
-        }
-    }
-
-    /// <summary>每次用随机用户名 + finally 清理，不在库里留下测试垃圾、也不与演示账号冲突。</summary>
-    private static string UniqueUsername() => "t_" + Guid.NewGuid().ToString("N")[..12];
 
     private static UserRecord NewUser(string username) => new()
     {
@@ -74,7 +53,7 @@ public sealed class UserStoreTests
     [Fact]
     public async Task 不存在的用户_返回Null()
     {
-        var database = await RequireMongoAsync();
+        var database = await MongoTestSupport.RequireMongoAsync();
         var store = new MongoUserStore(database.ServerDb);
 
         Assert.Null(await store.FindByUsernameAsync($"t_{Guid.NewGuid():N}"[..15]));
@@ -110,9 +89,9 @@ public sealed class UserStoreTests
     /// <summary>只建 store 与清理句柄，不插入任何文档——由用例自己控制插入次数。</summary>
     private static async Task<(IUserStore Store, CleanupHandle Handle, string Username)> WithEmptyAsync()
     {
-        var database = await RequireMongoAsync();
+        var database = await MongoTestSupport.RequireMongoAsync();
         var users = database.ServerDb.GetCollection<UserRecord>("users");
-        var username = UniqueUsername();
+        var username = MongoTestSupport.UniqueUsername();
         var store = new MongoUserStore(database.ServerDb);
         return (store, new CleanupHandle(users, username, database), username);
     }

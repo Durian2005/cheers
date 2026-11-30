@@ -27,7 +27,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -64,7 +64,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -100,7 +100,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -140,7 +140,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));

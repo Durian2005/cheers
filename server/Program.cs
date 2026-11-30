@@ -1,6 +1,9 @@
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using MongoDB.Bson;
+using MongoDB.Driver;
+using Peerline.Server.Db;
 using Peerline.Server.Security;
 
 namespace Peerline.Server;
@@ -43,7 +46,12 @@ internal static class Program
             return 1;
         }
 
-        await using var server = new TlsServer(address, port, certificate);
+        // M1 起账号数据落库：连接是惰性的，构造不抛错；启动时探一次只为日志可观测——
+        // 库不可达不阻止服务起来（心跳等无库功能照常），注册/登录会在处理时报错。
+        using var database = new Database();
+        await ProbeMongoAsync(database);
+
+        await using var server = new TlsServer(address, port, certificate, new MongoUserStore(database.ServerDb));
         server.Start();
         Console.WriteLine($"[peerline] 监听 {address}:{server.Port}");
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");
@@ -60,6 +68,24 @@ internal static class Program
 
         Console.WriteLine("[peerline] 已停止");
         return 0;
+    }
+
+    /// <summary>启动时对库做一次 ping，只产出日志，不决定进程生死。</summary>
+    private static async Task ProbeMongoAsync(Database database)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await database.ServerDb.RunCommandAsync(
+                new BsonDocumentCommand<BsonDocument>(new BsonDocument("ping", 1)),
+                cancellationToken: timeout.Token).ConfigureAwait(false);
+            Console.WriteLine("[peerline] MongoDB 可达");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(
+                $"[peerline] 警告：MongoDB 不可达（{ex.GetType().Name}），注册/登录不可用；其余功能不受影响");
+        }
     }
 
     /// <summary>
