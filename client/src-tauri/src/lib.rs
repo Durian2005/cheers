@@ -6,6 +6,7 @@
 //! 界面与 Rust 的边界：Vue 只能通过 `client/src/api/tauri.ts` 调这里的命令，
 //! 事件名统一 `域:动作`（如 `msg:new`），不要直接把内部结构体丢给前端。
 
+pub mod auth;
 pub mod commands;
 pub mod events;
 pub mod net;
@@ -21,8 +22,10 @@ pub fn run() {
         .manage(commands::AppState::new(trust_path))
         .invoke_handler(tauri::generate_handler![
             commands::ping_server,
-            commands::session_start,
-            commands::session_stop
+            auth::auth_register,
+            auth::auth_login,
+            auth::auth_logout,
+            auth::auth_last_username
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 应用启动失败：检查 tauri.conf.json 与窗口配置");

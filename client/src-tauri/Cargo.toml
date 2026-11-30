@@ -30,6 +30,10 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 # 信任记录里的 first_seen 时间戳。只用于排查，不参与判断。
 time.workspace = true
+# 口令派生 stage1（PBKDF2-HMAC-SHA256）与确定性盐（SHA-256）。auth.rs。
+ring.workspace = true
+# stage1 串里盐/哈希段的 base64 编码，与 init-db.js / fixtures 同一编码口径。
+base64.workspace = true
 
 [dev-dependencies]
 # 测试里要起一个本地 TLS 服务端，需要自己解 PEM。

@@ -10,7 +10,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::net::ctrl;
-use crate::net::ctrl_session::{Credentials, CtrlSession};
+use crate::net::ctrl_session::CtrlSession;
 use crate::trust::TrustStore;
 
 /// 应用级状态。
@@ -18,11 +18,12 @@ use crate::trust::TrustStore;
 /// 信任存储是文件，两次首次连接同时写会互相覆盖，因此用一把异步锁串行化。
 /// 用 `tokio::sync::Mutex` 而不是 `std` 的：这里要在 `.await` 期间持锁。
 pub struct AppState {
-    trust_path: PathBuf,
-    lock: tokio::sync::Mutex<()>,
+    pub(crate) trust_path: PathBuf,
+    pub(crate) lock: tokio::sync::Mutex<()>,
     /// 常驻控制通道会话。`std::sync::Mutex` 就够：只在命令边界短暂持有，
     /// 从不在 `.await` 期间持锁（会话任务自己长驻后台，不占这把锁）。
-    session: Mutex<Option<CtrlSession>>,
+    /// 凭据在会话任务里，这里只存句柄——登出 = 收回句柄，凭据随任务终止消失。
+    pub(crate) session: Mutex<Option<CtrlSession>>,
 }
 
 impl AppState {
@@ -114,60 +115,4 @@ pub async fn ping_server(state: State<'_, AppState>, addr: String) -> Result<Pin
         },
         Err(err) => PingResult::failure(err.code(), err.to_string()),
     })
-}
-
-/// 启动常驻会话的结果。前端只需要 `started`；重复启动会被旧会话顶替。
-#[derive(Debug, Clone, Serialize)]
-pub struct StartResult {
-    pub started: bool,
-}
-
-/// 启动常驻控制通道：连接 → 登录 → 心跳 → 断线自动重连（`net::ctrl_session`）。
-///
-/// `password_hash` 是**客户端 PBKDF2 的派生结果**而不是明文（明文不出本机，
-/// data-model §5）。T1.5 会把 PBKDF2 收进 `auth.rs`，本卡先接收前端传入的派生串。
-#[tauri::command]
-pub async fn session_start(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    addr: String,
-    username: String,
-    password_hash: String,
-) -> Result<StartResult, String> {
-    let addr = addr.trim().to_owned();
-    let username = username.trim().to_owned();
-    if addr.is_empty() || username.is_empty() || password_hash.is_empty() {
-        return Ok(StartResult { started: false });
-    }
-
-    let (session, event_rx) = CtrlSession::spawn(
-        addr,
-        state.trust_path.clone(),
-        Credentials {
-            username,
-            password_hash,
-        },
-    );
-
-    // 事件转发只在这里接触 AppHandle：会话核心不依赖 Tauri，测试才能不起窗口。
-    crate::events::spawn_forwarder(app, event_rx);
-
-    // 同一时刻只保留一个会话：重复登录 = 顶替旧会话（旧会话收到 Shutdown 后退出，
-    // 其事件转发任务随 channel 关闭自然结束）。
-    let mut slot = state.session.lock().expect("会话槽位锁中毒");
-    if let Some(old) = slot.replace(session) {
-        old.shutdown();
-    }
-
-    Ok(StartResult { started: true })
-}
-
-/// 应用主动登出：断开常驻会话并停止重连循环（协议：登出 = 断开，无 LOGOUT 帧）。
-#[tauri::command]
-pub async fn session_stop(state: State<'_, AppState>) -> Result<(), String> {
-    let mut slot = state.session.lock().expect("会话槽位锁中毒");
-    if let Some(session) = slot.take() {
-        session.logout();
-    }
-    Ok(())
 }

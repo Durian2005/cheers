@@ -2299,7 +2299,9 @@ dependencies = [
 name = "peerline-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "peerline-protocol",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

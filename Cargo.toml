@@ -47,6 +47,10 @@ rustls-pemfile = "2"
 # 证书有效期计算（rcgen 用 time 的 OffsetDateTime）。
 time = "0.3"
 
+# 口令派生（客户端 stage1，auth.rs）。与 rustls 的 ring 后端同一版本，
+# 依赖树里本来就有，显式声明只是让客户端能直接用，不引入新东西。
+ring = "0.17"
+
 # 摘要与编码
 sha2 = "0.10"
 hex = "0.4"

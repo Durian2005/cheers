@@ -73,3 +73,63 @@ export async function pingServer(addr: string): Promise<PingResult> {
 
   return invoke<PingResult>('ping_server', { addr })
 }
+
+/** 注册 / 登录命令的统一返回。字段与 Rust 侧 `AuthOutcome` 一一对应。 */
+export interface AuthOutcome {
+  ok: boolean
+  /**
+   * 失败原因码（稳定，界面按它选文案）：
+   * - 本地校验：`invalid_username` / `invalid_password` / `invalid_nickname`；
+   * - 网络与信任层：`network` / `timeout` / `tls_fingerprint_mismatch` / `trust_storage` / …；
+   * - 服务端拒绝：协议错误码字符串（`"1002"` 等，见 protocol.md §5）。
+   */
+  code?: string
+  message?: string
+}
+
+/**
+ * 注册新账号。本地校验（用户名 3–20 位 `[a-zA-Z0-9_]`、密码 ≥8、昵称 ≤24）
+ * 不通过时返回 `ok:false`，不会发起任何网络请求。
+ * 密码明文只经此参数传给 Rust 做 PBKDF2，不落盘、不进日志。
+ */
+export async function authRegister(
+  addr: string,
+  username: string,
+  password: string,
+  nickname: string,
+): Promise<AuthOutcome> {
+  if (!inTauri()) {
+    return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行，无法注册' }
+  }
+
+  return invoke<AuthOutcome>('auth_register', { addr, username, password, nickname })
+}
+
+/**
+ * 登录。返回 `ok:true` 表示**会话已启动**（本地校验通过并已建立常驻连接），
+ * 真正的登录结果由 `auth:login_result` 事件异步到达；
+ * 返回 `ok:false` 是本地校验失败，内联提示即可。
+ */
+export async function authLogin(
+  addr: string,
+  username: string,
+  password: string,
+): Promise<AuthOutcome> {
+  if (!inTauri()) {
+    return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行，无法登录' }
+  }
+
+  return invoke<AuthOutcome>('auth_login', { addr, username, password })
+}
+
+/** 登出：断开常驻会话并停止重连循环。记住的用户名保留（FR-A5）。 */
+export async function authLogout(): Promise<void> {
+  if (!inTauri()) return
+  await invoke('auth_logout')
+}
+
+/** 登录页预填用的用户名（FR-A5 记住用户名）。没有记录时为 null。 */
+export async function authLastUsername(): Promise<string | null> {
+  if (!inTauri()) return null
+  return invoke<string | null>('auth_last_username')
+}

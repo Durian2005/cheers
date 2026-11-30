@@ -1,0 +1,377 @@
+//! 注册 / 登录 / 登出命令与凭据管理。
+//!
+//! 职责边界：
+//! - **明文口令只活在这一个模块的函数参数里**：Vue 表单 → 命令参数 → PBKDF2，
+//!   派生完立刻只剩 stage1 串。不落盘、不进日志、不进任何事件载荷。
+//! - **记住的只有用户名**（FR-A5）：`session.json`，登录页预填用。
+//! - 常驻会话在 [`crate::net::ctrl_session`]；这里只负责"把凭据交给谁、什么时候收回来"。
+//!
+//! 盐与哈希（决策 D5，`docs/data-model.md` §5）：
+//! - 盐是**确定性派生**而非随机：`saltA = SHA-256("peerline:" + username)` 前 16 字节。
+//!   服务端二次哈希是对 stage1 整串的确定性函数，客户端每次换随机盐则整串变化，
+//!   落库值永远对不上——同一 `(username, password)` 必须每次产出同一 stage1。
+//! - stage1 = `pbkdf2$<iter>$<盐A b64>$<哈希 b64>`，HMAC-SHA256、10 000 次、32 字节。
+//!   base64 用标准编码（带 padding），与 `scripts/init-db.js`、fixtures 同一口径。
+//!
+//! 日志纪律：本模块任何路径不得打印口令、stage1、token（AGENTS §11）。
+
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use ring::digest;
+use ring::pbkdf2;
+use serde::Serialize;
+use tokio::time::timeout;
+
+use peerline_protocol::frame::{read_frame, write_frame, Header};
+use peerline_protocol::msg::{ControlMsg, Register, RegisterResult};
+use tokio::io::AsyncWriteExt;
+
+use crate::net::ctrl::{establish_tls, CtrlError};
+use crate::net::ctrl_session::LOGIN_TIMEOUT;
+use crate::net::ctrl_session::{Credentials, CtrlSession};
+use crate::trust::TrustStore;
+
+/// PBKDF2 迭代数（data-model §5；`fixtures` 里的 120000 是示意值，真源是 10 000）。
+pub const PBKDF2_ITERATIONS: u32 = 10_000;
+
+/// stage1 派生字节数。
+pub const STAGE1_LEN: usize = 32;
+
+/// 确定性盐A 的前缀（D5：`SHA-256("peerline:" + username)` 前 16 字节）。
+pub const SALT_PREFIX: &str = "peerline:";
+
+/// 用户名规则（与服务端 RegisterHandler 一致）：3–20 位 `[a-zA-Z0-9_]`。
+const USERNAME_MIN: usize = 3;
+const USERNAME_MAX: usize = 20;
+
+/// 密码明文最小长度（本地校验；服务端不校验明文，只认 stage1 格式）。
+pub const PASSWORD_MIN: usize = 8;
+
+/// 昵称规则（与服务端一致）：trim 后 1–24 字符。
+const NICKNAME_MAX_CHARS: usize = 24;
+
+/// session.json 文件名，与 known_hosts.json 同目录（`%LOCALAPPDATA%\PeerLineData\client\`）。
+pub const SESSION_FILE_NAME: &str = "session.json";
+
+/// 命令的统一返回结构：`{ok, code, message}`。
+///
+/// `code` 稳定、可被前端映射文案，三类取值：
+/// - 本地校验失败：`invalid_username` / `invalid_password` / `invalid_nickname`；
+/// - 网络与信任层失败：复用 [`CtrlError::code()`]（`network` / `tls_fingerprint_mismatch` …）；
+/// - 服务端拒绝：协议错误码的字符串形式（`"1002"` 等，见 protocol.md §5）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthOutcome {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl AuthOutcome {
+    fn ok() -> Self {
+        Self {
+            ok: true,
+            code: None,
+            message: None,
+        }
+    }
+
+    fn fail(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.into()),
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// 从确定性前缀派生盐A（前 16 字节）。
+///
+/// 公开是为了测试与 `scripts/init-db.js` 的常量对拍——复算不需要任何秘密，
+/// 这正是确定性派生的意义。
+pub fn derive_salt(username: &str) -> [u8; 16] {
+    let digest = digest::digest(
+        &digest::SHA256,
+        format!("{SALT_PREFIX}{username}").as_bytes(),
+    );
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&digest.as_ref()[..16]);
+    salt
+}
+
+/// 计算客户端 stage1：`pbkdf2$<iter>$<盐A b64>$<哈希 b64>`。
+///
+/// 输入是**口令明文**——这是它最后一次以明文形式存在的地方。
+pub fn derive_stage1(username: &str, password: &str) -> String {
+    let salt = derive_salt(username);
+    let mut out = [0u8; STAGE1_LEN];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PBKDF2_ITERATIONS).expect("迭代数是编译期常量，不为零"),
+        &salt,
+        password.as_bytes(),
+        &mut out,
+    );
+    format!(
+        "pbkdf2${}${}${}",
+        PBKDF2_ITERATIONS,
+        B64.encode(salt),
+        B64.encode(out)
+    )
+}
+
+/// 用户名是否合法（与服务端 RegisterHandler 同一规则，双向校验双保险）。
+pub fn is_valid_username(username: &str) -> bool {
+    let len = username.chars().count();
+    (USERNAME_MIN..=USERNAME_MAX).contains(&len)
+        && username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 登录的本地校验：用户名规则 + 密码 ≥8 位。
+/// 返回 `Some(code)` 表示不通过，**不得发起任何网络请求**。
+pub fn validate_login(username: &str, password: &str) -> Option<&'static str> {
+    if !is_valid_username(username) {
+        return Some("invalid_username");
+    }
+    if password.chars().count() < PASSWORD_MIN {
+        return Some("invalid_password");
+    }
+    None
+}
+
+/// 注册的本地校验：登录规则 + 昵称 trim 后 1–24 字符。
+pub fn validate_registration(
+    username: &str,
+    password: &str,
+    nickname: &str,
+) -> Option<&'static str> {
+    validate_login(username, password).or_else(|| {
+        let trimmed = nickname.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > NICKNAME_MAX_CHARS {
+            Some("invalid_nickname")
+        } else {
+            None
+        }
+    })
+}
+
+/// 默认路径：`%LOCALAPPDATA%\PeerLineData\client\session.json`（与信任存储同目录）。
+pub fn session_file_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("PeerLineData")
+        .join("client")
+        .join(SESSION_FILE_NAME)
+}
+
+/// 读取记住的用户名。文件不存在、为空、损坏一律返回 `None`：
+/// 预填只是便利功能，坏数据不值得让登录页报错，更不值得自动清掉（里面可能有
+/// 用户手动编辑过的痕迹）。
+pub fn load_last_username(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let username = parsed.get("username")?.as_str()?;
+    if username.is_empty() {
+        None
+    } else {
+        Some(username.to_owned())
+    }
+}
+
+/// 记住用户名（原子写：临时文件 + 改名，与信任存储同一套写法）。
+/// 失败只影响下次预填，调用方不应让登录因此中断。
+pub fn save_last_username(path: &Path, username: &str) -> std::io::Result<()> {
+    let payload = serde_json::json!({ "version": 1, "username": username }).to_string();
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 一次性注册：建 TLS → 发 REGISTER → 等 REGISTER_RESULT → 断开。
+///
+/// 注册不需要常驻连接（成功后客户端转去登录，走常驻会话），所以这是一次性
+/// 往返。信任判断与登录共用 [`establish_tls`]——TOFU/pinning 只有这一份实现。
+/// 公开（而非 `pub(crate)`）是为了让 `tests/auth.rs` 直接对真 TLS 服务端做端到端断言。
+pub async fn register_once(
+    addr: &str,
+    trust_path: &Path,
+    username: &str,
+    stage1: &str,
+    nickname: &str,
+) -> Result<AuthOutcome, CtrlError> {
+    let mut store = TrustStore::open(trust_path)?;
+    let (mut stream, _fingerprint, _decision) = establish_tls(addr, &mut store).await?;
+
+    let register = ControlMsg::Register(Register {
+        username: username.to_owned(),
+        password_hash: stage1.to_owned(),
+        nickname: nickname.trim().to_owned(),
+    });
+    let body = register
+        .encode()
+        .map_err(|err| CtrlError::Protocol(err.to_string()))?;
+    let header = Header::new(register.ty(), body.len() as u32);
+
+    timeout(LOGIN_TIMEOUT, write_frame(&mut stream, header, &body))
+        .await
+        .map_err(|_| CtrlError::Timeout("发送注册请求", LOGIN_TIMEOUT))??;
+
+    // 服务端要算一次 PBKDF2 验格式，应答超时与登录同口径。
+    let (header, payload) = timeout(LOGIN_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| CtrlError::Timeout("注册应答", LOGIN_TIMEOUT))??;
+
+    let _ = stream.shutdown().await;
+
+    match ControlMsg::decode(header.ty, &payload) {
+        Ok(Some(ControlMsg::RegisterResult(result))) => Ok(auth_outcome(result)),
+        Ok(Some(_)) | Ok(None) => Err(CtrlError::UnexpectedReply(header.ty)),
+        Err(err) => Err(CtrlError::Protocol(err.to_string())),
+    }
+}
+
+/// 服务端注册结果 → 前端结构。失败时 code 取协议错误码的字符串形式。
+fn auth_outcome(result: RegisterResult) -> AuthOutcome {
+    if result.ok {
+        AuthOutcome::ok()
+    } else {
+        AuthOutcome::fail(
+            result
+                .code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "register_failed".to_owned()),
+            result.message.unwrap_or_else(|| "注册失败".to_owned()),
+        )
+    }
+}
+
+/// 网络层错误 → 前端结构（code 复用 CtrlError 的稳定码）。
+fn auth_outcome_from(err: CtrlError) -> AuthOutcome {
+    AuthOutcome::fail(err.code(), err.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tauri 命令
+// ---------------------------------------------------------------------------
+
+/// 注册新账号。本地校验不通过**不发起网络请求**。
+#[tauri::command]
+pub async fn auth_register(
+    state: tauri::State<'_, crate::commands::AppState>,
+    addr: String,
+    username: String,
+    password: String,
+    nickname: String,
+) -> Result<AuthOutcome, String> {
+    let addr = addr.trim().to_owned();
+    let username = username.trim().to_owned();
+
+    if let Some(code) = validate_registration(&username, &password, &nickname) {
+        return Ok(AuthOutcome::fail(code, local_message(code)));
+    }
+
+    let stage1 = derive_stage1(&username, &password);
+
+    // 与 ping_server 一样拿全局锁：TOFU 首连会写信任文件，不能并发互踩。
+    let _guard = state.lock.lock().await;
+
+    match register_once(&addr, &state.trust_path, &username, &stage1, &nickname).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => Ok(auth_outcome_from(err)),
+    }
+}
+
+/// 登录：派生 stage1 → 启动常驻会话（连接 → LOGIN → 心跳 → 自动重连）→ 记住用户名。
+///
+/// 返回 `ok: true` 表示**会话已启动**，真正的登录结果由 `auth:login_result`
+/// 事件异步到达（凭据被拒时前端会收到 `{ok:false, code:"1001", …}`）。
+/// 返回 `ok: false` 是本地校验失败，不会发起任何网络请求。
+#[tauri::command]
+pub async fn auth_login(
+    state: tauri::State<'_, crate::commands::AppState>,
+    app: tauri::AppHandle,
+    addr: String,
+    username: String,
+    password: String,
+) -> Result<AuthOutcome, String> {
+    let addr = addr.trim().to_owned();
+    let username = username.trim().to_owned();
+
+    if let Some(code) = validate_login(&username, &password) {
+        return Ok(AuthOutcome::fail(code, local_message(code)));
+    }
+
+    let stage1 = derive_stage1(&username, &password);
+
+    let (session, event_rx) = CtrlSession::spawn(
+        addr,
+        state.trust_path.clone(),
+        Credentials {
+            username: username.clone(),
+            password_hash: stage1,
+        },
+    );
+
+    // 事件转发只在这里接触 AppHandle：会话核心不依赖 Tauri，测试才能不起窗口。
+    crate::events::spawn_forwarder(app, event_rx);
+
+    // 同一时刻只保留一个会话：重复登录 = 顶替旧会话。
+    let mut slot = state.session.lock().expect("会话槽位锁中毒");
+    if let Some(old) = slot.replace(session) {
+        old.shutdown();
+    }
+
+    // 记住用户名（FR-A5）。语义是「最近一次登录尝试的用户名」：凭据被拒时
+    // 预填的正是用户刚输的那个名字，符合直觉。写失败只影响下次预填，不阻断登录。
+    let path = session_file_path();
+    if let Err(err) = save_last_username(&path, &username) {
+        eprintln!("[peerline] 记住用户名失败（不影响登录）：{err}");
+    }
+
+    Ok(AuthOutcome::ok())
+}
+
+/// 登出：断开常驻会话并停止重连循环（协议：登出 = 断开，无 LOGOUT 帧）。
+/// 内存凭据随会话任务终止一并消失；不删 session.json——记住用户名在登出后仍然有效。
+#[tauri::command]
+pub async fn auth_logout(state: tauri::State<'_, crate::commands::AppState>) -> Result<(), String> {
+    let mut slot = state.session.lock().expect("会话槽位锁中毒");
+    if let Some(session) = slot.take() {
+        session.logout();
+    }
+    Ok(())
+}
+
+/// 登录页预填用的用户名（FR-A5）。没有记录返回 `None`。
+#[tauri::command]
+pub async fn auth_last_username() -> Result<Option<String>, String> {
+    Ok(load_last_username(&session_file_path()))
+}
+
+/// 本地校验码的默认文案。前端按 code 自己映射，这里只是兜底。
+fn local_message(code: &str) -> &'static str {
+    match code {
+        "invalid_username" => "用户名需为 3–20 位字母、数字或下划线",
+        "invalid_password" => "密码至少 8 位",
+        "invalid_nickname" => "昵称需为 1–24 个字符",
+        _ => "输入格式不正确",
+    }
+}
