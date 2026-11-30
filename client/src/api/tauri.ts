@@ -7,11 +7,28 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
 /** 是否运行在 Tauri 壳内。Tauri v2 会注入 `__TAURI_INTERNALS__`。 */
 export function inTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+/**
+ * 订阅 Rust 侧的 `域:动作` 事件（AGENTS §4：事件名统一走这里，组件里不散落 listen）。
+ *
+ * 载荷按 `unknown` 透传，由 store 侧窄化——各事件的载荷形状见
+ * `client/src-tauri/src/events.rs` 头部的清单，两边字段以 Rust 结构体为准。
+ * 浏览器环境下返回空的取消函数，调用方不必判空。
+ */
+export async function onPeerlineEvent(
+  event: string,
+  handler: (payload: unknown) => void,
+): Promise<() => void> {
+  if (!inTauri()) return () => {}
+  const unlisten = await listen<unknown>(event, (e) => handler(e.payload))
+  return unlisten
 }
 
 export const windowApi = {

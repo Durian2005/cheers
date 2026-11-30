@@ -1,0 +1,184 @@
+/**
+ * 账号状态机：guest（登录/注册页）⇄ authed（主界面）。
+ *
+ * 职责：
+ * - 发起注册 / 登录 / 登出（命令封装见 api/tauri.ts）；
+ * - 消费 `auth:*` 事件——登录结果是**异步**到达的（会话先建连再 LOGIN），
+ *   所以 `loginPending` 期间界面显示"连接中"，事件来了才定去留；
+ * - 持有当前账号身份（userId / nickname / avatar），主界面从这读。
+ *
+ * 密码明文只出现在命令参数里，本 store 不存、不进 localStorage。
+ * 事件载荷形状以 `client/src-tauri/src/events.rs` 头部清单为准。
+ */
+
+import { ref } from 'vue'
+import { defineStore } from 'pinia'
+import { authLastUsername, authLogin, authLogout, authRegister, onPeerlineEvent } from '../api/tauri'
+
+export type AuthPhase = 'guest' | 'authed'
+
+/** 登录被拒的原因（本地校验或服务端 1001/1003 等）。 */
+export interface AuthError {
+  code: string
+  message: string
+}
+
+/** 注册命令的返回（`AuthOutcome`）。 */
+export interface RegisterOutcome {
+  ok: boolean
+  code?: string
+  message?: string
+}
+
+export const useAuthStore = defineStore('auth', () => {
+  const phase = ref<AuthPhase>('guest')
+  const userId = ref<string | null>(null)
+  const nickname = ref<string | null>(null)
+  const avatar = ref<string | null>(null)
+
+  /** 登录页预填（FR-A5 记住用户名；密码永不记住）。 */
+  const lastUsername = ref<string | null>(null)
+
+  /** `auth_login` 返回 ok 后、`auth:login_result` 事件到达前的过渡。 */
+  const loginPending = ref(false)
+  /** 登录被拒（含重连后凭据失效被踢回）。显示在登录表单内联区。 */
+  const loginError = ref<AuthError | null>(null)
+  /** 安全资信失败（指纹不符 / 信任存储损坏）——与普通登录错误分开呈现。 */
+  const securityError = ref<string | null>(null)
+  /** 注册成功后带回去的用户名 + 提示（注册成功 → 回登录页自动填入）。 */
+  const registeredUsername = ref<string | null>(null)
+
+  function backToGuest(): void {
+    phase.value = 'guest'
+    loginPending.value = false
+  }
+
+  function clearIdentity(): void {
+    userId.value = null
+    nickname.value = null
+    avatar.value = null
+  }
+
+  /**
+   * 注册事件监听。App 启动时调用一次（标志位防热重载重复挂 listen）。
+   */
+  let wired = false
+  async function init(): Promise<void> {
+    if (wired) return
+    wired = true
+
+    lastUsername.value = await authLastUsername()
+
+    await onPeerlineEvent('auth:login_result', (payload) => {
+      const data = payload as {
+        ok: boolean
+        userId?: string
+        nickname?: string
+        avatar?: string
+        code?: number
+        message?: string
+      }
+
+      loginPending.value = false
+
+      if (data.ok) {
+        phase.value = 'authed'
+        loginError.value = null
+        securityError.value = null
+        userId.value = data.userId ?? null
+        nickname.value = data.nickname ?? null
+        avatar.value = data.avatar ?? null
+        return
+      }
+
+      // 已登录状态下被拒 = 重连后的重新登录失败（例如密码在别处被改）：
+      // 会话已终态停止，踢回登录页让用户重新输入。
+      backToGuest()
+      clearIdentity()
+      loginError.value = {
+        code: data.code != null ? String(data.code) : 'login_failed',
+        message: data.message ?? '登录失败',
+      }
+    })
+
+    await onPeerlineEvent('auth:tls_mismatch', () => {
+      backToGuest()
+      clearIdentity()
+      securityError.value = '服务端指纹与记录不一致，连接已停止。若服务端确已换证书，请联系管理员处理'
+    })
+
+    await onPeerlineEvent('auth:trust_broken', (payload) => {
+      backToGuest()
+      clearIdentity()
+      const message = (payload as { message?: string } | null)?.message
+      securityError.value = message ? `信任记录损坏，无法连接：${message}` : '信任记录损坏，无法连接'
+    })
+  }
+
+  /**
+   * 登录。返回 false 表示本地就拦下了（校验失败/重复点击），界面直接内联提示；
+   * 返回 true 表示会话已启动，去留由 `auth:login_result` 事件决定。
+   */
+  async function login(addr: string, username: string, password: string): Promise<boolean> {
+    if (loginPending.value) return false
+    loginError.value = null
+    securityError.value = null
+    registeredUsername.value = null
+    lastUsername.value = username
+
+    const outcome = await authLogin(addr, username, password)
+    if (!outcome.ok) {
+      loginError.value = {
+        code: outcome.code ?? 'invalid_input',
+        message: outcome.message ?? '输入格式不正确',
+      }
+      return false
+    }
+
+    loginPending.value = true
+    return true
+  }
+
+  /**
+   * 注册。本地校验失败与服务端拒绝都以 `ok:false` 返回，界面内联展示；
+   * 成功时把用户名带回登录页（store 保存，AuthView 切 tab 预填）。
+   */
+  async function register(
+    addr: string,
+    username: string,
+    password: string,
+    nicknameInput: string,
+  ): Promise<RegisterOutcome> {
+    const outcome = await authRegister(addr, username, password, nicknameInput)
+    if (outcome.ok) {
+      registeredUsername.value = username
+      lastUsername.value = username
+    }
+    return outcome
+  }
+
+  /** 登出：断开常驻会话（协议上登出 = 断开，无 LOGOUT 帧），回登录页。 */
+  async function logout(): Promise<void> {
+    await authLogout()
+    backToGuest()
+    clearIdentity()
+    loginError.value = null
+    securityError.value = null
+  }
+
+  return {
+    phase,
+    userId,
+    nickname,
+    avatar,
+    lastUsername,
+    loginPending,
+    loginError,
+    securityError,
+    registeredUsername,
+    init,
+    login,
+    register,
+    logout,
+  }
+})

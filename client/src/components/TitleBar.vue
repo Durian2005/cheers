@@ -44,7 +44,7 @@ onUnmounted(() => {
         </svg>
       </span>
       <span class="name" data-tauri-drag-region>PeerLine</span>
-      <span class="stage" data-tauri-drag-region>M0</span>
+      <span class="stage" data-tauri-drag-region>M1</span>
     </div>
 
     <div class="controls">

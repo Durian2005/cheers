@@ -1,11 +1,17 @@
 <script setup lang="ts">
 /**
- * 左侧导航栏：消息 / 联系人 / 设置。
+ * 左侧导航栏：消息 / 联系人 / 设置 + 底部登出。
  *
  * 目前只有"消息"有内容，其余两栏留给 M2、M4；先做出来是为了定型信息架构，
  * 点击未实现的入口只切换高亮、不跳空白页，避免看起来像坏掉的按钮。
+ * 登出在底部（FR-A3）：断开常驻会话回登录页，是全应用唯一的登出入口。
+ *
+ * 依赖 store：auth（当前身份与登出动作）。
  */
 import { ref } from 'vue'
+import { useAuthStore } from '../stores/auth'
+
+const auth = useAuthStore()
 
 type NavKey = 'chat' | 'contacts' | 'settings'
 
@@ -16,6 +22,10 @@ const items: { key: NavKey; label: string }[] = [
   { key: 'contacts', label: '联系人' },
   { key: 'settings', label: '设置' },
 ]
+
+function onLogout(): void {
+  void auth.logout()
+}
 </script>
 
 <template>
@@ -72,6 +82,35 @@ const items: { key: NavKey; label: string }[] = [
       </span>
       <span class="label">{{ item.label }}</span>
     </button>
+
+    <button
+      class="item logout"
+      type="button"
+      :title="`退出 ${auth.nickname ?? '当前账号'}`"
+      aria-label="登出"
+      @click="onLogout"
+    >
+      <span class="glyph" aria-hidden="true">
+        <svg viewBox="0 0 20 20" width="20" height="20">
+          <path
+            d="M8 3.5H5.2A1.7 1.7 0 0 0 3.5 5.2v9.6A1.7 1.7 0 0 0 5.2 16.5H8"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linecap="round"
+          />
+          <path
+            d="M12.5 6.5 16 10l-3.5 3.5M16 10H7.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </span>
+      <span class="label">登出</span>
+    </button>
   </nav>
 </template>
 
@@ -83,6 +122,16 @@ const items: { key: NavKey; label: string }[] = [
   padding: var(--sp-2) 0;
   background: var(--bg-elevated);
   border-right: 1px solid var(--border);
+}
+
+/* 登出贴底：顶部是功能区，底部是身份动作 */
+.logout {
+  margin-top: auto;
+}
+
+.logout:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
 }
 
 .item {

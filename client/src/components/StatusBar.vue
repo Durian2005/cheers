@@ -1,45 +1,39 @@
 <script setup lang="ts">
 /**
- * 底部状态栏：连接状态 / 瞬时提示 / 地址与版本。
+ * 底部状态栏：连接四态 / 瞬时提示 / 当前账号 / 地址与版本（FR-C4）。
  *
- * 左侧是一个按钮：点一下做一次控制通道探测（连上、验指纹、量 RTT）。
- * 三态用颜色与文案区分——"安全校验失败"必须和"连不上"看起来不一样，
- * 否则用户会以为只是服务没开。
+ * M1 起数据源是常驻会话的 `conn:state` / `conn:rtt` 事件，不再是手动探测——
+ * 所以这里没有可点击的动作，只如实展示。四态用颜色与文案区分：
+ * "重连中"（amber）必须和"未连接"（灰）不一样，否则用户看不出系统在自愈。
+ *
+ * 依赖 store：connection（状态）、auth（当前账号昵称）。
  */
+import { useAuthStore } from '../stores/auth'
 import { useConnectionStore } from '../stores/connection'
 
 const conn = useConnectionStore()
-
-function probe(): void {
-  void conn.connect()
-}
+const auth = useAuthStore()
 </script>
 
 <template>
   <footer class="statusbar">
-    <button
-      class="status"
-      type="button"
-      :class="conn.status"
-      :disabled="conn.status === 'connecting'"
-      :title="conn.errorText ?? '点击探测服务端连通性（T0.8 为单次探测，M1 起改为常驻连接）'"
-      @click="probe"
-    >
+    <div class="status" :class="conn.status" :title="`控制通道：${conn.label}`">
       <span class="dot" aria-hidden="true" />
       <span>{{ conn.label }}</span>
-    </button>
+    </div>
 
     <div class="meta">
       <Transition name="swap" mode="out-in">
         <span v-if="conn.notice" key="notice" class="notice selectable">{{ conn.notice }}</span>
-        <span v-else-if="conn.fingerprint" key="fingerprint" class="dim selectable">
-          指纹 {{ conn.fingerprint.slice(0, 16) }}…
-        </span>
-        <span v-else key="stage" class="dim">M0 骨架</span>
+        <span v-else key="stage" class="dim">M1 账号</span>
       </Transition>
     </div>
 
     <div class="right">
+      <span v-if="auth.phase === 'authed'" class="user selectable">
+        {{ auth.nickname ?? '已登录' }}
+      </span>
+      <span v-if="auth.phase === 'authed'" class="sep" aria-hidden="true">·</span>
       <span class="dim selectable">{{ conn.addr }}</span>
       <span class="sep" aria-hidden="true">·</span>
       <span>v0.1.0</span>
@@ -68,14 +62,6 @@ function probe(): void {
   padding: 0 var(--sp-2);
   border-radius: var(--r-sm);
   color: var(--text-dim);
-  transition:
-    background var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
-}
-
-.status:not(:disabled):hover {
-  background: var(--panel-hover);
-  color: var(--text);
 }
 
 .dot {
@@ -86,10 +72,22 @@ function probe(): void {
   transition: background var(--dur-fast) var(--ease);
 }
 
-/* 连接中给一点呼吸感：这是状态指示，不是装饰动画 */
+/* 连接中与重连中都给呼吸感；颜色不同：前者主色，后者 warn */
+.status.connecting .dot,
+.status.reconnecting .dot {
+  animation: pulse 900ms var(--ease) infinite alternate;
+}
+
 .status.connecting .dot {
   background: var(--accent);
-  animation: pulse 900ms var(--ease) infinite alternate;
+}
+
+.status.reconnecting {
+  color: var(--warn);
+}
+
+.status.reconnecting .dot {
+  background: var(--warn);
 }
 
 .status.connected {
@@ -98,14 +96,6 @@ function probe(): void {
 
 .status.connected .dot {
   background: var(--ok);
-}
-
-.status.failed {
-  color: var(--danger);
-}
-
-.status.failed .dot {
-  background: var(--danger);
 }
 
 .meta {
@@ -125,6 +115,10 @@ function probe(): void {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.user {
+  color: var(--text);
 }
 
 .dim {
