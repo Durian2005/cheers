@@ -130,5 +130,11 @@ public sealed class LoginHandlerTests
         /// <inheritdoc/>
         public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("CorruptedStore 不参与按 id 查询用例");
+
+        /// <inheritdoc/>
+        public Task<IReadOnlyList<UserRecord>> FindByIdsAsync(
+            IReadOnlyCollection<string> userIds,
+            CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("CorruptedStore 不参与按 id 查询用例");
     }
 }

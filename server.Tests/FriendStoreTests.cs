@@ -266,6 +266,162 @@ public sealed class FriendStoreTests
         }
     }
 
+    /// <summary>同意申请：两条友谊 + 状态变更，且重复同意不会写重复关系。</summary>
+    [Fact]
+    public async Task 同意申请_写入双向关系并改状态()
+    {
+        var database = await MongoTestSupport.RequireMongoAsync();
+        var friendships = database.ServerDb.GetCollection<FriendshipRecord>("friendships");
+        var requests = database.ServerDb.GetCollection<FriendRequestRecord>("friend_requests");
+        var store = new MongoFriendStore(database.ServerDb);
+
+        var applicant = NewUserId();
+        var me = NewUserId();
+
+        try
+        {
+            await store.InsertRequestAsync(NewPendingRequest(applicant, me));
+
+            Assert.True(await store.AcceptRequestAsync(applicant, me, DateTime.UtcNow));
+
+            // 双向各一条：查「我的好友」只需单键索引命中。
+            var both = Builders<FriendshipRecord>.Filter.In(f => f.UserId, [applicant, me]);
+            Assert.Equal(2, await friendships.CountDocumentsAsync(both));
+
+            var record = await requests
+                .Find(Builders<FriendRequestRecord>.Filter.Eq(r => r.FromUserId, applicant))
+                .FirstAsync();
+            Assert.Equal(FriendRequestStatus.Accepted, record.Status);
+            Assert.NotNull(record.HandledAt);
+
+            // 第二次同意：申请已是 accepted，应返回 false，且不产生重复关系。
+            Assert.False(await store.AcceptRequestAsync(applicant, me, DateTime.UtcNow));
+            Assert.Equal(2, await friendships.CountDocumentsAsync(both));
+        }
+        finally
+        {
+            await CleanupAsync(friendships, requests, applicant, me);
+            database.Dispose();
+        }
+    }
+
+    /// <summary>没有申请也能「同意」的话，任何登录用户都能凭空给自己造好友——必须挡住，且不留痕迹。</summary>
+    [Fact]
+    public async Task 无申请时同意_返回false且不建立关系()
+    {
+        var database = await MongoTestSupport.RequireMongoAsync();
+        var friendships = database.ServerDb.GetCollection<FriendshipRecord>("friendships");
+        var requests = database.ServerDb.GetCollection<FriendRequestRecord>("friend_requests");
+        var store = new MongoFriendStore(database.ServerDb);
+
+        var stranger = NewUserId();
+        var me = NewUserId();
+
+        try
+        {
+            Assert.False(await store.AcceptRequestAsync(stranger, me, DateTime.UtcNow));
+
+            var both = Builders<FriendshipRecord>.Filter.In(f => f.UserId, [stranger, me]);
+            Assert.Equal(0, await friendships.CountDocumentsAsync(both));
+        }
+        finally
+        {
+            await CleanupAsync(friendships, requests, stranger, me);
+            database.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task 拒绝申请_只改状态不建关系()
+    {
+        var database = await MongoTestSupport.RequireMongoAsync();
+        var friendships = database.ServerDb.GetCollection<FriendshipRecord>("friendships");
+        var requests = database.ServerDb.GetCollection<FriendRequestRecord>("friend_requests");
+        var store = new MongoFriendStore(database.ServerDb);
+
+        var applicant = NewUserId();
+        var me = NewUserId();
+
+        try
+        {
+            await store.InsertRequestAsync(NewPendingRequest(applicant, me));
+
+            Assert.True(await store.RejectRequestAsync(applicant, me, DateTime.UtcNow));
+
+            var record = await requests
+                .Find(Builders<FriendRequestRecord>.Filter.Eq(r => r.FromUserId, applicant))
+                .FirstAsync();
+            Assert.Equal(FriendRequestStatus.Rejected, record.Status);
+
+            var both = Builders<FriendshipRecord>.Filter.In(f => f.UserId, [applicant, me]);
+            Assert.Equal(0, await friendships.CountDocumentsAsync(both));
+
+            // 重复拒绝同样返回 false：条件更新只对 pending 生效。
+            Assert.False(await store.RejectRequestAsync(applicant, me, DateTime.UtcNow));
+        }
+        finally
+        {
+            await CleanupAsync(friendships, requests, applicant, me);
+            database.Dispose();
+        }
+    }
+
+    /// <summary>待处理列表按申请时间倒序：最新的在最前，且不含已处理的。</summary>
+    [Fact]
+    public async Task 待处理列表_倒序且不含已处理()
+    {
+        var database = await MongoTestSupport.RequireMongoAsync();
+        var friendships = database.ServerDb.GetCollection<FriendshipRecord>("friendships");
+        var requests = database.ServerDb.GetCollection<FriendRequestRecord>("friend_requests");
+        var store = new MongoFriendStore(database.ServerDb);
+
+        var me = NewUserId();
+        var older = NewUserId();
+        var newer = NewUserId();
+        var handled = NewUserId();
+        var now = DateTime.UtcNow;
+
+        try
+        {
+            await requests.InsertManyAsync(
+            [
+                new FriendRequestRecord
+                {
+                    FromUserId = older,
+                    ToUserId = me,
+                    Status = FriendRequestStatus.Pending,
+                    CreatedAt = now.AddMinutes(-10),
+                },
+                new FriendRequestRecord
+                {
+                    FromUserId = newer,
+                    ToUserId = me,
+                    Status = FriendRequestStatus.Pending,
+                    CreatedAt = now,
+                },
+                new FriendRequestRecord
+                {
+                    FromUserId = handled,
+                    ToUserId = me,
+                    Status = FriendRequestStatus.Rejected,
+                    CreatedAt = now,
+                    HandledAt = now,
+                },
+            ]);
+
+            var list = await store.ListPendingAsync(me, 50);
+
+            Assert.Equal(2, list.Count);
+            Assert.Equal(newer, list[0].FromUserId);
+            Assert.Equal(older, list[1].FromUserId);
+        }
+        finally
+        {
+            await CleanupAsync(friendships, requests, me, older, newer, handled);
+            database.Dispose();
+        }
+    }
+
     private static string NewUserId() => ObjectId.GenerateNewId().ToString();
 
     private static FriendRequestRecord NewPendingRequest(string from, string to) => new()

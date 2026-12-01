@@ -107,6 +107,30 @@ internal interface IFriendStore
     /// 同一对用户已存在待处理申请（唯一索引拦截）。并发双击时靠它兜底。
     /// </exception>
     Task InsertRequestAsync(FriendRequestRecord request, CancellationToken cancellationToken = default);
+
+    /// <summary>列出「待我处理」的申请，按申请时间倒序。</summary>
+    /// <remarks>只返回原始记录，昵称/头像由处理器用 <see cref="IUserStore"/> 补齐——
+    /// 与搜索同一套分工：关系归关系表，资料归账号表。</remarks>
+    Task<IReadOnlyList<FriendRequestRecord>> ListPendingAsync(
+        string toUserId,
+        int limit,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>同意一条申请：建立双向关系并把申请置为 accepted。</summary>
+    /// <returns>申请存在且仍是 <c>pending</c> 时返回 <c>true</c>；已被处理或不存在返回 <c>false</c>。</returns>
+    Task<bool> AcceptRequestAsync(
+        string fromUserId,
+        string toUserId,
+        DateTime at,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>拒绝一条申请：只改状态，不通知申请方（FR-F3）。</summary>
+    /// <returns>申请存在且仍是 <c>pending</c> 时返回 <c>true</c>。</returns>
+    Task<bool> RejectRequestAsync(
+        string fromUserId,
+        string toUserId,
+        DateTime at,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>同一对用户已有待处理申请。并发插入时由唯一索引兜底抛出。</summary>
@@ -198,5 +222,104 @@ internal sealed class MongoFriendStore(IMongoDatabase database) : IFriendStore
             // 并发插入同一对用户的待处理申请：唯一索引（status=pending 的 partial unique）拦住第二个。
             throw new DuplicateFriendRequestException(request.FromUserId, request.ToUserId);
         }
+    }
+
+    public async Task<IReadOnlyList<FriendRequestRecord>> ListPendingAsync(
+        string toUserId,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(toUserId);
+        if (limit <= 0)
+        {
+            return [];
+        }
+
+        var filter = Builders<FriendRequestRecord>.Filter.Eq(r => r.ToUserId, toUserId)
+                     & Builders<FriendRequestRecord>.Filter.Eq(r => r.Status, FriendRequestStatus.Pending);
+
+        return await _requests
+            .Find(filter)
+            .SortByDescending(r => r.CreatedAt)
+            .Limit(limit)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<bool> AcceptRequestAsync(
+        string fromUserId,
+        string toUserId,
+        DateTime at,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(fromUserId);
+        ArgumentException.ThrowIfNullOrEmpty(toUserId);
+
+        var pendingFilter = Builders<FriendRequestRecord>.Filter.Eq(r => r.FromUserId, fromUserId)
+                            & Builders<FriendRequestRecord>.Filter.Eq(r => r.ToUserId, toUserId)
+                            & Builders<FriendRequestRecord>.Filter.Eq(r => r.Status, FriendRequestStatus.Pending);
+
+        // 先确认申请还在。没有这一步的话，任何登录用户都能直接发 ACCEPT 给自己凭空造出好友关系。
+        if (await _requests.CountDocumentsAsync(pendingFilter, cancellationToken: cancellationToken)
+                .ConfigureAwait(false) == 0)
+        {
+            return false;
+        }
+
+        // 顺序很重要：**先写关系，再改状态**。
+        // 反过来的话，状态一旦变成 accepted，第二次进来就查不到 pending 了；
+        // 此时若关系还没写成（进程在两步之间崩了），这条好友关系就永远补不上。
+        // 现在这个顺序下，最坏情况是「关系已建立、申请仍 pending」，用户再点一次同意即可自愈——
+        // 因为两条友谊写入都是 upsert，重复执行没有副作用。
+        var upsert = Builders<FriendshipRecord>.Update.SetOnInsert(f => f.CreatedAt, at);
+        await _friendships.BulkWriteAsync(
+            new WriteModel<FriendshipRecord>[]
+            {
+                // 同意方视角：我 → 申请人
+                new UpdateOneModel<FriendshipRecord>(
+                    Builders<FriendshipRecord>.Filter.Eq(f => f.UserId, toUserId)
+                    & Builders<FriendshipRecord>.Filter.Eq(f => f.FriendId, fromUserId),
+                    upsert) { IsUpsert = true },
+
+                // 申请人视角：申请人 → 我
+                new UpdateOneModel<FriendshipRecord>(
+                    Builders<FriendshipRecord>.Filter.Eq(f => f.UserId, fromUserId)
+                    & Builders<FriendshipRecord>.Filter.Eq(f => f.FriendId, toUserId),
+                    upsert) { IsUpsert = true },
+            },
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        var accept = Builders<FriendRequestRecord>.Update
+            .Set(r => r.Status, FriendRequestStatus.Accepted)
+            .Set(r => r.HandledAt, at);
+
+        await _requests.UpdateOneAsync(pendingFilter, accept, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        return true;
+    }
+
+    public async Task<bool> RejectRequestAsync(
+        string fromUserId,
+        string toUserId,
+        DateTime at,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(fromUserId);
+        ArgumentException.ThrowIfNullOrEmpty(toUserId);
+
+        var pendingFilter = Builders<FriendRequestRecord>.Filter.Eq(r => r.FromUserId, fromUserId)
+                            & Builders<FriendRequestRecord>.Filter.Eq(r => r.ToUserId, toUserId)
+                            & Builders<FriendRequestRecord>.Filter.Eq(r => r.Status, FriendRequestStatus.Pending);
+
+        var reject = Builders<FriendRequestRecord>.Update
+            .Set(r => r.Status, FriendRequestStatus.Rejected)
+            .Set(r => r.HandledAt, at);
+
+        // 条件更新本身就是并发保护：两个请求同时拒绝，只有第一个 ModifiedCount = 1。
+        var result = await _requests.UpdateOneAsync(pendingFilter, reject, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        return result.ModifiedCount > 0;
     }
 }

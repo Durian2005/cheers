@@ -70,6 +70,17 @@ internal interface IUserStore
     /// </remarks>
     Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 批量按 id 取账号，用于给列表项补昵称/头像/签名。
+    /// </summary>
+    /// <remarks>
+    /// 列表一屏最多 50 条，逐条查就是 50 次往返；这里一次 <c>$in</c> 拿完。
+    /// 返回顺序不保证，调用方按 <see cref="UserRecord.UserId"/> 建字典。
+    /// </remarks>
+    Task<IReadOnlyList<UserRecord>> FindByIdsAsync(
+        IReadOnlyCollection<string> userIds,
+        CancellationToken cancellationToken = default);
+
     /// <summary>插入新账号。撞唯一索引抛 <see cref="UsernameTakenException"/>。</summary>
     Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default);
 
@@ -110,6 +121,36 @@ internal sealed class MongoUserStore(IMongoDatabase database) : IUserStore
 
         var filter = Builders<UserRecord>.Filter.Eq(u => u.Id, objectId);
         return await _users.Find(filter).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<UserRecord>> FindByIdsAsync(
+        IReadOnlyCollection<string> userIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(userIds);
+        if (userIds.Count == 0)
+        {
+            return [];
+        }
+
+        // 只保留合法 ObjectId：调用方传进来的 id 可能混着脏数据，
+        // 让 $in 里带一个 "u_1001" 会白跑一趟。
+        var objectIds = new List<ObjectId>(userIds.Count);
+        foreach (var userId in userIds)
+        {
+            if (ObjectId.TryParse(userId, out var objectId))
+            {
+                objectIds.Add(objectId);
+            }
+        }
+
+        if (objectIds.Count == 0)
+        {
+            return [];
+        }
+
+        var filter = Builders<UserRecord>.Filter.In(u => u.Id, objectIds);
+        return await _users.Find(filter).ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)

@@ -82,6 +82,94 @@ public sealed class FriendFlowTests
         Assert.False(harness.Registry.IsOnline(bob.UserId));
     }
 
+    /// <summary>完整闭环：申请 → 对方拉待处理 → 同意 → 双方各收到一条好友通知。</summary>
+    [Fact]
+    public async Task 申请到同意_双方各收到一条好友通知()
+    {
+        var store = new FakeUserStore();
+        var alice = await RegisterAsync(store, "loop_alice", "爱丽丝");
+        var bob = await RegisterAsync(store, "loop_bob", "鲍勃");
+
+        await using var harness = await TestServerHarness.StartAsync(store);
+
+        await using var bobSsl = await harness.ConnectAsync();
+        var bobLogin = await LoginAsync(bobSsl, harness, "loop_bob");
+
+        await using var aliceSsl = await harness.ConnectAsync();
+        var aliceLogin = await LoginAsync(aliceSsl, harness, "loop_alice");
+
+        // alice 发申请：自己拿结果，bob 拿推送。
+        await TlsTestClient.SendAsync(aliceSsl, new FriendAdd(bob.UserId, "求加"), harness.Token);
+        var (addHeader, addBody) = await TlsTestClient.ReceiveAsync(aliceSsl, harness.Token);
+        Assert.True(Assert.IsType<FriendAddResult>(MessageCodec.Decode(addHeader.Type, addBody)).Ok);
+
+        var (reqHeader, reqBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
+        Assert.Equal(MessageType.FriendReq, reqHeader.Type);
+        _ = MessageCodec.Decode(reqHeader.Type, reqBody);
+
+        // bob 拉一次待处理列表：离线期间到达的申请靠这条链路补齐。
+        await TlsTestClient.SendAsync(bobSsl, new FriendPendingReq(), harness.Token);
+        var (pendingHeader, pendingBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
+        Assert.Equal(MessageType.FriendPending, pendingHeader.Type);
+
+        var pending = Assert.IsType<FriendPending>(MessageCodec.Decode(pendingHeader.Type, pendingBody));
+        var item = Assert.Single(pending.Items);
+        Assert.Equal(aliceLogin.UserId, item.FromUserId);
+        Assert.Equal("爱丽丝", item.Nickname);
+        Assert.Equal("求加", item.Message);
+
+        // bob 同意：先拿回执，再拿自己那条 FRIEND_ADDED。
+        await TlsTestClient.SendAsync(bobSsl, new FriendAccept(alice.UserId), harness.Token);
+
+        var (resultHeader, resultBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
+        Assert.Equal(MessageType.FriendAcceptResult, resultHeader.Type);
+        Assert.True(Assert.IsType<FriendAcceptResult>(MessageCodec.Decode(resultHeader.Type, resultBody)).Ok);
+
+        var (selfHeader, selfBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
+        Assert.Equal(MessageType.FriendAdded, selfHeader.Type);
+        var selfAdded = Assert.IsType<FriendAdded>(MessageCodec.Decode(selfHeader.Type, selfBody));
+        Assert.Equal(aliceLogin.UserId, selfAdded.Friend.UserId);
+        Assert.True(selfAdded.Friend.Online);   // alice 此刻在线
+
+        // alice 收到推来的那条，内容是 bob 的资料。
+        var (peerHeader, peerBody) = await TlsTestClient.ReceiveAsync(aliceSsl, harness.Token);
+        Assert.Equal(MessageType.FriendAdded, peerHeader.Type);
+        var peerAdded = Assert.IsType<FriendAdded>(MessageCodec.Decode(peerHeader.Type, peerBody));
+        Assert.Equal(bobLogin.UserId, peerAdded.Friend.UserId);
+        Assert.Equal("鲍勃", peerAdded.Friend.Nickname);
+    }
+
+    /// <summary>拒绝之后申请方什么都收不到（FR-F3）：下一帧必须是它自己 PING 的回 PONG。</summary>
+    [Fact]
+    public async Task 拒绝后_申请方收不到任何通知()
+    {
+        var store = new FakeUserStore();
+        var alice = await RegisterAsync(store, "rej_alice", "被拒的人");
+        var bob = await RegisterAsync(store, "rej_bob", "拒绝的人");
+
+        await using var harness = await TestServerHarness.StartAsync(store);
+
+        await using var bobSsl = await harness.ConnectAsync();
+        await LoginAsync(bobSsl, harness, "rej_bob");
+
+        await using var aliceSsl = await harness.ConnectAsync();
+        await LoginAsync(aliceSsl, harness, "rej_alice");
+
+        await TlsTestClient.SendAsync(aliceSsl, new FriendAdd(bob.UserId), harness.Token);
+        _ = await TlsTestClient.ReceiveAsync(aliceSsl, harness.Token);   // 结果帧
+        _ = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);     // 推送
+
+        await TlsTestClient.SendAsync(bobSsl, new FriendReject(alice.UserId), harness.Token);
+        var (rejectHeader, rejectBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
+        Assert.Equal(MessageType.FriendRejectResult, rejectHeader.Type);
+        Assert.True(Assert.IsType<FriendRejectResult>(MessageCodec.Decode(rejectHeader.Type, rejectBody)).Ok);
+
+        // alice 发 PING：若拒绝真的发了通知，这里读到的会先是一帧 FRIEND_ADDED/别的推送。
+        await TlsTestClient.SendAsync(aliceSsl, new Ping(), harness.Token);
+        var (header, _) = await TlsTestClient.ReceiveAsync(aliceSsl, harness.Token);
+        Assert.Equal(MessageType.Pong, header.Type);
+    }
+
     private static async Task<UserRecord> RegisterAsync(FakeUserStore store, string username, string nickname)
     {
         var stage1 = PasswordHasherTests.DeriveStage1(username, Password);

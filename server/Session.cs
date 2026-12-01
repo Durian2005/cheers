@@ -252,6 +252,67 @@ internal sealed class Session : IDisposable
                 break;
             }
 
+            case FriendPendingReq:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var result = await FriendPendingHandler
+                    .HandleAsync(_friendStore, _userStore, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
+            case FriendAccept accept:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var outcome = await FriendAcceptHandler
+                    .HandleAsync(_userStore, _friendStore, accept, viewerId, _registry.IsOnline, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(outcome.Response, cancellationToken).ConfigureAwait(false);
+
+                // 同意方自己也要收到 FRIEND_ADDED（协议 §3：双方都会收到），
+                // 否则界面得在「拿到 ok 之后」自己拼一条好友项，两边逻辑就分叉了。
+                if (outcome.SelfNotification is { } self)
+                {
+                    await SendAsync(self, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (outcome.PeerUserId is { } peerUserId)
+                {
+                    await PushAsync(peerUserId, outcome.PeerNotification).ConfigureAwait(false);
+                }
+
+                break;
+            }
+
+            case FriendReject reject:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var result = await FriendRejectHandler
+                    .HandleAsync(_friendStore, reject, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
             default:
                 // 业务帧已通过鉴权守卫，但处理器还没接上（T2.2 起逐个接入）。
                 Console.WriteLine($"[peerline] 暂未处理的消息 {message.Type}（来自 {_remote}）");

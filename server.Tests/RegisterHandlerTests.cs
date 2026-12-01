@@ -26,6 +26,19 @@ internal sealed class FakeUserStore : IUserStore
     public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
         => Task.FromResult(_users.Values.FirstOrDefault(u => string.Equals(u.UserId, userId, StringComparison.Ordinal)));
 
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<UserRecord>> FindByIdsAsync(
+        IReadOnlyCollection<string> userIds,
+        CancellationToken cancellationToken = default)
+    {
+        var wanted = new HashSet<string>(userIds, StringComparer.Ordinal);
+        IReadOnlyList<UserRecord> found = _users.Values
+            .Where(u => wanted.Contains(u.UserId))
+            .ToList();
+
+        return Task.FromResult(found);
+    }
+
     public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)
     {
         InsertCalls++;
@@ -218,5 +231,11 @@ public sealed class RegisterHandlerTests
         /// <inheritdoc/>
         public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
             => inner.FindByUserIdAsync(userId, cancellationToken);
+
+        /// <inheritdoc/>
+        public Task<IReadOnlyList<UserRecord>> FindByIdsAsync(
+            IReadOnlyCollection<string> userIds,
+            CancellationToken cancellationToken = default)
+            => inner.FindByIdsAsync(userIds, cancellationToken);
     }
 }
