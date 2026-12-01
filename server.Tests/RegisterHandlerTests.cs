@@ -22,6 +22,10 @@ internal sealed class FakeUserStore : IUserStore
     public Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default)
         => Task.FromResult(_users.TryGetValue(username, out var user) ? user : null);
 
+    /// <summary>按 id 查：遍历值即可，fake 只装几十个账号。</summary>
+    public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
+        => Task.FromResult(_users.Values.FirstOrDefault(u => string.Equals(u.UserId, userId, StringComparison.Ordinal)));
+
     public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)
     {
         InsertCalls++;
@@ -210,5 +214,9 @@ public sealed class RegisterHandlerTests
             int limit,
             CancellationToken cancellationToken = default)
             => inner.SearchByUsernamePrefixAsync(keyword, limit, cancellationToken);
+
+        /// <inheritdoc/>
+        public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
+            => inner.FindByUserIdAsync(userId, cancellationToken);
     }
 }

@@ -235,6 +235,23 @@ internal sealed class Session : IDisposable
                 break;
             }
 
+            case FriendAdd add:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var outcome = await FriendAddHandler
+                    .HandleAsync(_userStore, _friendStore, add, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(outcome.Response, cancellationToken).ConfigureAwait(false);
+                await PushAsync(add.ToUserId, outcome.Notification).ConfigureAwait(false);
+                break;
+            }
+
             default:
                 // 业务帧已通过鉴权守卫，但处理器还没接上（T2.2 起逐个接入）。
                 Console.WriteLine($"[peerline] 暂未处理的消息 {message.Type}（来自 {_remote}）");
@@ -283,6 +300,37 @@ internal sealed class Session : IDisposable
         }
 
         await SafeNotifyAsync(userId, online: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 把一条推送投递到目标用户的会话。
+    /// </summary>
+    /// <remarks>
+    /// 目标不在线就丢弃——数据已经落库，对方上线后拉「待处理」列表仍能看到，
+    /// 不需要服务端代存待推队列（ADR-002 的同一个原则：服务端不替用户保管业务数据）。
+    /// </remarks>
+    private async ValueTask PushAsync(string targetUserId, IMessage? notification)
+    {
+        if (notification is null)
+        {
+            return;
+        }
+
+        var target = _registry.Find(targetUserId);
+        if (target is null || ReferenceEquals(target, this))
+        {
+            return;
+        }
+
+        try
+        {
+            // 用 None 而不是本会话的令牌：接收方能否收到，不该取决于发送方的会话状态。
+            await target.SendAsync(notification, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
+            // 对方恰好在这一瞬间断开：申请已落库，属于可接受的丢失。
+        }
     }
 
     /// <summary>

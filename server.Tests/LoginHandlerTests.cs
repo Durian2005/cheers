@@ -120,11 +120,15 @@ public sealed class LoginHandlerTests
         public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
 
-        /// <summary>本 fake 只服务登录路径；搜索走到这里是用例写错了，直接暴露。</summary>
+        /// <summary>本 fake 只服务登录路径；搜索与按 id 查走到这里是用例写错了，直接暴露。</summary>
         public Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(
             string keyword,
             int limit,
             CancellationToken cancellationToken = default)
             => throw new NotSupportedException("CorruptedStore 不参与搜索用例");
+
+        /// <inheritdoc/>
+        public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("CorruptedStore 不参与按 id 查询用例");
     }
 }

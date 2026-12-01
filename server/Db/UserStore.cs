@@ -61,6 +61,15 @@ internal interface IUserStore
     /// <summary>按用户名查账号；不存在返回 null。调用方不得据此区分「不存在」与「密码错」（FR-A2）。</summary>
     Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 按 userId 查账号；不存在或 id 格式非法都返回 null。
+    /// </summary>
+    /// <remarks>
+    /// id 来自对端负载，可能是任意字符串。格式非法不抛异常——那是攻击者可控输入，
+    /// 抛异常等于把「解析失败」的堆栈暴露出去；按「不存在」处理即可（FRIEND_ADD 回 1004）。
+    /// </remarks>
+    Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default);
+
     /// <summary>插入新账号。撞唯一索引抛 <see cref="UsernameTakenException"/>。</summary>
     Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default);
 
@@ -88,6 +97,18 @@ internal sealed class MongoUserStore(IMongoDatabase database) : IUserStore
     public async Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default)
     {
         var filter = Builders<UserRecord>.Filter.Eq(u => u.Username, username);
+        return await _users.Find(filter).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
+    {
+        // ObjectId 只接受 24 位十六进制；对端随便发个 "u_1001" 时这里返回 false，不当异常。
+        if (!ObjectId.TryParse(userId, out var objectId))
+        {
+            return null;
+        }
+
+        var filter = Builders<UserRecord>.Filter.Eq(u => u.Id, objectId);
         return await _users.Find(filter).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
     }
 

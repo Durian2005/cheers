@@ -101,7 +101,21 @@ internal interface IFriendStore
         string viewerId,
         IReadOnlyCollection<string> targetIds,
         CancellationToken cancellationToken = default);
+
+    /// <summary>插入一条待处理申请。</summary>
+    /// <exception cref="DuplicateFriendRequestException">
+    /// 同一对用户已存在待处理申请（唯一索引拦截）。并发双击时靠它兜底。
+    /// </exception>
+    Task InsertRequestAsync(FriendRequestRecord request, CancellationToken cancellationToken = default);
 }
+
+/// <summary>同一对用户已有待处理申请。并发插入时由唯一索引兜底抛出。</summary>
+/// <remarks>
+/// 为什么不能只靠「查完再插」：两个请求可能同时查到「没有」，然后都插入。
+/// 应用层查重挡住正常路径（重复点击），唯一索引挡住并发窗口——两层缺一不可。
+/// </remarks>
+public sealed class DuplicateFriendRequestException(string fromUserId, string toUserId)
+    : Exception($"已有待处理的好友申请：{fromUserId} → {toUserId}");
 
 /// <summary><see cref="IFriendStore"/> 的 MongoDB 实现。</summary>
 internal sealed class MongoFriendStore(IMongoDatabase database) : IFriendStore
@@ -167,5 +181,22 @@ internal sealed class MongoFriendStore(IMongoDatabase database) : IFriendStore
         }
 
         return result;
+    }
+
+    public async Task InsertRequestAsync(
+        FriendRequestRecord request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        try
+        {
+            await _requests.InsertOneAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (MongoWriteException ex) when (ex.WriteError.Code == 11000)
+        {
+            // 并发插入同一对用户的待处理申请：唯一索引（status=pending 的 partial unique）拦住第二个。
+            throw new DuplicateFriendRequestException(request.FromUserId, request.ToUserId);
+        }
     }
 }

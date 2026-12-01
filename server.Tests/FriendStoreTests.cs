@@ -129,6 +129,85 @@ public sealed class FriendStoreTests
         }
     }
 
+    /// <summary>同一对用户的第二条待处理申请必须被唯一索引拦下——这是并发双击的最后一道闸。</summary>
+    [Fact]
+    public async Task 重复的待处理申请_被唯一索引拦下()
+    {
+        var database = await MongoTestSupport.RequireMongoAsync();
+        var requests = database.ServerDb.GetCollection<FriendRequestRecord>("friend_requests");
+        var store = new MongoFriendStore(database.ServerDb);
+
+        var from = NewUserId();
+        var to = NewUserId();
+
+        try
+        {
+            await store.InsertRequestAsync(NewPendingRequest(from, to));
+
+            await Assert.ThrowsAsync<DuplicateFriendRequestException>(
+                () => store.InsertRequestAsync(NewPendingRequest(from, to)));
+        }
+        finally
+        {
+            await CleanupAsync(
+                database.ServerDb.GetCollection<FriendshipRecord>("friendships"),
+                requests,
+                from,
+                to);
+            database.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 被拒之后可以重新申请：唯一索引限定 <c>status: pending</c>，
+    /// 历史记录（rejected/accepted）不与新申请冲突。
+    /// </summary>
+    [Fact]
+    public async Task 被拒后可以再申请_历史记录不阻塞()
+    {
+        var database = await MongoTestSupport.RequireMongoAsync();
+        var requests = database.ServerDb.GetCollection<FriendRequestRecord>("friend_requests");
+        var store = new MongoFriendStore(database.ServerDb);
+
+        var from = NewUserId();
+        var to = NewUserId();
+
+        try
+        {
+            await requests.InsertOneAsync(new FriendRequestRecord
+            {
+                FromUserId = from,
+                ToUserId = to,
+                Status = FriendRequestStatus.Rejected,
+                CreatedAt = DateTime.UtcNow.AddDays(-1),
+                HandledAt = DateTime.UtcNow.AddDays(-1),
+            });
+
+            await store.InsertRequestAsync(NewPendingRequest(from, to));
+
+            // 直接查集合而不是走存储层：这里要验的是「库里确实多了一条 pending，
+            // 且旧的 rejected 还在」。按 from 过滤会同时命中两条，必须再按状态筛。
+            var filter = Builders<FriendRequestRecord>.Filter.Eq(r => r.FromUserId, from)
+                         & Builders<FriendRequestRecord>.Filter.Eq(r => r.Status, FriendRequestStatus.Pending);
+            var pending = await requests.Find(filter).SingleAsync();
+            Assert.Equal(FriendRequestStatus.Pending, pending.Status);
+
+            // 历史记录必须留着：它是「申请过、被拒过」的唯一证据。
+            var all = await requests.Find(
+                Builders<FriendRequestRecord>.Filter.Eq(r => r.FromUserId, from)).ToListAsync();
+            Assert.Equal(2, all.Count);
+        }
+        finally
+        {
+            await CleanupAsync(
+                database.ServerDb.GetCollection<FriendshipRecord>("friendships"),
+                requests,
+                from,
+                to);
+            database.Dispose();
+        }
+    }
+
     /// <summary>精确匹配必须排在前缀匹配之前——搜完整用户名是主路径，不能靠运气排到后面。</summary>
     [Fact]
     public async Task 搜索_精确匹配排在前缀匹配之前()
@@ -188,6 +267,15 @@ public sealed class FriendStoreTests
     }
 
     private static string NewUserId() => ObjectId.GenerateNewId().ToString();
+
+    private static FriendRequestRecord NewPendingRequest(string from, string to) => new()
+    {
+        FromUserId = from,
+        ToUserId = to,
+        Message = string.Empty,
+        Status = FriendRequestStatus.Pending,
+        CreatedAt = DateTime.UtcNow,
+    };
 
     private static UserRecord NewUser(string username, string nickname) => new()
     {

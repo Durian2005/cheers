@@ -14,6 +14,12 @@ internal static class ErrorCodes
     /// <summary>token 无效或过期。</summary>
     public const ushort InvalidToken = 1003;
 
+    /// <summary>用户不存在。</summary>
+    public const ushort UserNotFound = 1004;
+
+    /// <summary>已经是好友，或已有待处理申请（两个方向都算）。</summary>
+    public const ushort AlreadyFriendOrPending = 1005;
+
     /// <summary>输入格式非法。服务端不能信任客户端本地校验，垃圾输入在这里兜底。</summary>
     public const ushort InvalidInput = 1007;
 }

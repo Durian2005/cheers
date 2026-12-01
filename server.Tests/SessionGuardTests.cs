@@ -24,10 +24,10 @@ public sealed class SessionGuardTests
     [Fact]
     public async Task 未登录发业务帧_回1003并断开()
     {
-        await using var harness = await Harness.StartAsync(new FakeUserStore());
+        await using var harness = await TestServerHarness.StartAsync(new FakeUserStore());
         await using var ssl = await harness.ConnectAsync();
 
-        await SendAsync(ssl, new FriendListReq(), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new FriendListReq(), harness.Token);
 
         var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginErr, header.Type);
@@ -48,18 +48,18 @@ public sealed class SessionGuardTests
         var stage1 = PasswordHasherTests.DeriveStage1("guard_1", TestPassword);
         _ = await RegisterHandler.HandleAsync(store, new Register("guard_1", stage1, "守卫"));
 
-        await using var harness = await Harness.StartAsync(store);
+        await using var harness = await TestServerHarness.StartAsync(store);
         await using var ssl = await harness.ConnectAsync();
 
-        await SendAsync(ssl, new Login("guard_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Login("guard_1", stage1), harness.Token);
         var (loginHeader, loginBody) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
         Assert.IsType<LoginOk>(MessageCodec.Decode(loginHeader.Type, loginBody));
 
         // 业务帧（好友列表请求，T2.2 才有处理器）。紧接着发 PING：
         // 若守卫误判，读到的会是 LoginErr 或直接流结束，而不是 PONG。
-        await SendAsync(ssl, new FriendListReq(), harness.Token);
-        await SendAsync(ssl, new Ping(), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new FriendListReq(), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Ping(), harness.Token);
 
         var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.Pong, header.Type);
@@ -74,17 +74,17 @@ public sealed class SessionGuardTests
         var stage1 = PasswordHasherTests.DeriveStage1("twin_1", TestPassword);
         _ = await RegisterHandler.HandleAsync(store, new Register("twin_1", stage1, "双开"));
 
-        await using var harness = await Harness.StartAsync(store);
+        await using var harness = await TestServerHarness.StartAsync(store);
 
         // 第一条连接登录成功。
         await using var first = await harness.ConnectAsync();
-        await SendAsync(first, new Login("twin_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(first, new Login("twin_1", stage1), harness.Token);
         var (firstHeader, _) = await FrameReader.ReadAsync(first, harness.Token);
         Assert.Equal(MessageType.LoginOk, firstHeader.Type);
 
         // 第二条连接用同一账号登录：它必须成功。
         await using var second = await harness.ConnectAsync();
-        await SendAsync(second, new Login("twin_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(second, new Login("twin_1", stage1), harness.Token);
         var (secondHeader, _) = await FrameReader.ReadAsync(second, harness.Token);
         Assert.Equal(MessageType.LoginOk, secondHeader.Type);
 
@@ -93,7 +93,7 @@ public sealed class SessionGuardTests
             async () => await FrameReader.ReadAsync(first, harness.Token));
 
         // 新连接不受影响。
-        await SendAsync(second, new Ping(), harness.Token);
+        await TlsTestClient.SendAsync(second, new Ping(), harness.Token);
         var (pongHeader, _) = await FrameReader.ReadAsync(second, harness.Token);
         Assert.Equal(MessageType.Pong, pongHeader.Type);
     }
@@ -110,16 +110,16 @@ public sealed class SessionGuardTests
         var now = DateTimeOffset.UtcNow;
         var issuer = new TokenIssuer(TimeSpan.FromMinutes(1), 10, () => now);
 
-        await using var harness = await Harness.StartAsync(store, issuer: issuer);
+        await using var harness = await TestServerHarness.StartAsync(store, issuer: issuer);
         await using var ssl = await harness.ConnectAsync();
 
-        await SendAsync(ssl, new Login("expire_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Login("expire_1", stage1), harness.Token);
         var (loginHeader, _) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
 
         now = now.AddMinutes(2);
 
-        await SendAsync(ssl, new FriendListReq(), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new FriendListReq(), harness.Token);
         var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginErr, header.Type);
         Assert.Equal(ErrorCodes.InvalidToken, Assert.IsType<LoginErr>(MessageCodec.Decode(header.Type, body)).Code);
@@ -141,14 +141,14 @@ public sealed class SessionGuardTests
         _ = await RegisterHandler.HandleAsync(store, new Register(
             "search_target_1", PasswordHasherTests.DeriveStage1("search_target_1", TestPassword), "被搜到的人"));
 
-        await using var harness = await Harness.StartAsync(store, friendStore: new FakeFriendStore());
+        await using var harness = await TestServerHarness.StartAsync(store, friends: new FakeFriendStore());
         await using var ssl = await harness.ConnectAsync();
 
-        await SendAsync(ssl, new Login("searcher_1", searcherStage1), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Login("searcher_1", searcherStage1), harness.Token);
         var (loginHeader, _) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
 
-        await SendAsync(ssl, new FriendSearch("search_target"), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new FriendSearch("search_target"), harness.Token);
 
         var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.FriendSearchResult, header.Type);
@@ -168,12 +168,12 @@ public sealed class SessionGuardTests
         _ = await RegisterHandler.HandleAsync(store, new Register("presence_1", stage1, "在线"));
 
         var registry = new SessionRegistry();
-        await using var harness = await Harness.StartAsync(store, registry);
+        await using var harness = await TestServerHarness.StartAsync(store, registry: registry);
 
         string userId;
         await using (var ssl = await harness.ConnectAsync())
         {
-            await SendAsync(ssl, new Login("presence_1", stage1), harness.Token);
+            await TlsTestClient.SendAsync(ssl, new Login("presence_1", stage1), harness.Token);
             var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
             Assert.Equal(MessageType.LoginOk, header.Type);
             userId = Assert.IsType<LoginOk>(MessageCodec.Decode(header.Type, body)).UserId;
@@ -184,17 +184,6 @@ public sealed class SessionGuardTests
         // 断开是异步收尾：给会话一点时间跑完 finally。
         await WaitUntilAsync(() => !registry.IsOnline(userId), TimeSpan.FromSeconds(5));
         Assert.False(registry.IsOnline(userId));
-    }
-
-    /// <summary>把一条消息按协议帧格式写出去。</summary>
-    private static async Task SendAsync(Stream stream, IMessage message, CancellationToken cancellationToken)
-    {
-        var body = MessageCodec.Encode(message);
-        await FrameWriter.WriteAsync(
-            stream,
-            FrameHeader.Create(message.Type, (uint)body.Length),
-            body,
-            cancellationToken);
     }
 
     /// <summary>轮询等待条件成立；超时即断言失败（不用固定 sleep 猜时间）。</summary>
@@ -212,88 +201,5 @@ public sealed class SessionGuardTests
         }
 
         Assert.True(condition(), $"等待条件成立超过 {timeout.TotalSeconds:0.#} 秒");
-    }
-
-    /// <summary>
-    /// 一个跑在回环临时端口上的服务端，外加它自己的身份、在线目录与取消源。
-    /// </summary>
-    /// <remarks>
-    /// 每个用例一份独立实例：在线目录是进程级单例，共享会让「谁在线」在用例之间串味。
-    /// </remarks>
-    private sealed class Harness : IAsyncDisposable
-    {
-        private readonly TlsServer _server;
-        private readonly CancellationTokenSource _cts;
-        private readonly Task _run;
-        private readonly string _directory;
-
-        private Harness(
-            TlsServer server,
-            CancellationTokenSource cts,
-            Task run,
-            string directory,
-            string fingerprint,
-            SessionRegistry registry)
-        {
-            _server = server;
-            _cts = cts;
-            _run = run;
-            _directory = directory;
-            Fingerprint = fingerprint;
-            Registry = registry;
-        }
-
-        public string Fingerprint { get; }
-
-        public SessionRegistry Registry { get; }
-
-        public CancellationToken Token => _cts.Token;
-
-        public static Task<Harness> StartAsync(
-            IUserStore store,
-            SessionRegistry? registry = null,
-            IPresenceNotifier? presence = null,
-            TokenIssuer? issuer = null,
-            IFriendStore? friendStore = null)
-        {
-            var directory = TlsTestClient.NewTempDirectory();
-            var identity = Identity.LoadOrCreate(directory);
-            var effectiveRegistry = registry ?? new SessionRegistry();
-
-            var server = new TlsServer(
-                IPAddress.Loopback,
-                0,
-                identity.LoadCertificateWithPrivateKey(),
-                store,
-                friendStore ?? new FakeFriendStore(),
-                issuer ?? new TokenIssuer(),
-                effectiveRegistry,
-                presence ?? NullPresenceNotifier.Instance);
-            server.Start();
-
-            var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            var run = server.RunAsync(cts.Token);
-
-            return Task.FromResult(new Harness(server, cts, run, directory, identity.Fingerprint, effectiveRegistry));
-        }
-
-        public Task<SslStream> ConnectAsync() => TlsTestClient.ConnectAsync(_server.Port, Fingerprint, _cts.Token);
-
-        public async ValueTask DisposeAsync()
-        {
-            _cts.Cancel();
-            try
-            {
-                await _run;
-            }
-            catch (OperationCanceledException)
-            {
-                // 正常停止。
-            }
-
-            await _server.DisposeAsync();
-            _cts.Dispose();
-            TlsTestClient.DeleteQuietly(_directory);
-        }
     }
 }

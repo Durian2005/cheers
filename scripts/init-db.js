@@ -74,7 +74,13 @@ const INDEXES = [
   [server, 'users', { username: 1 }, { unique: true }],
   [server, 'friendships', { userId: 1, friendId: 1 }, { unique: true }],
   [server, 'friend_requests', { toUserId: 1, status: 1 }, {}],
-  [server, 'friend_requests', { fromUserId: 1, toUserId: 1, status: 1 }, {}],
+  // 同一对用户的**待处理**申请只能有一条：并发双击时应用层的「查完再插」会同时查到「没有」，
+  // 只有唯一索引能兜住这个窗口。用 partial 是因为拒绝/同意过的历史记录要允许重复累积
+  // （被拒后可以再申请，历史不该被覆盖或删除）。
+  [server, 'friend_requests', { fromUserId: 1, toUserId: 1, status: 1 }, {
+    unique: true,
+    partialFilterExpression: { status: 'pending' },
+  }],
   [server, 'online_sessions', { userId: 1 }, { unique: true }],
 
   // im_client
@@ -87,9 +93,39 @@ const INDEXES = [
 
 function ensureIndexes() {
   for (const [database, collection, keys, options] of INDEXES) {
+    const coll = database.getCollection(collection);
+    const wanted = JSON.stringify(keys);
+
+    // 同 key 但选项不同的旧索引必须先生成删除：createIndex 遇到这种情况会抛
+    // IndexOptionsConflict（典型场景就是把普通索引升级成 partial unique）。
+    // dropIndex 只删索引结构，数据一条不动。
+    const existing = coll.getIndexes().find((index) => JSON.stringify(index.key) === wanted);
+    if (existing && !sameOptions(existing, options)) {
+      coll.dropIndex(existing.name);
+    }
+
     // createIndex 本身幂等：同 spec 重复调用是空操作，不会报错也不会重建
-    database.getCollection(collection).createIndex(keys, options);
+    coll.createIndex(keys, options);
   }
+}
+
+/**
+ * 判断已有索引的选项是否与期望一致。
+ * 只比较本项目实际用到的两项：unique 与 partialFilterExpression。
+ * 其余选项（background、expireAfterSeconds）本项目未使用，不参与比较。
+ */
+function sameOptions(existing, options) {
+  const wantedUnique = options.unique === true;
+  if ((existing.unique === true) !== wantedUnique) return false;
+
+  const wantedPartial = options.partialFilterExpression
+    ? JSON.stringify(options.partialFilterExpression)
+    : null;
+  const existingPartial = existing.partialFilterExpression
+    ? JSON.stringify(existing.partialFilterExpression)
+    : null;
+
+  return wantedPartial === existingPartial;
 }
 
 function seedDemoUsers() {
@@ -116,14 +152,19 @@ function seedDemoUsers() {
 function verify() {
   const problems = [];
 
-  for (const [database, collection, keys] of INDEXES) {
+  for (const [database, collection, keys, options] of INDEXES) {
     const wanted = JSON.stringify(keys);
     const found = database
       .getCollection(collection)
       .getIndexes()
-      .some((index) => JSON.stringify(index.key) === wanted);
+      .find((index) => JSON.stringify(index.key) === wanted);
 
-    if (!found) problems.push(`${database.getName()}.${collection} 缺少索引 ${wanted}`);
+    if (!found) {
+      problems.push(`${database.getName()}.${collection} 缺少索引 ${wanted}`);
+    } else if (!sameOptions(found, options)) {
+      // 只查 key 不查选项的话，partial unique 迁移失败也会显示「一切正常」。
+      problems.push(`${database.getName()}.${collection} 索引 ${wanted} 的选项与期望不一致`);
+    }
   }
 
   for (const user of DEMO_USERS) {

@@ -56,7 +56,17 @@
 | `status` | string | `pending` / `accepted` / `rejected` |
 | `createdAt` / `handledAt` | Date | — |
 
-索引：`{toUserId: 1, status: 1}`；`{fromUserId: 1, toUserId: 1, status: 1}`（防重复申请）。
+索引：
+
+| 索引 | 选项 | 用途 |
+|---|---|---|
+| `{toUserId: 1, status: 1}` | — | 拉「待我处理」列表 |
+| `{fromUserId: 1, toUserId: 1, status: 1}` | **unique**，`partialFilterExpression: {status: "pending"}` | 同一对用户的**待处理**申请只能一条 |
+
+为什么是 partial unique：应用层「查完再插」挡住正常路径（连点两次按钮），
+但两个并发请求可能同时查到「没有」然后都插进去——只有唯一索引能兜住这个窗口。
+限定 `status: "pending"` 是因为被拒/同意后的历史记录要允许重复累积：
+同一个用户可以再次申请，历史不该被覆盖或删除。
 
 ### 2.4 `online_sessions`
 

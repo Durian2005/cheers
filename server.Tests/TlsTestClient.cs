@@ -3,6 +3,8 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Peerline.Server.Net;
+using Peerline.Server.Protocol;
 
 namespace Peerline.Server.Tests;
 
@@ -68,6 +70,23 @@ internal static class TlsTestClient
     /// <summary>为本用例创建独立的临时身份目录，避免互相覆盖证书文件。</summary>
     public static string NewTempDirectory()
         => Path.Combine(Path.GetTempPath(), "peerline-server-tls-" + Guid.NewGuid().ToString("N"));
+
+    /// <summary>把一条消息按协议帧格式写到流上。</summary>
+    public static async Task SendAsync(Stream stream, IMessage message, CancellationToken cancellationToken)
+    {
+        var body = MessageCodec.Encode(message);
+        await FrameWriter.WriteAsync(
+            stream,
+            FrameHeader.Create(message.Type, (uint)body.Length),
+            body,
+            cancellationToken);
+    }
+
+    /// <summary>读一个完整帧。</summary>
+    public static Task<(FrameHeader Header, byte[] Body)> ReceiveAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
+        => FrameReader.ReadAsync(stream, cancellationToken).AsTask();
 
     /// <summary>清理临时目录；失败不影响断言结果。</summary>
     public static void DeleteQuietly(string directory)
