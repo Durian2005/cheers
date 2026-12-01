@@ -10,6 +10,7 @@
  */
 import { useAuthStore } from '../stores/auth'
 import { useConnectionStore } from '../stores/connection'
+import { STAGE } from '../stage'
 
 const conn = useConnectionStore()
 const auth = useAuthStore()
@@ -25,7 +26,7 @@ const auth = useAuthStore()
     <div class="meta">
       <Transition name="swap" mode="out-in">
         <span v-if="conn.notice" key="notice" class="notice selectable">{{ conn.notice }}</span>
-        <span v-else key="stage" class="dim">M1 账号</span>
+        <span v-else key="stage" class="dim">{{ STAGE.id }} {{ STAGE.title }}</span>
       </Transition>
     </div>
 

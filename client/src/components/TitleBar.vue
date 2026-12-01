@@ -8,6 +8,7 @@
  */
 import { onMounted, onUnmounted, ref } from 'vue'
 import { windowApi } from '../api/tauri'
+import { STAGE } from '../stage'
 
 /** 只影响按钮图标；真正的最大化状态由系统持有，这里是被动同步。 */
 const maximized = ref(false)
@@ -44,7 +45,9 @@ onUnmounted(() => {
         </svg>
       </span>
       <span class="name" data-tauri-drag-region>PeerLine</span>
-      <span class="stage" data-tauri-drag-region>M1</span>
+      <span class="stage" data-tauri-drag-region :title="`当前里程碑：${STAGE.title}`">
+        {{ STAGE.id }}
+      </span>
     </div>
 
     <div class="controls">

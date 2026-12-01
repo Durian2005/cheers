@@ -388,11 +388,14 @@ function timeLabel(ts: number): string {
   background: var(--ok);
 }
 
-/* 申请行：动作按钮贴右，验证消息允许换行 */
+/* 申请行：头像 + 消息占第一行，动作按钮落到消息下方第二行。
+   窄栏（240px）里把「同意/拒绝」放右边会把验证消息挤成三四字一行，
+   换行断在词中间（"加个好/友"），所以动作按钮让位到下一行、与消息左对齐。 */
 .request {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-3);
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  column-gap: var(--sp-3);
+  row-gap: var(--sp-2);
   padding: var(--sp-3) var(--sp-2);
   border-radius: var(--r-md);
   transition: background var(--dur-fast) var(--ease);
@@ -406,6 +409,7 @@ function timeLabel(ts: number): string {
   color: var(--text-dim);
   line-height: 1.5;
   white-space: normal;
+  word-break: break-word;
 }
 
 .request .meta .time {
@@ -415,8 +419,8 @@ function timeLabel(ts: number): string {
 .actions {
   display: flex;
   gap: var(--sp-2);
-  flex: none;
-  margin-top: var(--sp-1);
+  grid-column: 2;
+  justify-self: start;
 }
 
 .btn {
