@@ -138,9 +138,25 @@ cd client && npm install && npm run tauri dev
 cd client && npm run tauri build              # -> bundle/nsis/*.exe
 ```
 
-**同机多实例**：Tauri 数据目录按 `identifier` 固定在 `%LOCALAPPDATA%\<identifier>`，
-两个实例会抢同一个 WebView2 目录。支持 `--profile b` 参数，把 WebView2 目录与本地库名
-（`im_client_b`）分开，由 `scripts/run-two-clients.bat` 使用（Windows 环境，不用 `.sh`）。
+**同机多实例**：两个实例会抢同一个 WebView2 用户数据目录（表现为第二个实例起不来或抢浏览器进程）。
+已实测有效的做法是**用 WebView2 的环境变量隔离**，不需要改 Rust：
+
+```bash
+# 实例 A（默认目录）
+WEBVIEW2_USER_DATA_FOLDER=/tmp/wv-a \
+WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333 \
+  ./target/debug/peerline-client.exe
+
+# 实例 B：换目录 + 换调试端口
+WEBVIEW2_USER_DATA_FOLDER=/tmp/wv-b \
+WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9334 \
+  ./target/debug/peerline-client.exe
+```
+
+`scripts/e2e-m2-friends.mjs` 就是用这套方式起 A/B/C 三个实例做界面级断言（M2 验收即由它产出）。
+本地库名分离（`im_client_b`）随 M3 本地落库一起做，现在还没有本地库，无需参数。
+**注意**：`tauri.conf.json` 里 `devUrl` 固定 5173，两个 `tauri dev` 会抢端口 —— 多实例请用
+`npx tauri build --debug --no-bundle` 出来的 exe，不要用 `dev`。
 
 ## 9. 验收（Definition of Done）
 
