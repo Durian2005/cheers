@@ -20,6 +20,7 @@ internal sealed class TlsServer : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly X509Certificate2 _certificate;
     private readonly IUserStore _userStore;
+    private readonly IFriendStore _friendStore;
     private readonly TokenIssuer _tokenIssuer;
     private readonly SessionRegistry _registry;
     private readonly IPresenceNotifier _presence;
@@ -30,6 +31,7 @@ internal sealed class TlsServer : IAsyncDisposable
         int port,
         X509Certificate2 certificate,
         IUserStore userStore,
+        IFriendStore friendStore,
         TokenIssuer tokenIssuer,
         SessionRegistry? registry = null,
         IPresenceNotifier? presence = null)
@@ -37,6 +39,7 @@ internal sealed class TlsServer : IAsyncDisposable
         _listener = new TcpListener(address, port);
         _certificate = certificate;
         _userStore = userStore;
+        _friendStore = friendStore;
         _tokenIssuer = tokenIssuer;
         // 缺省时各自建一份：单元/集成测试只关心单连接行为，不需要显式传；
         // 线上由 Program 注入同一份实例，全进程共用一个在线目录。
@@ -112,7 +115,7 @@ internal sealed class TlsServer : IAsyncDisposable
 
                 Console.WriteLine($"[peerline] TLS 握手完成：{remote}");
 
-                using var session = new Session(ssl, remote, _userStore, _tokenIssuer, _registry, _presence);
+                using var session = new Session(ssl, remote, _userStore, _tokenIssuer, _friendStore, _registry, _presence);
                 await session.RunAsync(cancellationToken).ConfigureAwait(false);
             }
         }

@@ -128,6 +128,37 @@ public sealed class SessionGuardTests
             async () => await FrameReader.ReadAsync(ssl, harness.Token));
     }
 
+    /// <summary>搜索真的接进了会话分发：登录后发 FRIEND_SEARCH 能拿到结果帧，不是「暂未处理」。</summary>
+    /// <remarks>
+    /// 处理器单测覆盖不到这一层——漏写 <c>case FriendSearch</c> 时，单测全绿而线上毫无反应。
+    /// </remarks>
+    [Fact]
+    public async Task 登录后搜索好友_返回结果帧()
+    {
+        var store = new FakeUserStore();
+        var searcherStage1 = PasswordHasherTests.DeriveStage1("searcher_1", TestPassword);
+        _ = await RegisterHandler.HandleAsync(store, new Register("searcher_1", searcherStage1, "搜索者"));
+        _ = await RegisterHandler.HandleAsync(store, new Register(
+            "search_target_1", PasswordHasherTests.DeriveStage1("search_target_1", TestPassword), "被搜到的人"));
+
+        await using var harness = await Harness.StartAsync(store, friendStore: new FakeFriendStore());
+        await using var ssl = await harness.ConnectAsync();
+
+        await SendAsync(ssl, new Login("searcher_1", searcherStage1), harness.Token);
+        var (loginHeader, _) = await FrameReader.ReadAsync(ssl, harness.Token);
+        Assert.Equal(MessageType.LoginOk, loginHeader.Type);
+
+        await SendAsync(ssl, new FriendSearch("search_target"), harness.Token);
+
+        var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
+        Assert.Equal(MessageType.FriendSearchResult, header.Type);
+
+        var result = Assert.IsType<FriendSearchResult>(MessageCodec.Decode(header.Type, body));
+        var item = Assert.Single(result.Items);
+        Assert.Equal("被搜到的人", item.Nickname);
+        Assert.Equal(Relation.None, item.Relation);
+    }
+
     /// <summary>登录即上线、断开即下线：目录状态与连接生命周期一致。</summary>
     [Fact]
     public async Task 登录后在线_断开后离线()
@@ -222,7 +253,8 @@ public sealed class SessionGuardTests
             IUserStore store,
             SessionRegistry? registry = null,
             IPresenceNotifier? presence = null,
-            TokenIssuer? issuer = null)
+            TokenIssuer? issuer = null,
+            IFriendStore? friendStore = null)
         {
             var directory = TlsTestClient.NewTempDirectory();
             var identity = Identity.LoadOrCreate(directory);
@@ -233,6 +265,7 @@ public sealed class SessionGuardTests
                 0,
                 identity.LoadCertificateWithPrivateKey(),
                 store,
+                friendStore ?? new FakeFriendStore(),
                 issuer ?? new TokenIssuer(),
                 effectiveRegistry,
                 presence ?? NullPresenceNotifier.Instance);

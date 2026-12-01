@@ -14,7 +14,7 @@ namespace Peerline.Server.Tests;
 public sealed class SessionRegistryTests
 {
     /// <summary>构造一个不跑网络、只用于登记判等的会话对象。</summary>
-    private static Session NewSession() => new(Stream.Null, "test", new FakeUserStore(), new TokenIssuer());
+    private static Session NewSession() => new(Stream.Null, "test", new FakeUserStore(), new TokenIssuer(), new FakeFriendStore());
 
     [Fact]
     public void 首次登记返回空_再次登记返回被顶掉的旧会话()

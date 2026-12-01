@@ -25,6 +25,14 @@ internal sealed class FakeUserStore : IUserStore
     public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)
     {
         InsertCalls++;
+
+        // 真库由驱动分配 _id；fake 必须自己分配，否则所有账号的 UserId 都会是
+        // ObjectId.Empty 的字符串形态（全零），搜索结果里就分不出谁是谁。
+        if (user.Id == MongoDB.Bson.ObjectId.Empty)
+        {
+            user.Id = MongoDB.Bson.ObjectId.GenerateNewId();
+        }
+
         if (!_users.TryAdd(user.Username, user))
         {
             throw new UsernameTakenException(user.Username);
@@ -37,6 +45,22 @@ internal sealed class FakeUserStore : IUserStore
     {
         TouchCalls++;
         return Task.CompletedTask;
+    }
+
+    /// <summary>按用户名前缀搜索，精确匹配排最前——与 <c>MongoUserStore</c> 的排序口径一致。</summary>
+    public Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(
+        string keyword,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        var matches = _users.Values
+            .Where(u => u.Username.StartsWith(keyword, StringComparison.Ordinal))
+            .OrderByDescending(u => string.Equals(u.Username, keyword, StringComparison.Ordinal))
+            .ThenBy(u => u.Username, StringComparer.Ordinal)
+            .Take(limit)
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<UserRecord>>(matches);
     }
 }
 
@@ -179,5 +203,12 @@ public sealed class RegisterHandlerTests
 
         public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
             => inner.TouchLastLoginAsync(username, at, cancellationToken);
+
+        /// <summary>搜索与并发注册窗口无关，直接委托真实 fake，避免出现「假中的假」。</summary>
+        public Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(
+            string keyword,
+            int limit,
+            CancellationToken cancellationToken = default)
+            => inner.SearchByUsernamePrefixAsync(keyword, limit, cancellationToken);
     }
 }

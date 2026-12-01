@@ -23,7 +23,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new TokenIssuer());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new FakeFriendStore(), new TokenIssuer());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -60,7 +60,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new TokenIssuer());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new FakeFriendStore(), new TokenIssuer());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -96,7 +96,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new TokenIssuer());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new FakeFriendStore(), new TokenIssuer());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -136,7 +136,7 @@ public sealed class ServerTlsTests
         try
         {
             var identity = Identity.LoadOrCreate(directory);
-            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new TokenIssuer());
+            await using var server = new TlsServer(IPAddress.Loopback, 0, identity.LoadCertificateWithPrivateKey(), new FakeUserStore(), new FakeFriendStore(), new TokenIssuer());
             server.Start();
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));

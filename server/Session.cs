@@ -27,6 +27,7 @@ internal sealed class Session : IDisposable
     private readonly Stream _stream;
     private readonly string _remote;
     private readonly IUserStore _userStore;
+    private readonly IFriendStore _friendStore;
     private readonly TokenIssuer _tokenIssuer;
     private readonly SessionRegistry _registry;
     private readonly IPresenceNotifier _presence;
@@ -43,6 +44,7 @@ internal sealed class Session : IDisposable
         string remote,
         IUserStore userStore,
         TokenIssuer tokenIssuer,
+        IFriendStore friendStore,
         SessionRegistry? registry = null,
         IPresenceNotifier? presence = null)
     {
@@ -50,6 +52,7 @@ internal sealed class Session : IDisposable
         _remote = remote;
         _userStore = userStore;
         _tokenIssuer = tokenIssuer;
+        _friendStore = friendStore;
         _registry = registry ?? new SessionRegistry();
         _presence = presence ?? NullPresenceNotifier.Instance;
     }
@@ -210,6 +213,24 @@ internal sealed class Session : IDisposable
             case Register register:
             {
                 var result = await RegisterHandler.HandleAsync(_userStore, register, cancellationToken).ConfigureAwait(false);
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
+            case FriendSearch search:
+            {
+                // 守卫已保证 UserId 非空；这里用局部变量而不是 `!`，避免将来守卫改动后
+                // 变成空引用异常而编译器不报。
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var result = await FriendSearchHandler
+                    .HandleAsync(_userStore, _friendStore, search, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
                 await SendAsync(result, cancellationToken).ConfigureAwait(false);
                 break;
             }

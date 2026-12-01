@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Driver;
@@ -65,6 +66,18 @@ internal interface IUserStore
 
     /// <summary>登录成功后刷新 <c>lastLoginAt</c>。失败只记日志不抛——时间戳不比登录本身重要。</summary>
     Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 按用户名搜索：精确匹配排最前，其后是前缀匹配。
+    /// </summary>
+    /// <remarks>
+    /// 只做匹配，不做关系标注与「排除自己」——那两件事依赖好友关系，
+    /// 由处理器组合 <see cref="IFriendStore"/> 完成，存储层保持单一职责。
+    /// </remarks>
+    Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(
+        string keyword,
+        int limit,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary><see cref="IUserStore"/> 的 MongoDB 实现。</summary>
@@ -97,5 +110,51 @@ internal sealed class MongoUserStore(IMongoDatabase database) : IUserStore
         var filter = Builders<UserRecord>.Filter.Eq(u => u.Username, username);
         var update = Builders<UserRecord>.Update.Set(u => u.LastLoginAt, at);
         await _users.UpdateOneAsync(filter, update, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(
+        string keyword,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyword);
+        if (keyword.Length == 0 || limit <= 0)
+        {
+            return [];
+        }
+
+        // 关键词来自用户输入，必须转义：不转义时 "." 会匹配任意字符、
+        // 单独的 "(" 会让正则编译失败，两者都会把一次搜索变成 500。
+        var prefixFilter = Builders<UserRecord>.Filter.Regex(
+            u => u.Username,
+            new BsonRegularExpression("^" + Regex.Escape(keyword)));
+
+        var matches = await _users.Find(prefixFilter)
+            .Limit(limit)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        // 精确匹配单独查一次：前缀命中可能很多，而「搜完整用户名」是主路径，
+        // 不能因为无排序被挤到第 limit 条之外。两次单键查询比在内存里赌顺序可靠。
+        var exactFilter = Builders<UserRecord>.Filter.Eq(u => u.Username, keyword);
+        var exact = await _users.Find(exactFilter)
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (exact is null)
+        {
+            return matches;
+        }
+
+        var ordered = new List<UserRecord>(Math.Min(limit, matches.Count + 1)) { exact };
+        foreach (var user in matches)
+        {
+            if (user.Id != exact.Id)
+            {
+                ordered.Add(user);
+            }
+        }
+
+        return ordered.Count > limit ? ordered[..limit] : ordered;
     }
 }
