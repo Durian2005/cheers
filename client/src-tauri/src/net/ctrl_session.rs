@@ -21,15 +21,16 @@
 //!
 //! 日志纪律：任何地方不得打印 `password_hash` / `token`（AGENTS §11）。
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
-use peerline_protocol::msg::{ControlMsg, Empty};
+use peerline_protocol::msg::{ControlMsg, Empty, FriendItem};
 
 use super::ctrl::{establish_tls, CtrlError};
 use crate::trust::TrustStore;
@@ -89,6 +90,16 @@ pub enum SessionEvent {
     },
     /// 信任存储本身坏了（文件损坏等）。终态：需要用户修复文件。
     TrustBroken { message: String },
+    /// 收到好友申请（服务端推送，对方在线时即时到达）。
+    FriendRequest {
+        from_user_id: String,
+        nickname: String,
+        message: String,
+    },
+    /// 好友关系建立（同意后双方各收到一条，内容是**对方**的资料）。
+    FriendAdded { friend: FriendItem },
+    /// 某个好友上/下线。只会收到好友的，陌生人的上下线不广播。
+    Presence { user_id: String, online: bool },
 }
 
 /// 用户在界面上的控制命令。
@@ -100,10 +111,81 @@ pub enum SessionCommand {
     Shutdown,
 }
 
+/// 一次控制通道请求期待的应答类型。
+///
+/// 用变体名而不是裸 type 编号：配对发生在 `matches!` 里，编译器保证
+/// 「新增消息忘了加配对规则」是编译期可见的枚举穷尽检查，而不是运行时静默丢弃。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// 发出 [`ControlMsg::FriendSearch`]，等 `FriendSearchResult`。
+    Search,
+    /// 发出 [`ControlMsg::FriendAdd`]，等 `FriendAddResult`。
+    Add,
+    /// 发出 [`ControlMsg::FriendPendingReq`]，等 `FriendPending`。
+    Pending,
+    /// 发出 [`ControlMsg::FriendAccept`]，等 `FriendAcceptResult`。
+    Accept,
+    /// 发出 [`ControlMsg::FriendReject`]，等 `FriendRejectResult`。
+    Reject,
+    /// 发出 [`ControlMsg::FriendListReq`]，等 `FriendListResp`。
+    List,
+}
+
+impl Expect {
+    fn matches(&self, msg: &ControlMsg) -> bool {
+        matches!(
+            (self, msg),
+            (Expect::Search, ControlMsg::FriendSearchResult(_))
+                | (Expect::Add, ControlMsg::FriendAddResult(_))
+                | (Expect::Pending, ControlMsg::FriendPending(_))
+                | (Expect::Accept, ControlMsg::FriendAcceptResult(_))
+                | (Expect::Reject, ControlMsg::FriendRejectResult(_))
+                | (Expect::List, ControlMsg::FriendListResp(_))
+        )
+    }
+}
+
+/// 请求层错误。命令层会把它映射成 `{ok: false, code, message}` 给前端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestError {
+    /// 没有可用会话（未登录 / 已登出 / 会话任务已终止）。
+    NoSession,
+    /// 等应答超时。连接会被服务端主动断开重连：晚到的应答可能与下一个请求错配，
+    /// 与其赌时序，不如整条链接重来。
+    Timeout,
+    /// 连接断开（等待期间掉线 / 会话任务已死）。
+    ConnectionLost,
+}
+
+/// 会话任务内部的一条待发出请求。
+///
+/// `msg` 在写上线路后即被消耗，等待中的只有「期待的应答类型 + 回执通道」，
+/// 所以连接里真正挂起的是 [`PendingRequest`]。
+struct OutboundRequest {
+    msg: ControlMsg,
+    expect: Expect,
+    reply: oneshot::Sender<Result<ControlMsg, RequestError>>,
+}
+
+/// 已写上线路、正在等应答的请求。
+struct PendingRequest {
+    expect: Expect,
+    reply: oneshot::Sender<Result<ControlMsg, RequestError>>,
+}
+
+/// 单条请求的应答超时。服务端处理好友操作是一次或两次 Mongo 查询，毫秒级；
+/// 5 秒足够覆盖 TLS 传输与排队延迟。
+pub const FRIEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 常驻会话的句柄。命令通道是"尽力送达"：任务终止后发送失败被静默忽略——
 /// 调用方此时要么也在退出，要么马上会收到 Offline 事件。
+///
+/// 可以 `Clone`：每个 Tauri 命令都要先从 `AppState` 的会话槽位取一份，
+/// `Clone` 让"锁内取句柄、锁外等待应答"成立——`std::Mutex` 的 guard 不能跨 `.await`。
+#[derive(Clone)]
 pub struct CtrlSession {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    req_tx: mpsc::UnboundedSender<OutboundRequest>,
 }
 
 impl CtrlSession {
@@ -117,11 +199,12 @@ impl CtrlSession {
         credentials: Credentials,
     ) -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(run(addr, trust_path, credentials, cmd_rx, event_tx));
+        tokio::spawn(run(addr, trust_path, credentials, cmd_rx, req_rx, event_tx));
 
-        (Self { cmd_tx }, event_rx)
+        (Self { cmd_tx, req_tx }, event_rx)
     }
 
     /// 应用主动登出。
@@ -133,6 +216,35 @@ impl CtrlSession {
     pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(SessionCommand::Shutdown);
     }
+
+    /// 发出一条控制请求并等待对应应答。
+    ///
+    /// 超时不只是放弃：服务端侧会把这条链接断开重建——控制通道是串行协议，
+    /// 晚到的应答可能与下一个请求错配，与其赌时序不如整条链接重来。
+    pub async fn request(
+        &self,
+        msg: ControlMsg,
+        expect: Expect,
+    ) -> Result<ControlMsg, RequestError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        self.req_tx
+            .send(OutboundRequest {
+                msg,
+                expect,
+                reply: reply_tx,
+            })
+            .map_err(|_| RequestError::ConnectionLost)?;
+
+        match timeout(FRIEND_REQUEST_TIMEOUT, reply_rx).await {
+            // serve 端正常回复。
+            Ok(Ok(reply)) => reply,
+            // serve 端在回复前就放弃了（连接断开时 drain）。
+            Ok(Err(_dropped)) => Err(RequestError::ConnectionLost),
+            // 本函数自己的超时。
+            Err(_elapsed) => Err(RequestError::Timeout),
+        }
+    }
 }
 
 /// 会话任务主循环。状态转移全部经 `event_tx` 对外广播。
@@ -141,6 +253,7 @@ async fn run(
     trust_path: PathBuf,
     credentials: Credentials,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    mut req_rx: mpsc::UnboundedReceiver<OutboundRequest>,
     events: mpsc::UnboundedSender<SessionEvent>,
 ) {
     let _ = events.send(SessionEvent::State(ConnState::Connecting));
@@ -162,7 +275,7 @@ async fn run(
                     avatar,
                 });
 
-                match serve(stream.as_mut(), &mut cmd_rx).await {
+                match serve(stream.as_mut(), &mut cmd_rx, &mut req_rx, &events).await {
                     Serve::Logout => {
                         let _ = events.send(SessionEvent::State(ConnState::Offline));
                         return;
@@ -325,19 +438,54 @@ enum Serve {
     Died,
 }
 
-/// 已连接阶段的读写循环：命令、入站帧、心跳三路 select。
+/// 已连接阶段的读写循环：命令、请求、入站帧、心跳四路 select。
+///
+/// 请求-应答配对规则：控制通道是**单连接串行协议**——同一时刻只有一个未完成请求，
+/// 后续请求排队，应答按 FIFO 顶上。推送帧（好友申请 / 关系建立 / 上下线）不走配对，
+/// 直接转 [`SessionEvent`] 给前端。
 async fn serve(
     stream: &mut super::ctrl::TlsStream,
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    req_rx: &mut mpsc::UnboundedReceiver<OutboundRequest>,
+    events: &mpsc::UnboundedSender<SessionEvent>,
 ) -> Serve {
     let mut next_check = Instant::now() + HEARTBEAT_AFTER;
     let mut unanswered: u32 = 0;
+    let mut pending: Option<PendingRequest> = None;
+    let mut queue: VecDeque<OutboundRequest> = VecDeque::new();
 
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
-                None | Some(SessionCommand::Shutdown) => return Serve::Shutdown,
-                Some(SessionCommand::Logout) => return Serve::Logout,
+                None | Some(SessionCommand::Shutdown) => {
+                    abandon(pending.take(), &mut queue);
+                    return Serve::Shutdown;
+                }
+                Some(SessionCommand::Logout) => {
+                    abandon(pending.take(), &mut queue);
+                    return Serve::Logout;
+                }
+            },
+
+            req = req_rx.recv() => match req {
+                // 所有外部句柄都被 drop（登出取走了槽位）：让位给 run 的收尾逻辑。
+                None => {
+                    abandon(pending.take(), &mut queue);
+                    return Serve::Shutdown;
+                }
+                Some(req) => {
+                    let OutboundRequest { msg, expect, reply } = req;
+                    if pending.is_none() {
+                        if dispatch_request(stream, msg).await.is_err() {
+                            let _ = reply.send(Err(RequestError::ConnectionLost));
+                            return Serve::Died;
+                        }
+                        pending = Some(PendingRequest { expect, reply });
+                    } else {
+                        // 上一个还没等到应答：排队，应答到达时按 FIFO 顶上。
+                        queue.push_back(OutboundRequest { msg, expect, reply });
+                    }
+                }
             },
 
             frame = read_frame(stream) => match frame {
@@ -345,17 +493,51 @@ async fn serve(
                     // 任何入站帧都证明链路活着：重置心跳计数与计时。
                     next_check = Instant::now() + HEARTBEAT_AFTER;
                     unanswered = 0;
-                    // PONG 到了就什么都不用做；其他帧（未知 type / 畸形）按协议 §2.3
-                    // 丢弃、保留连接（向前兼容）。M1 没有下行业务帧。
-                    if let Ok(Some(ControlMsg::Pong(_))) = ControlMsg::decode(header.ty, &payload) {
+
+                    // 畸形帧在 if let 的 else 侧被丢弃：保留连接（协议 §2.3），不中断循环。
+                    if let Ok(Some(msg)) = ControlMsg::decode(header.ty, &payload) {
+                        // 是当前请求的应答吗？
+                        if let Some(p) = pending.as_ref() {
+                            if p.expect.matches(&msg) {
+                                let p = pending.take().expect("刚做过 None 检查");
+                                if p.reply.send(Ok(msg)).is_err() {
+                                    // 调用方已经超时放弃。晚到的应答可能与
+                                    // 排队中的下一个请求错配——帧序不再可信，
+                                    // 断开重连是最干净的止损。
+                                    abandon(None, &mut queue);
+                                    return Serve::Died;
+                                }
+
+                                // 队首请求立刻顶上，不让下一个调用方多等一轮事件循环。
+                                if let Some(next) = queue.pop_front() {
+                                    let OutboundRequest { msg, expect, reply } = next;
+                                    if dispatch_request(stream, msg).await.is_err() {
+                                        let _ = reply.send(Err(RequestError::ConnectionLost));
+                                        abandon(None, &mut queue);
+                                        return Serve::Died;
+                                    }
+                                    pending = Some(PendingRequest { expect, reply });
+                                }
+                                continue;
+                            }
+                        }
+
+                        // 服务端推送 → 转事件；其余帧（PONG / 未知类型）按协议 §2.3 丢弃。
+                        if let Some(event) = push_to_event(&msg) {
+                            let _ = events.send(event);
+                        }
                     }
                 }
-                Err(_) => return Serve::Died,
+                Err(_) => {
+                    abandon(pending.take(), &mut queue);
+                    return Serve::Died;
+                }
             },
 
             _ = tokio::time::sleep_until(next_check.into()) => {
                 // 90s 无任何帧 → 发 PING；连续两次无 PONG 判掉线（协议 §2.3）。
                 if unanswered >= MAX_UNANSWERED_PINGS {
+                    abandon(pending.take(), &mut queue);
                     return Serve::Died;
                 }
 
@@ -364,10 +546,14 @@ async fn serve(
                     Ok(body) => {
                         let header = Header::new(ping.ty(), body.len() as u32);
                         if write_frame(stream, header, &body).await.is_err() {
+                            abandon(pending.take(), &mut queue);
                             return Serve::Died;
                         }
                     }
-                    Err(_) => return Serve::Died,
+                    Err(_) => {
+                        abandon(pending.take(), &mut queue);
+                        return Serve::Died;
+                    }
                 }
                 unanswered += 1;
                 // PING 自己不算"收到帧"：下一次检查从现在再等一个完整周期，
@@ -375,5 +561,47 @@ async fn serve(
                 next_check = Instant::now() + HEARTBEAT_AFTER;
             }
         }
+    }
+}
+
+/// 把一条请求写上线路。编码失败按连接失败处理（能构造出来的消息不该编不过）。
+async fn dispatch_request(
+    stream: &mut super::ctrl::TlsStream,
+    msg: ControlMsg,
+) -> Result<(), std::io::Error> {
+    let body = msg
+        .encode()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    let header = Header::new(msg.ty(), body.len() as u32);
+    write_frame(stream, header, &body).await
+}
+
+/// 服务端推送 → 前端事件。其余帧返回 `None`（丢弃，向前兼容）。
+fn push_to_event(msg: &ControlMsg) -> Option<SessionEvent> {
+    match msg {
+        ControlMsg::FriendReq(r) => Some(SessionEvent::FriendRequest {
+            from_user_id: r.from_user_id.clone(),
+            nickname: r.nickname.clone(),
+            message: r.message.clone(),
+        }),
+        ControlMsg::FriendAdded(a) => Some(SessionEvent::FriendAdded {
+            friend: a.friend.clone(),
+        }),
+        ControlMsg::Presence(p) => Some(SessionEvent::Presence {
+            user_id: p.user_id.clone(),
+            online: p.online,
+        }),
+        _ => None,
+    }
+}
+
+/// 会话即将结束：所有在途请求（含排队中的）都必须拿到明确答复，
+/// 否则调用方的 `request()` 会白等到自身超时，多挂 5 秒。
+fn abandon(pending: Option<PendingRequest>, queue: &mut VecDeque<OutboundRequest>) {
+    if let Some(p) = pending {
+        let _ = p.reply.send(Err(RequestError::ConnectionLost));
+    }
+    for req in queue.drain(..) {
+        let _ = req.reply.send(Err(RequestError::ConnectionLost));
     }
 }

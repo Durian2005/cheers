@@ -150,3 +150,86 @@ export async function authLastUsername(): Promise<string | null> {
   if (!inTauri()) return null
   return invoke<string | null>('auth_last_username')
 }
+
+// ---------------------------------------------------------------------------
+// 好友域（T2.6）。返回结构与 Rust 侧 `*Reply` 一一对应（camelCase）。
+// ---------------------------------------------------------------------------
+
+/** 好友列表 / 好友关系事件里的一条。 */
+export interface FriendItem {
+  userId: string
+  nickname: string
+  avatar?: string
+  signature?: string
+  online: boolean
+}
+
+/** 搜索结果里与我的关系。 */
+export type Relation = 'none' | 'friend' | 'pending_out' | 'pending_in'
+
+export interface SearchItem {
+  userId: string
+  nickname: string
+  avatar?: string
+  relation: Relation
+}
+
+/** 待我处理的好友申请。`ts` 是申请时间的 Unix 秒。 */
+export interface PendingItem {
+  fromUserId: string
+  nickname: string
+  avatar?: string
+  signature?: string
+  message: string
+  ts: number
+}
+
+/** 申请 / 同意 / 拒绝的统一返回。 */
+export interface FriendOpReply {
+  ok: boolean
+  code?: number
+  message?: string
+}
+
+interface ListReply<T> {
+  ok: boolean
+  code?: number
+  message?: string
+  items: T[]
+}
+
+/** 按用户名搜索（FR-F1）。精确匹配排最前，结果已排除自己。 */
+export async function friendSearch(keyword: string): Promise<ListReply<SearchItem>> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行', items: [] }
+  return invoke<ListReply<SearchItem>>('friend_search', { keyword })
+}
+
+/** 发送好友申请（FR-F2）。 */
+export async function friendAdd(toUserId: string, message: string): Promise<FriendOpReply> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FriendOpReply>('friend_add', { toUserId, message })
+}
+
+/** 拉取待我处理的申请（FR-F5）。 */
+export async function friendPendingList(): Promise<ListReply<PendingItem>> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行', items: [] }
+  return invoke<ListReply<PendingItem>>('friend_pending')
+}
+
+/** 同意申请（FR-F3）。 */
+export async function friendAccept(fromUserId: string): Promise<FriendOpReply> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FriendOpReply>('friend_accept', { fromUserId })
+}
+
+/** 拒绝申请（FR-F3）。不通知申请方。 */
+export async function friendReject(fromUserId: string): Promise<FriendOpReply> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FriendOpReply>('friend_reject', { fromUserId })
+}
+
+/** 拉取好友列表（FR-F4）。 */
+export async function friendList(): Promise<ListReply<FriendItem>> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行', items: [] }
+  return invoke<ListReply<FriendItem>>('friend_list')
+}

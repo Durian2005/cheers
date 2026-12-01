@@ -12,6 +12,9 @@
 //! | `auth:login_result` | `{ ok, userId?, nickname?, avatar?, code?, message? }` | 登录成功或被拒 |
 //! | `auth:tls_mismatch` | `{ expected?, actual? }` | 指纹不符（终态） |
 //! | `auth:trust_broken` | `{ message }` | 信任存储损坏（终态） |
+//! | `friend:req` | `{ fromUserId, nickname, message }` | 收到好友申请（在线推送） |
+//! | `friend:added` | `{ friend: { userId, nickname, avatar?, signature?, online } }` | 好友关系建立（双方各一条） |
+//! | `friend:presence` | `{ userId, online }` | 好友上/下线 |
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
@@ -55,6 +58,31 @@ pub fn spawn_forwarder(app: AppHandle, mut rx: UnboundedReceiver<SessionEvent>) 
                 SessionEvent::TrustBroken { message } => {
                     app.emit("auth:trust_broken", json!({ "message": message }))
                 }
+
+                SessionEvent::FriendRequest {
+                    from_user_id,
+                    nickname,
+                    message,
+                } => app.emit(
+                    "friend:req",
+                    json!({
+                        "fromUserId": from_user_id,
+                        "nickname": nickname,
+                        "message": message,
+                    }),
+                ),
+
+                SessionEvent::FriendAdded { friend } => {
+                    app.emit("friend:added", json!({ "friend": friend }))
+                }
+
+                SessionEvent::Presence { user_id, online } => app.emit(
+                    "friend:presence",
+                    json!({
+                        "userId": user_id,
+                        "online": online,
+                    }),
+                ),
             };
 
             // 单个事件推送失败只影响这一次 UI 刷新，不值得中断转发循环。

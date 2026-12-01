@@ -9,8 +9,13 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::State;
 
+use peerline_protocol::msg::{
+    ControlMsg, Empty, FriendAccept, FriendAdd, FriendItem, FriendReject, FriendSearch,
+    PendingItem, SearchItem,
+};
+
 use crate::net::ctrl;
-use crate::net::ctrl_session::CtrlSession;
+use crate::net::ctrl_session::{CtrlSession, Expect, RequestError};
 use crate::trust::TrustStore;
 
 /// 应用级状态。
@@ -115,4 +120,235 @@ pub async fn ping_server(state: State<'_, AppState>, addr: String) -> Result<Pin
         },
         Err(err) => PingResult::failure(err.code(), err.to_string()),
     })
+}
+
+// ---------------------------------------------------------------------------
+// 好友域（T2.6）：命令只做「取会话 → 发请求 → 转前端结构」。
+// ---------------------------------------------------------------------------
+
+/// 好友操作（申请 / 同意 / 拒绝）的统一返回。字段与协议的 `FriendOpResult` 同构。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendOpReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl FriendOpReply {
+    fn from_op(result: peerline_protocol::msg::FriendOpResult) -> Self {
+        Self {
+            ok: result.ok,
+            code: result.code,
+            message: result.message,
+        }
+    }
+
+    fn failure(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: None,
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// 搜索结果。`items` 里的 `relation` 原样透传（`none / friend / pending_out / pending_in`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendSearchReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub items: Vec<SearchItem>,
+}
+
+/// 待处理申请列表。`ts` 是申请时间的 Unix 秒。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendPendingReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub items: Vec<PendingItem>,
+}
+
+/// 好友列表。`online` 来自服务端的在线目录。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendListReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub items: Vec<FriendItem>,
+}
+
+/// 取一个可用的会话句柄。
+///
+/// 必须在锁内 `clone` 然后立刻放锁：`request()` 要 `.await`，
+/// 而 `std::Mutex` 的 guard 不能跨 await——拿着句柄在锁外等应答，锁早就还了。
+fn session_handle(state: &AppState) -> Result<CtrlSession, String> {
+    let slot = state.session.lock().expect("会话槽位锁中毒");
+    slot.as_ref()
+        .cloned()
+        .ok_or_else(|| "尚未登录，无法执行好友操作".to_owned())
+}
+
+/// 把 `request()` 的三种失败映射成用户能看懂的话。
+///
+/// 超时的文案不写「网络慢」：超时发生时服务端侧已经把连接断开重建，
+/// 用户重试一次就会走新连接，说「请重试」比说「网络慢」更接近真相。
+fn request_error_message(err: RequestError) -> String {
+    match err {
+        RequestError::NoSession => "尚未登录，无法执行好友操作".to_owned(),
+        RequestError::Timeout => "请求超时，请重试".to_owned(),
+        RequestError::ConnectionLost => "连接已断开，请稍后重试".to_owned(),
+    }
+}
+
+/// 按用户名搜索用户（FR-F1）。精确匹配排最前，每条带与我的关系标注。
+#[tauri::command]
+pub async fn friend_search(
+    state: State<'_, AppState>,
+    keyword: String,
+) -> Result<FriendSearchReply, String> {
+    let keyword = keyword.trim().to_owned();
+    if keyword.is_empty() {
+        // 空关键词直接本地短路：省一次网络往返，界面也少闪一次加载态。
+        return Ok(FriendSearchReply {
+            ok: true,
+            code: None,
+            message: None,
+            items: Vec::new(),
+        });
+    }
+
+    let session = session_handle(&state)?;
+    let request = ControlMsg::FriendSearch(FriendSearch { keyword });
+
+    match session.request(request, Expect::Search).await {
+        Ok(ControlMsg::FriendSearchResult(result)) => Ok(FriendSearchReply {
+            ok: true,
+            code: None,
+            message: None,
+            items: result.items,
+        }),
+        Ok(_) => Ok(FriendSearchReply {
+            ok: false,
+            code: None,
+            message: Some("服务端应答类型不符".to_owned()),
+            items: Vec::new(),
+        }),
+        Err(err) => Err(request_error_message(err)),
+    }
+}
+
+/// 发送好友申请（FR-F2）。可附验证消息（≤100 字符）。
+#[tauri::command]
+pub async fn friend_add(
+    state: State<'_, AppState>,
+    to_user_id: String,
+    message: String,
+) -> Result<FriendOpReply, String> {
+    let session = session_handle(&state)?;
+    let request = ControlMsg::FriendAdd(FriendAdd {
+        to_user_id: to_user_id.trim().to_owned(),
+        message: message.trim().to_owned(),
+    });
+
+    match session.request(request, Expect::Add).await {
+        Ok(ControlMsg::FriendAddResult(result)) => Ok(FriendOpReply::from_op(result)),
+        Ok(_) => Ok(FriendOpReply::failure("服务端应答类型不符")),
+        Err(err) => Err(request_error_message(err)),
+    }
+}
+
+/// 拉取待我处理的好友申请（FR-F5）。登录后与收到 `friend:req` 推送时各拉一次。
+#[tauri::command]
+pub async fn friend_pending(state: State<'_, AppState>) -> Result<FriendPendingReply, String> {
+    let session = session_handle(&state)?;
+    let request = ControlMsg::FriendPendingReq(Empty {});
+
+    match session.request(request, Expect::Pending).await {
+        Ok(ControlMsg::FriendPending(result)) => Ok(FriendPendingReply {
+            ok: true,
+            code: None,
+            message: None,
+            items: result.items,
+        }),
+        Ok(_) => Ok(FriendPendingReply {
+            ok: false,
+            code: None,
+            message: Some("服务端应答类型不符".to_owned()),
+            items: Vec::new(),
+        }),
+        Err(err) => Err(request_error_message(err)),
+    }
+}
+
+/// 同意一条好友申请（FR-F3）。成功后双方都会收到 `friend:added` 推送。
+#[tauri::command]
+pub async fn friend_accept(
+    state: State<'_, AppState>,
+    from_user_id: String,
+) -> Result<FriendOpReply, String> {
+    let session = session_handle(&state)?;
+    let request = ControlMsg::FriendAccept(FriendAccept {
+        from_user_id: from_user_id.trim().to_owned(),
+    });
+
+    match session.request(request, Expect::Accept).await {
+        Ok(ControlMsg::FriendAcceptResult(result)) => Ok(FriendOpReply::from_op(result)),
+        Ok(_) => Ok(FriendOpReply::failure("服务端应答类型不符")),
+        Err(err) => Err(request_error_message(err)),
+    }
+}
+
+/// 拒绝一条好友申请（FR-F3）。不通知申请方。
+#[tauri::command]
+pub async fn friend_reject(
+    state: State<'_, AppState>,
+    from_user_id: String,
+) -> Result<FriendOpReply, String> {
+    let session = session_handle(&state)?;
+    let request = ControlMsg::FriendReject(FriendReject {
+        from_user_id: from_user_id.trim().to_owned(),
+    });
+
+    match session.request(request, Expect::Reject).await {
+        Ok(ControlMsg::FriendRejectResult(result)) => Ok(FriendOpReply::from_op(result)),
+        Ok(_) => Ok(FriendOpReply::failure("服务端应答类型不符")),
+        Err(err) => Err(request_error_message(err)),
+    }
+}
+
+/// 拉取好友列表（FR-F4）。登录后与收到 `friend:presence` 推送时各拉一次。
+#[tauri::command]
+pub async fn friend_list(state: State<'_, AppState>) -> Result<FriendListReply, String> {
+    let session = session_handle(&state)?;
+    let request = ControlMsg::FriendListReq(Empty {});
+
+    match session.request(request, Expect::List).await {
+        Ok(ControlMsg::FriendListResp(result)) => Ok(FriendListReply {
+            ok: true,
+            code: None,
+            message: None,
+            items: result.items,
+        }),
+        Ok(_) => Ok(FriendListReply {
+            ok: false,
+            code: None,
+            message: Some("服务端应答类型不符".to_owned()),
+            items: Vec::new(),
+        }),
+        Err(err) => Err(request_error_message(err)),
+    }
 }

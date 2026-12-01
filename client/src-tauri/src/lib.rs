@@ -22,6 +22,12 @@ pub fn run() {
         .manage(commands::AppState::new(trust_path))
         .invoke_handler(tauri::generate_handler![
             commands::ping_server,
+            commands::friend_search,
+            commands::friend_add,
+            commands::friend_pending,
+            commands::friend_accept,
+            commands::friend_reject,
+            commands::friend_list,
             auth::auth_register,
             auth::auth_login,
             auth::auth_logout,

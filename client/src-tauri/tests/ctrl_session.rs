@@ -9,15 +9,21 @@
 //! "服务端挂了"的网络表现一致；闸门抬起来就是服务端恢复。
 //! 不重绑端口：监听器全程存活，避免了"杀掉再重bind同端口"的 Windows 竞态。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use peerline_client_lib::net::ctrl_session::{ConnState, Credentials, CtrlSession, SessionEvent};
+use peerline_client_lib::net::ctrl_session::{
+    ConnState, Credentials, CtrlSession, Expect, SessionEvent,
+};
 use peerline_client_lib::trust::{TrustDecision, TrustStore};
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
-use peerline_protocol::msg::{ControlMsg, Empty, LoginErr, LoginOk};
+use peerline_protocol::msg::{
+    ControlMsg, Empty, FriendReq, FriendSearch, FriendSearchResult, LoginErr, LoginOk, Presence,
+    Relation, SearchItem,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
@@ -31,6 +37,7 @@ const TY_LOGIN_OK: u8 = 2;
 const TY_LOGIN_ERR: u8 = 3;
 const TY_PING: u8 = 18;
 const TY_PONG: u8 = 19;
+const TY_FRIEND_SEARCH: u8 = 9;
 
 /// 服务端视角的事件记录，测试据此断言"服务端到底看到了什么"。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +61,10 @@ struct ServerOptions {
     /// 收到 LOGIN 是否拒绝（回 1001）。
     reject_login: Arc<AtomicBool>,
     seen: Arc<StdMutex<Vec<Seen>>>,
+    /// 脚本化应答：收到某 type 的请求帧时，回预置的这条消息（用它自己的 type 写出）。
+    scripted: Arc<StdMutex<HashMap<u8, ControlMsg>>>,
+    /// 登录成功后要主动推送的帧（每次登录都发，模拟服务端推送）。
+    pushes: Arc<StdMutex<Vec<ControlMsg>>>,
 }
 
 impl ServerOptions {
@@ -64,8 +75,35 @@ impl ServerOptions {
             respond_pings: Arc::new(AtomicBool::new(true)),
             reject_login: Arc::new(AtomicBool::new(false)),
             seen: Arc::new(StdMutex::new(Vec::new())),
+            scripted: Arc::new(StdMutex::new(HashMap::new())),
+            pushes: Arc::new(StdMutex::new(Vec::new())),
         };
         (opts, up_tx)
+    }
+
+    /// 预置脚本：收到 `request_ty` 的帧时回 `reply`（按 reply 自己的 type 写出）。
+    fn script(&self, request_ty: u8, reply: ControlMsg) {
+        self.scripted
+            .lock()
+            .expect("脚本锁中毒")
+            .insert(request_ty, reply);
+    }
+
+    /// 排一条登录成功后要推的帧。
+    fn queue_push(&self, msg: ControlMsg) {
+        self.pushes.lock().expect("推送队列锁中毒").push(msg);
+    }
+
+    fn scripted_reply(&self, request_ty: u8) -> Option<ControlMsg> {
+        self.scripted
+            .lock()
+            .expect("脚本锁中毒")
+            .get(&request_ty)
+            .cloned()
+    }
+
+    fn take_pushes(&self) -> Vec<ControlMsg> {
+        std::mem::take(&mut self.pushes.lock().expect("推送队列锁中毒"))
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -152,6 +190,21 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                         write_frame(&mut stream, Header::new(ty, payload.len() as u32), &payload)
                             .await
                             .expect("应答写出失败");
+
+                        // 排队的推送只在登录成功后发：插队在 LoginOk 之前会被
+                        // 客户端的登录等待循环当作「其他帧」丢弃。
+                        if ty == TY_LOGIN_OK {
+                            for push in opts.take_pushes() {
+                                let payload = push.encode().expect("推送编码失败");
+                                write_frame(
+                                    &mut stream,
+                                    Header::new(push.ty(), payload.len() as u32),
+                                    &payload,
+                                )
+                                .await
+                                .expect("推送写出失败");
+                            }
+                        }
                     }
                     TY_PING => {
                         opts.push_seen(Seen::Ping);
@@ -169,6 +222,20 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                             .expect("PONG 写出失败");
                         }
                     }
+
+                    // 脚本化应答：应答按它自己的 type 写出（请求 9 → 应答 10 这类错位是常态）。
+                    ty if opts.scripted_reply(ty).is_some() => {
+                        let reply = opts.scripted_reply(ty).expect("刚在守卫里确认过有脚本");
+                        let payload = reply.encode().expect("脚本应答编码失败");
+                        write_frame(
+                            &mut stream,
+                            Header::new(reply.ty(), payload.len() as u32),
+                            &payload,
+                        )
+                        .await
+                        .expect("脚本应答写出失败");
+                    }
+
                     _ => {} // 未知帧忽略，保持连接（协议 §2.3 向前兼容）
                 }
             }
@@ -482,4 +549,174 @@ async fn 登出_回到Offline并停止会话() {
         "登出后不应重连，实际服务端看到 {:?}",
         opts.seen()
     );
+}
+
+/// 预置一条脚本应答 + 起服务端 + 等登录成功的公共前置。
+///
+/// 返回的闸门必须由调用方持有（哪怕绑定成 `_gate`）：watch::Sender 一被 drop，
+/// 所有 Receiver 的 changed() 立刻返回 Closed，服务端循环 break、连接全断——
+/// 函数内局部变量活不到测试结束，这正是第一个版本「返回即断线」的根因。
+async fn login_with_scripts(
+    dir_tag: &str,
+    setup: impl FnOnce(&ServerOptions),
+) -> (
+    TempDir,
+    tokio::sync::watch::Sender<bool>,
+    CtrlSession,
+    Collector,
+) {
+    let dir = TempDir::new(dir_tag);
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let (opts, gate) = ServerOptions::new();
+    setup(&opts);
+    let addr = spawn_server(&identity, opts.clone()).await;
+    let trust_path = dir.path().join("known_hosts.json");
+
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("alice"));
+    let events = collect(events);
+
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::LoginOk { .. }),
+        "LoginOk",
+        10,
+    )
+    .await;
+
+    (dir, gate, session, events)
+}
+
+/// 请求发出去、服务端有脚本应答：`request()` 拿到解码后的应答消息（T2.6 主路径）。
+#[tokio::test]
+async fn 好友搜索请求_按期待类型拿到应答() {
+    let (_dir, _gate, session, _events) = login_with_scripts("friend-search", |opts| {
+        opts.script(
+            TY_FRIEND_SEARCH,
+            ControlMsg::FriendSearchResult(FriendSearchResult {
+                items: vec![SearchItem {
+                    user_id: "u_2".to_owned(),
+                    nickname: "乙方".to_owned(),
+                    avatar: None,
+                    relation: Relation::None,
+                }],
+            }),
+        );
+    })
+    .await;
+
+    let reply = session
+        .request(
+            ControlMsg::FriendSearch(FriendSearch {
+                keyword: "yi".to_owned(),
+            }),
+            Expect::Search,
+        )
+        .await
+        .expect("搜索应有应答");
+
+    let ControlMsg::FriendSearchResult(result) = reply else {
+        panic!("应答类型不符：{reply:?}");
+    };
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].user_id, "u_2");
+    assert_eq!(result.items[0].relation, Relation::None);
+}
+
+/// 服务端的推送帧（在线状态 / 好友申请）不走配对，直接转成前端事件。
+#[tokio::test]
+async fn 服务端推送_转成会话事件() {
+    let (_dir, _gate, _session, events) = login_with_scripts("friend-push", |opts| {
+        opts.queue_push(ControlMsg::Presence(Presence {
+            user_id: "u_9".to_owned(),
+            online: true,
+        }));
+        opts.queue_push(ControlMsg::FriendReq(FriendReq {
+            from_user_id: "u_8".to_owned(),
+            nickname: "丙".to_owned(),
+            message: "加个好友".to_owned(),
+        }));
+    })
+    .await;
+
+    let presence = wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::Presence { user_id, .. } if user_id == "u_9"),
+        "Presence 事件",
+        10,
+    )
+    .await;
+    let SessionEvent::Presence { online, .. } = presence else {
+        panic!("事件类型不符");
+    };
+    assert!(online);
+
+    let request = wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::FriendRequest { from_user_id, .. } if from_user_id == "u_8"),
+        "FriendRequest 事件",
+        10,
+    )
+    .await;
+    let SessionEvent::FriendRequest {
+        nickname, message, ..
+    } = request
+    else {
+        panic!("事件类型不符");
+    };
+    assert_eq!(nickname, "丙");
+    assert_eq!(message, "加个好友");
+}
+
+/// 应答一直不来时调用方超时拿到 Timeout；服务端随后掐断连接的话，
+/// 在途请求收到 ConnectionLost（而不是一直挂着），会话自动进入重连。
+#[tokio::test]
+async fn 请求超时后服务端掐线_在途请求立即失败并重连() {
+    let dir = TempDir::new("friend-timeout");
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let (opts, gate) = ServerOptions::new();
+    // 不给 FRIEND_SEARCH 预置脚本：服务端收到后沉默，客户端只能等超时。
+    let addr = spawn_server(&identity, opts.clone()).await;
+    let trust_path = dir.path().join("known_hosts.json");
+
+    let (session, events) = CtrlSession::spawn(addr.clone(), trust_path, test_credentials("alice"));
+    let events = collect(events);
+
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::LoginOk { .. }),
+        "LoginOk",
+        10,
+    )
+    .await;
+
+    let request = session.request(
+        ControlMsg::FriendSearch(FriendSearch {
+            keyword: "nobody".to_owned(),
+        }),
+        Expect::Search,
+    );
+
+    // 超时（5s）在闸门（立刻放下）之前就开始等：本用例真正要断言的是
+    // 「连接被掐断时，挂着的请求拿到 ConnectionLost 而不是永远挂着」。
+    let gate_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = gate.send(false);
+    });
+
+    let result = request.await;
+    gate_handle.abort();
+
+    assert_eq!(
+        result,
+        Err(peerline_client_lib::net::ctrl_session::RequestError::ConnectionLost)
+    );
+
+    // 会话进入重连，说明连接死亡被正常感知。
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::State(ConnState::Reconnecting)),
+        "Reconnecting",
+        10,
+    )
+    .await;
 }

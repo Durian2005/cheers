@@ -15,16 +15,19 @@ import SessionList from './components/SessionList.vue'
 import ChatPane from './components/ChatPane.vue'
 import StatusBar from './components/StatusBar.vue'
 import { useAuthStore } from './stores/auth'
+import { useFriendStore } from './stores/friend'
 import { useConnectionStore } from './stores/connection'
 
 const auth = useAuthStore()
 const conn = useConnectionStore()
+const friend = useFriendStore()
 const { phase } = storeToRefs(auth)
 
 onMounted(() => {
   // 事件监听只挂一次（store 内部有标志位）；不 await，监听挂上前的载荷本就没有
   void conn.init()
   void auth.init()
+  void friend.init()
 })
 </script>
 
