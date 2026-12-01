@@ -2,20 +2,24 @@
 /**
  * 左侧导航栏：消息 / 联系人 / 设置 + 底部登出。
  *
- * 目前只有"消息"有内容，其余两栏留给 M2、M4；先做出来是为了定型信息架构，
- * 点击未实现的入口只切换高亮、不跳空白页，避免看起来像坏掉的按钮。
+ * 选中态由 App 持有（中间栏跟着切视图），本组件只负责呈现与上报 navigate。
+ * 「联系人」入口在有待处理申请时显示红点（FR-F5）：红点即时 +1 靠
+ * friend store 监听 friend:req 推送，这里只读派生值。
  * 登出在底部（FR-A3）：断开常驻会话回登录页，是全应用唯一的登出入口。
  *
- * 依赖 store：auth（当前身份与登出动作）。
+ * 依赖 store：auth（当前身份与登出动作）、friend（待处理数）。
  */
-import { ref } from 'vue'
 import { useAuthStore } from '../stores/auth'
+import { useFriendStore } from '../stores/friend'
 
 const auth = useAuthStore()
+const friend = useFriendStore()
 
 type NavKey = 'chat' | 'contacts' | 'settings'
 
-const active = ref<NavKey>('chat')
+defineProps<{ active: NavKey }>()
+
+const emit = defineEmits<{ navigate: [key: NavKey] }>()
 
 const items: { key: NavKey; label: string }[] = [
   { key: 'chat', label: '消息' },
@@ -38,7 +42,7 @@ function onLogout(): void {
       :class="{ active: active === item.key }"
       :aria-current="active === item.key ? 'page' : undefined"
       :title="item.label"
-      @click="active = item.key"
+      @click="emit('navigate', item.key)"
     >
       <span class="glyph" aria-hidden="true">
         <svg v-if="item.key === 'chat'" viewBox="0 0 20 20" width="20" height="20">
@@ -79,6 +83,13 @@ function onLogout(): void {
             stroke-linecap="round"
           />
         </svg>
+        <span
+          v-if="item.key === 'contacts' && friend.pendingCount > 0"
+          class="dot"
+          aria-label="待处理好友申请"
+        >
+          {{ friend.pendingCount > 99 ? '99+' : friend.pendingCount }}
+        </span>
       </span>
       <span class="label">{{ item.label }}</span>
     </button>
@@ -161,8 +172,45 @@ function onLogout(): void {
 /* 只用胶囊底 + 主色图标表示选中，不再加左侧竖条：
    竖条要贴到窗口边缘才能对齐栅格，而无边框窗口下那条边看起来像被裁掉一角。 */
 
+/* 红点的定位锚点；inline-flex 让 svg 与红点在行内紧贴 */
+.glyph {
+  position: relative;
+  display: inline-flex;
+}
+
 .label {
   font-size: var(--fs-xs);
   letter-spacing: 0.02em;
+}
+
+/* 待处理红点：贴图标右上角，压在描边上也要可读（白字 + 语义底） */
+.dot {
+  position: absolute;
+  top: -5px;
+  right: -9px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-full);
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  /* 入场有一个很短的弹入：红点突然出现容易被当成渲染残影 */
+  animation: dot-in var(--dur-base) var(--ease);
+}
+
+@keyframes dot-in {
+  from {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
 }
 </style>

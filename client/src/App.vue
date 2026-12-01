@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 /**
  * 主窗口外壳：标题栏 +（登录页 | 三栏主界面）+ 状态栏。
  *
@@ -16,12 +17,17 @@ import ChatPane from './components/ChatPane.vue'
 import StatusBar from './components/StatusBar.vue'
 import { useAuthStore } from './stores/auth'
 import { useFriendStore } from './stores/friend'
+import ContactsView from './components/ContactsView.vue'
 import { useConnectionStore } from './stores/connection'
 
 const auth = useAuthStore()
 const conn = useConnectionStore()
 const friend = useFriendStore()
 const { phase } = storeToRefs(auth)
+
+/** 中间栏当前显示哪一栏（NavRail 上报）。设置在 M4 落地前只显示占位。 */
+const active = ref<NavKey>('chat')
+type NavKey = 'chat' | 'contacts' | 'settings'
 
 onMounted(() => {
   // 事件监听只挂一次（store 内部有标志位）；不 await，监听挂上前的载荷本就没有
@@ -36,8 +42,19 @@ onMounted(() => {
     <TitleBar />
     <div class="shell-body">
       <template v-if="phase === 'authed'">
-        <NavRail />
-        <SessionList />
+        <NavRail :active="active" @navigate="active = $event" />
+        <SessionList v-if="active === 'chat'" />
+        <ContactsView v-else-if="active === 'contacts'" />
+        <aside v-else class="settings-hold">
+          <div class="hold-art" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="64" height="64">
+              <circle cx="32" cy="32" r="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="4 4" />
+              <path d="M32 12v6M32 46v6M12 32h6M46 32h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </div>
+          <p class="hold-title">设置</p>
+          <p class="hold-hint">外观与消息偏好将在后续版本开放</p>
+        </aside>
         <ChatPane />
       </template>
       <AuthView v-else class="auth-spread" />
@@ -67,6 +84,35 @@ onMounted(() => {
 /* 登录页独占整行 */
 .auth-spread {
   grid-column: 1 / -1;
+}
+
+.settings-hold {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  color: var(--text-faint);
+  text-align: center;
+  padding: 0 var(--sp-5);
+}
+
+.hold-art {
+  opacity: 0.75;
+  margin-bottom: var(--sp-2);
+}
+
+.hold-title {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--text-dim);
+}
+
+.hold-hint {
+  font-size: var(--fs-sm);
+  line-height: 1.6;
 }
 
 /* 窄窗口先把会话列表收窄，保住聊天区的最小可读宽度 */
