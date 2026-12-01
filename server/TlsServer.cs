@@ -21,14 +21,27 @@ internal sealed class TlsServer : IAsyncDisposable
     private readonly X509Certificate2 _certificate;
     private readonly IUserStore _userStore;
     private readonly TokenIssuer _tokenIssuer;
+    private readonly SessionRegistry _registry;
+    private readonly IPresenceNotifier _presence;
     private readonly CancellationTokenSource _shutdown = new();
 
-    public TlsServer(IPAddress address, int port, X509Certificate2 certificate, IUserStore userStore, TokenIssuer tokenIssuer)
+    public TlsServer(
+        IPAddress address,
+        int port,
+        X509Certificate2 certificate,
+        IUserStore userStore,
+        TokenIssuer tokenIssuer,
+        SessionRegistry? registry = null,
+        IPresenceNotifier? presence = null)
     {
         _listener = new TcpListener(address, port);
         _certificate = certificate;
         _userStore = userStore;
         _tokenIssuer = tokenIssuer;
+        // 缺省时各自建一份：单元/集成测试只关心单连接行为，不需要显式传；
+        // 线上由 Program 注入同一份实例，全进程共用一个在线目录。
+        _registry = registry ?? new SessionRegistry();
+        _presence = presence ?? NullPresenceNotifier.Instance;
     }
 
     /// <summary>实际监听端口。构造时传 0 可让系统分配，测试用它取真实端口。</summary>
@@ -99,7 +112,8 @@ internal sealed class TlsServer : IAsyncDisposable
 
                 Console.WriteLine($"[peerline] TLS 握手完成：{remote}");
 
-                await new Session(ssl, remote, _userStore, _tokenIssuer).RunAsync(cancellationToken).ConfigureAwait(false);
+                using var session = new Session(ssl, remote, _userStore, _tokenIssuer, _registry, _presence);
+                await session.RunAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

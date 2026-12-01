@@ -52,7 +52,16 @@ internal static class Program
         await ProbeMongoAsync(database);
 
         await using var server = new TlsServer(
-            address, port, certificate, new MongoUserStore(database.ServerDb), new TokenIssuer());
+            address,
+            port,
+            certificate,
+            new MongoUserStore(database.ServerDb),
+            new TokenIssuer(),
+            // 在线目录与状态广播是全进程单例：每个连接都往同一张表里登记，
+            // 否则「A 是否在线」会因为落在不同实例上而时真时假。
+            new SessionRegistry(),
+            // T2.5 换成按好友关系定向推送的实现；这里先装空实现，把调用点固定住。
+            NullPresenceNotifier.Instance);
         server.Start();
         Console.WriteLine($"[peerline] 监听 {address}:{server.Port}");
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");

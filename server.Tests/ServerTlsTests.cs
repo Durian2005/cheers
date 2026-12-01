@@ -1,9 +1,5 @@
 using System.Net;
-using System.Net.Security;
-using System.Net.Sockets;
 using System.Security.Authentication;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using Peerline.Server.Net;
 using Peerline.Server.Protocol;
 using Peerline.Server.Security;
@@ -23,7 +19,7 @@ public sealed class ServerTlsTests
     [Fact]
     public async Task PingOverTlsGetsPong()
     {
-        var directory = NewTempDirectory();
+        var directory = TlsTestClient.NewTempDirectory();
         try
         {
             var identity = Identity.LoadOrCreate(directory);
@@ -33,7 +29,7 @@ public sealed class ServerTlsTests
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var run = server.RunAsync(cts.Token);
 
-            await using var ssl = await ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
+            await using var ssl = await TlsTestClient.ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
 
             var body = MessageCodec.Encode(new Ping());
             await FrameWriter.WriteAsync(
@@ -52,7 +48,7 @@ public sealed class ServerTlsTests
         }
         finally
         {
-            DeleteQuietly(directory);
+            TlsTestClient.DeleteQuietly(directory);
         }
     }
 
@@ -60,7 +56,7 @@ public sealed class ServerTlsTests
     [Fact]
     public async Task EmptyBodyPingIsAccepted()
     {
-        var directory = NewTempDirectory();
+        var directory = TlsTestClient.NewTempDirectory();
         try
         {
             var identity = Identity.LoadOrCreate(directory);
@@ -70,7 +66,7 @@ public sealed class ServerTlsTests
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var run = server.RunAsync(cts.Token);
 
-            await using var ssl = await ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
+            await using var ssl = await TlsTestClient.ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
 
             await FrameWriter.WriteAsync(
                 ssl,
@@ -88,7 +84,7 @@ public sealed class ServerTlsTests
         }
         finally
         {
-            DeleteQuietly(directory);
+            TlsTestClient.DeleteQuietly(directory);
         }
     }
 
@@ -96,7 +92,7 @@ public sealed class ServerTlsTests
     [Fact]
     public async Task WrongFingerprintIsRejectedWithoutKillingServer()
     {
-        var directory = NewTempDirectory();
+        var directory = TlsTestClient.NewTempDirectory();
         try
         {
             var identity = Identity.LoadOrCreate(directory);
@@ -107,10 +103,10 @@ public sealed class ServerTlsTests
             var run = server.RunAsync(cts.Token);
 
             await Assert.ThrowsAsync<AuthenticationException>(
-                () => ConnectAsync(server.Port, FlipLastHex(identity.Fingerprint), cts.Token));
+                () => TlsTestClient.ConnectAsync(server.Port, TlsTestClient.FlipLastHex(identity.Fingerprint), cts.Token));
 
             // 失败的握手不应该影响监听：换正确指纹仍然能拿到 PONG。
-            await using var ssl = await ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
+            await using var ssl = await TlsTestClient.ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
 
             var body = MessageCodec.Encode(new Ping());
             await FrameWriter.WriteAsync(
@@ -128,7 +124,7 @@ public sealed class ServerTlsTests
         }
         finally
         {
-            DeleteQuietly(directory);
+            TlsTestClient.DeleteQuietly(directory);
         }
     }
 
@@ -136,7 +132,7 @@ public sealed class ServerTlsTests
     [Fact]
     public async Task MalformedFrameIsDroppedAndConnectionSurvives()
     {
-        var directory = NewTempDirectory();
+        var directory = TlsTestClient.NewTempDirectory();
         try
         {
             var identity = Identity.LoadOrCreate(directory);
@@ -146,7 +142,7 @@ public sealed class ServerTlsTests
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var run = server.RunAsync(cts.Token);
 
-            await using var ssl = await ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
+            await using var ssl = await TlsTestClient.ConnectAsync(server.Port, identity.Fingerprint, cts.Token);
 
             // type=1（LOGIN）配一个不完整的 JSON：解码失败，但连接要活下来。
             var malformed = "{"u8.ToArray();
@@ -172,72 +168,7 @@ public sealed class ServerTlsTests
         }
         finally
         {
-            DeleteQuietly(directory);
-        }
-    }
-
-    /// <summary>连上回环端口，按指纹校验服务端证书；握手失败时自行清理连接。</summary>
-    private static async Task<SslStream> ConnectAsync(
-        int port,
-        string expectedFingerprint,
-        CancellationToken cancellationToken)
-    {
-        var client = new TcpClient();
-        await client.ConnectAsync(IPAddress.Loopback, port, cancellationToken);
-
-        var ssl = new SslStream(
-            client.GetStream(),
-            leaveInnerStreamOpen: false,
-            userCertificateValidationCallback: (_, certificate, _, _) => Matches(certificate, expectedFingerprint));
-
-        try
-        {
-            await ssl.AuthenticateAsClientAsync(
-                new SslClientAuthenticationOptions { TargetHost = "localhost" },
-                cancellationToken);
-
-            return ssl;
-        }
-        catch
-        {
-            await ssl.DisposeAsync();
-            client.Dispose();
-            throw;
-        }
-    }
-
-    private static bool Matches(X509Certificate? certificate, string expectedFingerprint)
-    {
-        if (certificate is null)
-        {
-            return false;
-        }
-
-        var actual = Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData())).ToLowerInvariant();
-        return string.Equals(actual, expectedFingerprint, StringComparison.Ordinal);
-    }
-
-    private static string FlipLastHex(string fingerprint)
-    {
-        var last = fingerprint[^1];
-        return fingerprint[..^1] + (last == '0' ? "1" : "0");
-    }
-
-    private static string NewTempDirectory()
-        => Path.Combine(Path.GetTempPath(), "peerline-server-tls-" + Guid.NewGuid().ToString("N"));
-
-    private static void DeleteQuietly(string directory)
-    {
-        try
-        {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-        }
-        catch (IOException)
-        {
-            // 临时目录清理失败不影响断言结果。
+            TlsTestClient.DeleteQuietly(directory);
         }
     }
 }

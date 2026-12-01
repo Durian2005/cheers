@@ -13,26 +13,45 @@ namespace Peerline.Server;
 /// </summary>
 /// <remarks>
 /// 读与写拆成两个任务：读循环只负责解析，所有响应投递给写队列，由唯一的写任务按序写出。
-/// 否则将来「把 A 的在线状态推给 B」这类跨会话写操作，与本会话的 PONG 并发写同一条流时，
+/// 否则「把 A 的在线状态推给 B」这类跨会话写操作，与本会话的 PONG 并发写同一条流时，
 /// 两个 Task 的字节会交错，对端读到半个头就再也解不出帧。
+///
+/// <para>
+/// 会话可以自我关闭（<see cref="Close"/>）：用于「同账号重复登录被顶掉」与
+/// 「未认证就发业务帧」两条路径。关闭只停读循环，写循环继续把已入队的帧发完——
+/// 否则对端只会看到连接被重置，而不是具体的 1003。
+/// </para>
 /// </remarks>
-internal sealed class Session
+internal sealed class Session : IDisposable
 {
     private readonly Stream _stream;
     private readonly string _remote;
     private readonly IUserStore _userStore;
     private readonly TokenIssuer _tokenIssuer;
+    private readonly SessionRegistry _registry;
+    private readonly IPresenceNotifier _presence;
 
-    /// <summary>写队列。单读者（写任务），多写者（本会话与未来的跨会话推送）。</summary>
+    /// <summary>本会话的关闭信号。与进程级取消令牌取并集，任一触发都停止读循环。</summary>
+    private readonly CancellationTokenSource _close = new();
+
+    /// <summary>写队列。单读者（写任务），多写者（本会话与跨会话推送）。</summary>
     private readonly Channel<OutboundFrame> _outbound = Channel.CreateUnbounded<OutboundFrame>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-    public Session(Stream stream, string remote, IUserStore userStore, TokenIssuer tokenIssuer)
+    public Session(
+        Stream stream,
+        string remote,
+        IUserStore userStore,
+        TokenIssuer tokenIssuer,
+        SessionRegistry? registry = null,
+        IPresenceNotifier? presence = null)
     {
         _stream = stream;
         _remote = remote;
         _userStore = userStore;
         _tokenIssuer = tokenIssuer;
+        _registry = registry ?? new SessionRegistry();
+        _presence = presence ?? NullPresenceNotifier.Instance;
     }
 
     /// <summary>
@@ -41,19 +60,36 @@ internal sealed class Session
     /// </summary>
     public string? UserId { get; private set; }
 
+    /// <summary>本连接持有的 token。每个业务帧前用它判定「登录是否仍然有效」。</summary>
+    public string? Token { get; private set; }
+
     /// <summary>对端地址，仅用于日志。</summary>
     public string Remote => _remote;
 
-    /// <summary>跑读循环，直到对端关闭、帧非法或进程退出。</summary>
+    /// <summary>本连接是否已完成登录。</summary>
+    public bool IsAuthenticated => UserId is not null;
+
+    /// <summary>
+    /// 主动关闭本会话。可重复调用。
+    /// </summary>
+    /// <remarks>
+    /// 只取消读循环：写循环用的是进程级令牌，会把已入队的应答（例如 1003）发完再退。
+    /// </remarks>
+    public void Close() => _close.Cancel();
+
+    /// <summary>跑读循环，直到对端关闭、帧非法、被要求关闭或进程退出。</summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
+        // 读循环响应两条取消源；写循环只跟随进程退出（见 Close 的注释）。
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _close.Token);
+
         var writerTask = WriteLoopAsync(cancellationToken);
 
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!linked.IsCancellationRequested)
             {
-                var (header, body) = await FrameReader.ReadAsync(_stream, cancellationToken).ConfigureAwait(false);
+                var (header, body) = await FrameReader.ReadAsync(_stream, linked.Token).ConfigureAwait(false);
                 await DispatchAsync(header, body, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -67,7 +103,7 @@ internal sealed class Session
         }
         catch (OperationCanceledException)
         {
-            // 进程退出。
+            // 进程退出或本会话被要求关闭。
         }
         catch (ProtocolException ex)
         {
@@ -76,6 +112,14 @@ internal sealed class Session
         }
         finally
         {
+            // 断开即下线：先摘目录登记（只摘自己那一条），再通知需要知道的人。
+            // 顺序不能反——通知好友时对方查在线状态，此刻本会话必须已经不在表里。
+            if (UserId is { } userId)
+            {
+                _registry.Unregister(userId, this);
+                await SafeNotifyAsync(userId, online: false).ConfigureAwait(false);
+            }
+
             // 读循环结束时关闭写队列，让写任务把已入队的帧发完再退出。
             _outbound.Writer.TryComplete();
             try
@@ -100,9 +144,14 @@ internal sealed class Session
         return _outbound.Writer.WriteAsync(new OutboundFrame(header, body), cancellationToken);
     }
 
+    /// <inheritdoc/>
+    public void Dispose() => _close.Dispose();
+
     private async Task WriteLoopAsync(CancellationToken cancellationToken)
     {
-        await foreach (var frame in _outbound.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        // 不把取消令牌传给 ReadAllAsync：写队列的结束由 TryComplete 表达，
+        // 这样 Close() 之后 enqueue 完的帧仍能被写出。
+        await foreach (var frame in _outbound.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             await FrameWriter.WriteAsync(_stream, frame.Header, frame.Body, cancellationToken).ConfigureAwait(false);
         }
@@ -128,6 +177,17 @@ internal sealed class Session
             return;
         }
 
+        // 业务帧守卫（决策 D4）：LOGIN / REGISTER / PING 是唯一允许在未认证连接上出现的消息。
+        // 其余任何帧都要求「本连接已登录 + token 未过期」，否则回 1003 并断开。
+        //
+        // 为什么断开而不只是回错误：只要连接还活着，攻击者就能无限次重放试探，
+        // 而「未登录就发业务帧」在正常客户端里根本不可能发生。
+        if (message is not (Ping or Login or Register)
+            && !await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
         switch (message)
         {
             case Ping:
@@ -140,7 +200,7 @@ internal sealed class Session
                     _userStore, _tokenIssuer, login, UserId, cancellationToken).ConfigureAwait(false);
                 if (result is LoginOk ok)
                 {
-                    UserId = ok.UserId;
+                    await BindIdentityAsync(ok.UserId, ok.Token).ConfigureAwait(false);
                 }
 
                 await SendAsync(result, cancellationToken).ConfigureAwait(false);
@@ -155,9 +215,69 @@ internal sealed class Session
             }
 
             default:
-                // M0 只实现 PING；其余消息在 M1–M3 逐个接入处理器。
+                // 业务帧已通过鉴权守卫，但处理器还没接上（T2.2 起逐个接入）。
                 Console.WriteLine($"[peerline] 暂未处理的消息 {message.Type}（来自 {_remote}）");
                 break;
+        }
+    }
+
+    /// <summary>
+    /// 校验本连接的业务帧资格。不通过时回 1003 并关闭会话。
+    /// </summary>
+    private async ValueTask<bool> EnsureAuthenticatedAsync(CancellationToken cancellationToken)
+    {
+        if (UserId is { } userId && Token is { } token && _tokenIssuer.Validate(token))
+        {
+            return true;
+        }
+
+        // 未登录发业务帧 = 协议违规；token 过期 = 会话失效。两者对客户端是同一件事：
+        // 重新走一遍登录。日志只记地址，不记 token（AGENTS §11）。
+        Console.WriteLine($"[peerline] 拒绝未认证请求，断开 {_remote}（user={UserId ?? "未登录"}）");
+
+        await SendAsync(
+            new LoginErr(ErrorCodes.InvalidToken, "登录已失效，请重新登录"),
+            cancellationToken).ConfigureAwait(false);
+
+        // 关闭只停读循环，上面这条 1003 仍会被写循环发出去。
+        Close();
+        return false;
+    }
+
+    /// <summary>
+    /// 绑定登录身份：写本会话字段、登记在线目录、顶掉同账号的旧会话、广播上线。
+    /// </summary>
+    private async ValueTask BindIdentityAsync(string userId, string token)
+    {
+        UserId = userId;
+        Token = token;
+
+        var evicted = _registry.Register(userId, this);
+        if (evicted is not null)
+        {
+            // 决策 D5：新连接生效，旧连接让位。旧会话自己会在 finally 里摘登记，
+            // 而那时登记的已经是本会话（Unregister 会判等跳过），不会误删。
+            Console.WriteLine($"[peerline] 账号 {userId} 重复登录，断开旧会话 {evicted.Remote}");
+            evicted.Close();
+        }
+
+        await SafeNotifyAsync(userId, online: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 广播在线状态。**任何异常都在这里吞掉**：一个用户上线失败不该把他的会话弄挂，
+    /// 也不该让别人的推送失败冒泡成本连接的断开原因。
+    /// </summary>
+    private async ValueTask SafeNotifyAsync(string userId, bool online)
+    {
+        try
+        {
+            // 用 None 而非当前令牌：会话正在收尾，通知仍应尽力送达。
+            await _presence.NotifyAsync(userId, online, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[peerline] 在线状态广播失败（user={userId}，online={online}）：{ex.Message}");
         }
     }
 
