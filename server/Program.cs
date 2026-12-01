@@ -51,18 +51,22 @@ internal static class Program
         using var database = new Database();
         await ProbeMongoAsync(database);
 
+        // 好友关系与在线目录要被多处共享：会话处理好友请求、在线广播查好友表，
+        // 各建一份实例会让「谁是谁的好友」「谁在线」两处读到不同结果。
+        var userStore = new MongoUserStore(database.ServerDb);
+        var friendStore = new MongoFriendStore(database.ServerDb);
+        var registry = new SessionRegistry();
+
         await using var server = new TlsServer(
             address,
             port,
             certificate,
-            new MongoUserStore(database.ServerDb),
-            new MongoFriendStore(database.ServerDb),
+            userStore,
+            friendStore,
             new TokenIssuer(),
-            // 在线目录与状态广播是全进程单例：每个连接都往同一张表里登记，
-            // 否则「A 是否在线」会因为落在不同实例上而时真时假。
-            new SessionRegistry(),
-            // T2.5 换成按好友关系定向推送的实现；这里先装空实现，把调用点固定住。
-            NullPresenceNotifier.Instance);
+            registry,
+            // T2.5 起换成真实现：上/下线只通知好友，而不是空转。
+            new FriendPresenceNotifier(friendStore, registry));
         server.Start();
         Console.WriteLine($"[peerline] 监听 {address}:{server.Port}");
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");

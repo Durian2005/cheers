@@ -56,14 +56,20 @@ public sealed class SessionGuardTests
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
         Assert.IsType<LoginOk>(MessageCodec.Decode(loginHeader.Type, loginBody));
 
-        // 业务帧（好友列表请求，T2.2 才有处理器）。紧接着发 PING：
-        // 若守卫误判，读到的会是 LoginErr 或直接流结束，而不是 PONG。
+        // 业务帧（好友列表请求）。它必须被真正处理并返回 FRIEND_LIST——
+        // 若守卫误判，这里读到的会是 LoginErr 或直接流结束。
         await TlsTestClient.SendAsync(ssl, new FriendListReq(), harness.Token);
+
+        var (listHeader, listBody) = await FrameReader.ReadAsync(ssl, harness.Token);
+        Assert.Equal(MessageType.FriendList, listHeader.Type);
+        Assert.IsType<FriendList>(MessageCodec.Decode(listHeader.Type, listBody));
+
+        // 处理完业务帧连接必须还在：紧接的 PING 仍能拿到 PONG。
         await TlsTestClient.SendAsync(ssl, new Ping(), harness.Token);
 
-        var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
-        Assert.Equal(MessageType.Pong, header.Type);
-        Assert.IsType<Pong>(MessageCodec.Decode(header.Type, body));
+        var (pongHeader, pongBody) = await FrameReader.ReadAsync(ssl, harness.Token);
+        Assert.Equal(MessageType.Pong, pongHeader.Type);
+        Assert.IsType<Pong>(MessageCodec.Decode(pongHeader.Type, pongBody));
     }
 
     /// <summary>决策 D5：同账号在新连接上登录，旧连接让位，新连接可用。</summary>

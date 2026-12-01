@@ -268,6 +268,22 @@ internal sealed class Session : IDisposable
                 break;
             }
 
+            case FriendListReq:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var result = await FriendListHandler
+                    .HandleAsync(_friendStore, _userStore, viewerId, _registry.IsOnline, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
             case FriendAccept accept:
             {
                 var viewerId = UserId;

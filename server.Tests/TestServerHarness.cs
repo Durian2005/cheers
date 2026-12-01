@@ -50,6 +50,11 @@ internal sealed class TestServerHarness : IAsyncDisposable
     public CancellationToken Token => _cts.Token;
 
     /// <summary>起一个服务端。除 <paramref name="store"/> 外都可缺省。</summary>
+    /// <remarks>
+    /// 在线广播缺省用真实现（<see cref="FriendPresenceNotifier"/>）：T2.5 之后所有涉及
+    /// 好友关系的用例都依赖「上线通知好友」这个行为，默认 Null 的话每个用例都得显式传一遍，
+    /// 而漏传的那一个只会安静地收不到推送——正是最难受的那种假绿。
+    /// </remarks>
     public static Task<TestServerHarness> StartAsync(
         IUserStore store,
         IFriendStore? friends = null,
@@ -60,16 +65,17 @@ internal sealed class TestServerHarness : IAsyncDisposable
         var directory = TlsTestClient.NewTempDirectory();
         var identity = Identity.LoadOrCreate(directory);
         var effectiveRegistry = registry ?? new SessionRegistry();
+        var effectiveFriends = friends ?? new FakeFriendStore();
 
         var server = new TlsServer(
             IPAddress.Loopback,
             0,
             identity.LoadCertificateWithPrivateKey(),
             store,
-            friends ?? new FakeFriendStore(),
+            effectiveFriends,
             issuer ?? new TokenIssuer(),
             effectiveRegistry,
-            presence ?? NullPresenceNotifier.Instance);
+            presence ?? new FriendPresenceNotifier(effectiveFriends, effectiveRegistry));
         server.Start();
 
         var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));

@@ -131,6 +131,15 @@ internal interface IFriendStore
         string toUserId,
         DateTime at,
         CancellationToken cancellationToken = default);
+
+    /// <summary>取某人的全部好友 id。用于好友列表与在线状态广播。</summary>
+    /// <remarks>
+    /// 只返回 id：在线广播不需要昵称，列表页的昵称由处理器批量补。
+    /// 一次索引查询拿完，不在这里做任何 join。
+    /// </remarks>
+    Task<IReadOnlyList<string>> ListFriendIdsAsync(
+        string userId,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>同一对用户已有待处理申请。并发插入时由唯一索引兜底抛出。</summary>
@@ -321,5 +330,20 @@ internal sealed class MongoFriendStore(IMongoDatabase database) : IFriendStore
             .ConfigureAwait(false);
 
         return result.ModifiedCount > 0;
+    }
+
+    public async Task<IReadOnlyList<string>> ListFriendIdsAsync(
+        string userId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+
+        var filter = Builders<FriendshipRecord>.Filter.Eq(f => f.UserId, userId);
+
+        return await _friendships
+            .Find(filter)
+            .Project(f => f.FriendId)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
     }
 }

@@ -208,6 +208,21 @@ internal sealed class FakeFriendStore : IFriendStore
         }
     }
 
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<string>> ListFriendIdsAsync(
+        string userId,
+        CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            IReadOnlyList<string> ids = _friends.TryGetValue(userId, out var set)
+                ? set.ToArray()
+                : [];
+
+            return Task.FromResult(ids);
+        }
+    }
+
     private FriendRequestRecord? FindPendingRequest(string from, string to)
         => _requests.LastOrDefault(r =>
             string.Equals(r.FromUserId, from, StringComparison.Ordinal)
