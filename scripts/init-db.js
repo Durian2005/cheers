@@ -91,8 +91,26 @@ const INDEXES = [
   [client, 'file_cache', { ownerId: 1, fileId: 1 }, { unique: true }],
 ];
 
+/**
+ * 集合不存在时先建。
+ *
+ * `getIndexes()` 对不存在的集合会抛 `NamespaceNotFound`（"ns does not exist"），
+ * 于是这个脚本在**全新机器/空库**上会挂在第一条索引上——而"首次部署"正是它
+ * 最主要的用途。之前没暴露出来，只因为开发机上的集合早就存在了。
+ *
+ * `createCollection` 对已存在的集合抛 code 48（NamespaceExists），这是正常情况。
+ */
+function ensureCollection(database, name) {
+  try {
+    database.createCollection(name);
+  } catch (err) {
+    if (err.code !== 48) throw err;
+  }
+}
+
 function ensureIndexes() {
   for (const [database, collection, keys, options] of INDEXES) {
+    ensureCollection(database, collection);
     const coll = database.getCollection(collection);
     const wanted = JSON.stringify(keys);
 
