@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 
 // io::Error 的便捷构造留在需要它的测试里就地写。
+
+/// 临时目录序号。**必须**有：不同测试是并行跑的，仅靠时间戳取名会撞。
+///
+/// Windows 上 `SystemTime` 的实际分辨率约 15ms（`GetSystemTimeAsFileTime`），
+/// 多个测试在同一 tick 内取到相同纳秒值，于是共用同一个目录——随后其中一个先跑完
+/// 触发 `Drop` 删除，另一个正在用的证书文件就报 `拒绝访问 (os error 5)`。
+/// 症状是"某条用例偶发失败"，而失败信息指向身份生成，与真正的起因（目录撞名）无关。
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 测试专用临时目录，Drop 时整体删除。
 pub struct TempDir(pub PathBuf);
@@ -23,8 +32,10 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .expect("系统时间早于 1970")
             .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+
         let path = std::env::temp_dir().join(format!(
-            "peerline-ctrl-{tag}-{}-{nanos}",
+            "peerline-ctrl-{tag}-{}-{nanos}-{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("创建临时目录失败");
