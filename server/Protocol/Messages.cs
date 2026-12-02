@@ -360,7 +360,7 @@ public sealed record Pong : IMessage
 /// </summary>
 /// <remarks>
 /// 它只是「声明」。被动方必须拿这里的 <paramref name="UserId"/> 与 TLS 证书指纹反查出的身份比对，
-/// 否则任何人都能自称是别人（<c>docs/protocol.md</c> §7 待决项）。
+/// 否则任何人都能自称是别人（<c>docs/protocol.md</c> §7.2）。
 /// </remarks>
 public sealed record Hello(
     [property: JsonPropertyName("userId")] string UserId,

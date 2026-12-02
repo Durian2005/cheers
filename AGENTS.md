@@ -44,7 +44,7 @@ Windows 桌面端点对点 IM：登录、加好友、多会话聊天、基本配
 |---|---|---|
 | 语言 | Rust（Tauri 内核） | **C# / .NET 9** |
 | 运行模型 | `tokio`，每好友一条 `TcpStream` | 每连接一个 `Task`，`TcpListener` |
-| TLS | `rustls` + 自定义 pinning verifier | `SslStream` + `RemoteCertificateValidationCallback` |
+| TLS | `rustls` + 自定义 pinning verifier（P2P 时兼作 mTLS 服务端，取对端证书指纹） | `SslStream` + `RemoteCertificateValidationCallback` |
 | 数据库 | MongoDB 8.x（`mongodb` crate） | MongoDB 8.x（`MongoDB.Driver`） |
 | 序列化 | `serde` + `serde_json` | `System.Text.Json` |
 
@@ -189,7 +189,12 @@ WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9334 \
 - 帧：`body_len` 上限 8 MiB，超限直接断；JSON 解析失败不 panic。
 - 文件：64 KiB 分块 + 全量 SHA-256，失败回 `FILE_ERROR` 并清理半截文件。
 - 越权：服务端校验 `token` 归属，禁止用他人 `userId` 查端点。
-- **传输加密**：控制通道与 P2P 全链路 TLS；证书自签，服务端指纹由客户端首次记录并比对，P2P 指纹随端点下发；校验失败立即断开，**禁止降级明文**；私钥只存本机。
+- **传输加密**：控制通道与 P2P 全链路 TLS；证书自签，服务端指纹由客户端首次记录并比对；
+  **P2P 是双向认证**——发起方比对 `PEER_ENDPOINT` 下发的对端指纹，被动方要求客户端证书（mTLS）、
+  取对端指纹后经控制通道 `PEER_IDENTIFY_REQ(50)`/`PEER_IDENTIFY(51)` 反查归属，
+  与 `HELLO.userId` 不一致即 `BYE`（`protocol.md` §7.1–7.3，决策见 ADR-012）。
+  校验失败立即断开，**禁止降级明文**；私钥只存本机。
+  ⚠️ 被动方的证书回调**接受任意自签证书**是登记在案的决定，不是漏洞，别"修"它。
 - **不做** 自建 CA / 证书轮换与吊销 / UDP 打洞。
 
 ## 12. 已知坑
