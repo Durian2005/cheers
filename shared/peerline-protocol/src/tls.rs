@@ -116,6 +116,22 @@ pub fn peer_fingerprint(certs: Option<&[CertificateDer<'_>]>) -> Option<String> 
     Some(certificate_fingerprint(end_entity.as_ref()))
 }
 
+/// 判断握手错误是否来自「我们的 pinning 校验器拒绝了证书」。
+///
+/// `tokio-rustls` 会把 rustls 的错误包进 `io::Error`，要拆一层才看得到原始原因。
+/// 控制通道（[`build_client_config`]）与 P2P 发起方（[`build_client_config_mtls`]）
+/// 都要做同样的判断，所以只写一份——两处各写一遍，迟早有一处漏掉
+/// `ApplicationVerificationFailure` 而把"有人在中间"报成"网络错误"。
+pub fn is_pinning_rejection(err: &std::io::Error) -> bool {
+    matches!(
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<Error>()),
+        Some(Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure
+        ))
+    )
+}
+
 /// 构建 P2P **被动方**（TLS 服务端角色）的配置：强制要求客户端证书，但不验证书链。
 ///
 /// # 为什么"接受任意证书"不是漏洞

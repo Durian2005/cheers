@@ -33,10 +33,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
-use peerline_protocol::msg::{ControlMsg, Empty, Endpoint, FriendItem, PeerIdentifyReq};
+use peerline_protocol::msg::{ControlMsg, Empty, Endpoint, FriendItem, PeerIdentifyReq, PeerQuery};
 
 use super::ctrl::{establish_tls, CtrlError};
-use super::p2p::{PeerResolver, ResolveError, ResolveResult};
+use super::p2p::{PeerDirectory, PeerEndpointInfo, PeerResolver, ResolveError, ResolveResult};
 use crate::trust::TrustStore;
 
 /// 断线后的重连间隔（FR-C3：服务端恢复后 ≤10s 恢复在线，固定 3s + 建连耗时足够）。
@@ -149,6 +149,10 @@ pub enum Expect {
     ///
     /// P2P 被动方的闸门用它反查对端指纹归属（协议 §7.2）。
     Identify,
+    /// 发出 [`ControlMsg::PeerQuery`]，等 `PeerEndpoint`。
+    ///
+    /// P2P 发起方用它拿对端 ip / port / 指纹（协议 §7.1）。
+    PeerQuery,
 }
 
 impl Expect {
@@ -162,6 +166,7 @@ impl Expect {
                 | (Expect::Reject, ControlMsg::FriendRejectResult(_))
                 | (Expect::List, ControlMsg::FriendListResp(_))
                 | (Expect::Identify, ControlMsg::PeerIdentify(_))
+                | (Expect::PeerQuery, ControlMsg::PeerEndpoint(_))
         )
     }
 }
@@ -356,6 +361,64 @@ impl PeerResolver for CtrlResolver {
             match session.request(request, Expect::Identify).await {
                 Ok(ControlMsg::PeerIdentify(result)) => Ok(result.user_id),
                 // 配对规则保证不会走到这里；真走到了说明 Expect 表写错，按不可用处理。
+                Ok(_) => Err(ResolveError::Unavailable),
+                Err(_) => Err(ResolveError::Unavailable),
+            }
+        })
+    }
+}
+
+/// 把控制通道包装成发起方需要的端点查询器（`PEER_QUERY(16)` → `PEER_ENDPOINT(17)`）。
+///
+/// 与 [`CtrlResolver`] 共享同一个会话槽位、同样的"不跨 await 持锁"纪律，
+/// 但方向相反：一个回答"连我的是谁"，一个回答"我要连的人在哪个地址"。
+pub struct CtrlDirectory {
+    session: Arc<Mutex<Option<CtrlSession>>>,
+}
+
+impl CtrlDirectory {
+    /// 用共享槽位构造。槽位与 `AppState.session` 是同一个。
+    pub fn new(session: Arc<Mutex<Option<CtrlSession>>>) -> Self {
+        Self { session }
+    }
+}
+
+impl PeerDirectory for CtrlDirectory {
+    fn endpoint<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PeerEndpointInfo>, ResolveError>> + Send + 'a>>
+    {
+        let session = self.session.lock().ok().and_then(|slot| slot.clone());
+        let user_id = user_id.to_owned();
+
+        Box::pin(async move {
+            let Some(session) = session else {
+                return Err(ResolveError::Unavailable);
+            };
+
+            let request = ControlMsg::PeerQuery(PeerQuery { user_id });
+
+            match session.request(request, Expect::PeerQuery).await {
+                Ok(ControlMsg::PeerEndpoint(endpoint)) => {
+                    if !endpoint.online {
+                        // 不在线、未上报端点、不是好友——服务端按协议对三者同构作答。
+                        return Ok(None);
+                    }
+
+                    // 在线却缺字段：服务端不该发这种包。当作端点不可用，
+                    // 让调用方走"重查一次"的路径，而不是拿一个空地址去连。
+                    let (Some(fingerprint), true) = (endpoint.cert_fingerprint, endpoint.port != 0)
+                    else {
+                        return Ok(None);
+                    };
+
+                    Ok(Some(PeerEndpointInfo {
+                        ip: endpoint.ip,
+                        port: endpoint.port,
+                        fingerprint,
+                    }))
+                }
                 Ok(_) => Err(ResolveError::Unavailable),
                 Err(_) => Err(ResolveError::Unavailable),
             }

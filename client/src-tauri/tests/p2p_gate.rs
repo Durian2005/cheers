@@ -18,14 +18,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::TempDir;
-use peerline_client_lib::net::p2p::{reason, P2pEvent, P2pListener, PeerResolver, ResolveResult};
+use peerline_client_lib::net::p2p::{
+    reason, P2pEvent, P2pListener, PeerResolver, ResolveResult, Role, SelfProfile,
+};
 use peerline_protocol::frame::read_frame;
 use peerline_protocol::identity::Identity;
 use peerline_protocol::msg::{Bye, Hello, P2pMsg, Text};
 use peerline_protocol::tls::{build_client_config, build_client_config_mtls};
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, RwLock};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -67,10 +69,31 @@ struct Passive {
 
 impl Passive {
     async fn start(answer: ResolveResult, delay: Option<Duration>) -> Self {
+        Self::start_with(
+            answer,
+            delay,
+            Some(SelfProfile {
+                user_id: "passive_user".to_owned(),
+                nickname: "被动方".to_owned(),
+            }),
+        )
+        .await
+    }
+
+    /// 起一个"还没登录"的被动方：身份槽位为空，闸门应拒新连接。
+    async fn start_unprofiled(answer: ResolveResult) -> Self {
+        Self::start_with(answer, None, None).await
+    }
+
+    async fn start_with(
+        answer: ResolveResult,
+        delay: Option<Duration>,
+        profile: Option<SelfProfile>,
+    ) -> Self {
         let dir = TempDir::new("p2p-gate");
         let identity = Identity::load_or_create(dir.path()).expect("生成本机身份失败");
 
-        let listener = P2pListener::bind(identity)
+        let listener = P2pListener::bind(identity, Arc::new(RwLock::new(profile)))
             .await
             .expect("绑定 P2P 端口失败");
         let port = listener.port();
@@ -174,6 +197,19 @@ async fn expect_bye(stream: &mut TlsStream<TcpStream>) -> String {
     }
 }
 
+/// 读一帧并断言是 `HELLO`（对端闸门放行前回发的）。
+async fn expect_hello(stream: &mut TlsStream<TcpStream>) -> Hello {
+    let (header, body) = timeout(Duration::from_secs(5), read_frame(stream))
+        .await
+        .expect("等对端 HELLO 超时")
+        .expect("读对端 HELLO 失败");
+
+    match P2pMsg::decode(header.ty, &body).expect("解码失败") {
+        Some(P2pMsg::Hello(hello)) => hello,
+        other => panic!("期望 HELLO，实际收到 {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn 合法对端_反查命中_放行并能收发() {
     let mut passive = Passive::start(Ok(Some("alice".to_owned())), None).await;
@@ -184,11 +220,17 @@ async fn 合法对端_反查命中_放行并能收发() {
     let mut stream = passive.connect(&peer_identity).await;
     send(&mut stream, &hello("alice")).await;
 
+    // 对端先回自己的 HELLO：这既是协议 §7.2 的"双方各发一个"，
+    // 也是发起方判断"对端真的放行了"的唯一依据（被拒时收到的是 BYE）。
+    let echo = expect_hello(&mut stream).await;
+    assert_eq!(echo.user_id, "passive_user");
+
     // 放行：会话从事件通道交出来，身份取自反查结果而非 HELLO 自称。
     let P2pEvent::Ready(mut session) = passive.next_event().await else {
         panic!("期望 Ready 事件");
     };
     assert_eq!(session.user_id(), "alice");
+    assert_eq!(session.role(), Role::Acceptor);
 
     // 放行之后才允许业务帧：这里发一条 TEXT，应当原样到达对端。
     session
@@ -211,6 +253,22 @@ async fn 合法对端_反查命中_放行并能收发() {
         Some(P2pMsg::Text(text)) => assert_eq!(text.content, "在吗"),
         other => panic!("期望 TEXT，实际收到 {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn 本机未登录_拒新连接() {
+    // 监听器在登录前就起了（端口要上报），但身份槽位还空着：
+    // 这时无法回发 HELLO，必须拒——放进来只会让对端等到超时。
+    // 这条用例只读事件通道以外的状态，不需要 `mut`。
+    let passive = Passive::start_unprofiled(Ok(Some("alice".to_owned()))).await;
+
+    let dir = TempDir::new("p2p-noprofile");
+    let peer_identity = Identity::load_or_create(dir.path()).expect("生成对端身份失败");
+
+    let mut stream = passive.connect(&peer_identity).await;
+    send(&mut stream, &hello("alice")).await;
+
+    assert_eq!(expect_bye(&mut stream).await, reason::LOCAL_NOT_READY);
 }
 
 #[tokio::test]

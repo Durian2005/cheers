@@ -28,6 +28,7 @@ pub fn run() {
             commands::friend_accept,
             commands::friend_reject,
             commands::friend_list,
+            commands::p2p_ensure_session,
             auth::auth_register,
             auth::auth_login,
             auth::auth_logout,

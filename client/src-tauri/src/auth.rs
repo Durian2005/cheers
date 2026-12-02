@@ -340,7 +340,7 @@ pub async fn auth_login(
     );
 
     // 事件转发只在这里接触 AppHandle：会话核心不依赖 Tauri，测试才能不起窗口。
-    crate::events::spawn_forwarder(app, event_rx);
+    crate::events::spawn_forwarder(app, event_rx, Arc::clone(&state.profile));
 
     // 同一时刻只保留一个会话：重复登录 = 顶替旧会话。
     let mut slot = state.session.lock().expect("会话槽位锁中毒");
@@ -362,6 +362,10 @@ pub async fn auth_login(
 /// 内存凭据随会话任务终止一并消失；不删 session.json——记住用户名在登出后仍然有效。
 #[tauri::command]
 pub async fn auth_logout(state: tauri::State<'_, crate::commands::AppState>) -> Result<(), String> {
+    // 先清 P2P 身份：登出后不该再用旧账号的身份接别人的连接。
+    // 会话句柄也一并收回，闸门反查随之返回"不可用"，新连接一律被拒（协议 §7.3）。
+    *state.profile.write().await = None;
+
     let mut slot = state.session.lock().expect("会话槽位锁中毒");
     if let Some(session) = slot.take() {
         session.logout();
@@ -400,7 +404,7 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
         }
     };
 
-    let listener = match P2pListener::bind(identity).await {
+    let listener = match P2pListener::bind(identity, Arc::clone(&state.profile)).await {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!("[peerline] P2P 监听器启动失败：{err}");
@@ -420,18 +424,24 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
         shutdown_rx,
     ));
 
-    // 眼下还没有界面消费这些事件（T3.8 才接线），但连接必须被**持有**：
-    // 直接丢掉 `P2pSession` 会让刚通过认证的连接立刻断开，日志看起来像"认证后又掉线"。
-    // T3.5 会在这里接文本收发。
+    // 被动方接到的连接与主动发起的连接进同一个池子（T3.5 在上面收发文本）。
+    // 去重判定发生在两端各自的握手路径上，这里只负责"新的替换旧的"——
+    // 旧的在这里被 drop，TCP 随之关闭，不会留下两条都通但只有一条被使用的局面。
+    let pool = Arc::clone(&state.p2p_sessions);
     tokio::spawn(async move {
         while let Some(event) = events_rx.recv().await {
             match event {
-                P2pEvent::Ready(mut session) => {
-                    tokio::spawn(async move {
-                        // 读到对方关闭或出错为止。业务帧暂不处理。
-                        while session.recv().await.is_ok() {}
-                        eprintln!("[peerline] P2P 连接结束：user={}", session.user_id());
-                    });
+                P2pEvent::Ready(session) => {
+                    let peer_id = session.user_id().to_owned();
+                    let role = session.role();
+
+                    // 拿锁只做插入，不在锁内 await 任何 IO。
+                    let replaced = pool.lock().await.insert(peer_id.clone(), *session);
+                    if replaced.is_some() {
+                        eprintln!("[peerline] P2P 连接被新连接替换：user={peer_id}");
+                    }
+
+                    eprintln!("[peerline] P2P 已就绪：user={peer_id} role={role:?}");
                 }
                 P2pEvent::Rejected {
                     reason, peer_addr, ..

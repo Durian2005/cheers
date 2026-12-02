@@ -16,14 +16,26 @@
 //! | `friend:added` | `{ friend: { userId, nickname, avatar?, signature?, online } }` | 好友关系建立（双方各一条） |
 //! | `friend:presence` | `{ userId, online }` | 好友上/下线 |
 
+use std::sync::Arc;
+
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::RwLock;
 
 use crate::net::ctrl_session::{ConnState, SessionEvent};
+use crate::net::p2p::SelfProfile;
 
 /// 启动转发任务。会话任务结束（channel 关闭）后转发任务自然退出。
-pub fn spawn_forwarder(app: AppHandle, mut rx: UnboundedReceiver<SessionEvent>) {
+///
+/// `profile` 是 P2P 闸门要用的本机身份槽位：登录成功时写入，登出时清空。
+/// 放在这里是因为它是"登录结果"的唯一出口——会话核心不认识 AppState，
+/// 而再引一条 channel 只为传 userId 属于自找复杂。
+pub fn spawn_forwarder(
+    app: AppHandle,
+    mut rx: UnboundedReceiver<SessionEvent>,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
+) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             let result = match &event {
@@ -35,15 +47,24 @@ pub fn spawn_forwarder(app: AppHandle, mut rx: UnboundedReceiver<SessionEvent>) 
                     user_id,
                     nickname,
                     avatar,
-                } => app.emit(
-                    "auth:login_result",
-                    json!({
-                        "ok": true,
-                        "userId": user_id,
-                        "nickname": nickname,
-                        "avatar": avatar,
-                    }),
-                ),
+                } => {
+                    // 先写身份再发事件：前端收到 `auth:login_result` 后可能立刻发起
+                    // P2P 连接（比如打开上次的会话），此刻闸门必须已经能声明身份。
+                    *profile.write().await = Some(SelfProfile {
+                        user_id: user_id.clone(),
+                        nickname: nickname.clone(),
+                    });
+
+                    app.emit(
+                        "auth:login_result",
+                        json!({
+                            "ok": true,
+                            "userId": user_id,
+                            "nickname": nickname,
+                            "avatar": avatar,
+                        }),
+                    )
+                }
 
                 SessionEvent::LoginRejected { code, message } => app.emit(
                     "auth:login_result",

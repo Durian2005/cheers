@@ -192,20 +192,8 @@ pub async fn establish_tls(
 /// `tokio-rustls` 会把手握错误包成 `io::Error`，要拆一层才能看到 rustls 的原始原因：
 /// 只有"我们的 pinning 校验器拒绝了证书"这一种要单独报出来，其余仍算通用握手失败。
 fn classify_handshake_error(err: &io::Error) -> CtrlError {
-    if is_pinning_rejection(err) {
+    if peerline_protocol::tls::is_pinning_rejection(err) {
         return CtrlError::FingerprintMismatch;
     }
     CtrlError::Handshake(err.to_string())
-}
-
-fn is_pinning_rejection(err: &io::Error) -> bool {
-    use rustls::{CertificateError, Error};
-
-    matches!(
-        err.get_ref()
-            .and_then(|inner| inner.downcast_ref::<Error>()),
-        Some(Error::InvalidCertificate(
-            CertificateError::ApplicationVerificationFailure
-        ))
-    )
 }

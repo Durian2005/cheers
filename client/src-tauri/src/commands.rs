@@ -3,19 +3,22 @@
 //! 一条纪律：命令只做「参数校验 → 调下层 → 转成前端友好结构」，
 //! 不放业务逻辑。这样 `net` / `trust` 都能被单测直接调用，不必起一个窗口。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::State;
 
+use peerline_protocol::identity::Identity;
 use peerline_protocol::msg::{
     ControlMsg, Empty, FriendAccept, FriendAdd, FriendItem, FriendReject, FriendSearch,
     PendingItem, SearchItem,
 };
 
 use crate::net::ctrl;
-use crate::net::ctrl_session::{CtrlSession, Expect, RequestError};
+use crate::net::ctrl_session::{CtrlDirectory, CtrlSession, Expect, RequestError};
+use crate::net::p2p::{connect_peer, ConnectError, P2pSession, SelfProfile};
 use crate::trust::TrustStore;
 
 /// 本机 P2P 监听器的句柄。
@@ -48,6 +51,14 @@ pub struct AppState {
     /// P2P 监听器。用 `tokio::sync::Mutex`：启动过程里有 `bind().await`，
     /// 持锁跨 await 才能避免并发登录各起一个监听器。
     pub(crate) p2p: tokio::sync::Mutex<Option<P2pHandle>>,
+    /// 本机在 P2P 握手中要声明的身份。登录成功后由事件转发任务写入——
+    /// 监听器先起、身份后填，未填时闸门拒新连接（`local_not_ready`）。
+    pub(crate) profile: Arc<tokio::sync::RwLock<Option<SelfProfile>>>,
+    /// 已建立的 P2P 连接，每个好友最多一条。
+    ///
+    /// 主动连上的、对端连进来的都进这里，T3.5 在这上面收发文本。
+    /// 用 `tokio::sync::Mutex`：T3.5 的读循环要在 `.await` 期间持锁取帧。
+    pub(crate) p2p_sessions: Arc<tokio::sync::Mutex<HashMap<String, P2pSession>>>,
 }
 
 impl AppState {
@@ -58,6 +69,8 @@ impl AppState {
             lock: tokio::sync::Mutex::new(()),
             session: Arc::new(Mutex::new(None)),
             p2p: tokio::sync::Mutex::new(None),
+            profile: Arc::new(tokio::sync::RwLock::new(None)),
+            p2p_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -370,5 +383,127 @@ pub async fn friend_list(state: State<'_, AppState>) -> Result<FriendListReply, 
             items: Vec::new(),
         }),
         Err(err) => Err(request_error_message(err)),
+    }
+}
+
+/// 建立到指定好友的 P2P 连接（T3.4）。
+///
+/// 返回 `ok: true` 表示连接已进池、可以发消息；`role` 说明这条是本端发起还是接下的。
+/// 各失败码对应界面上一句不同的话——把"对方不在线"和"指纹不符"都说成"发送失败"，
+/// 就等于把安全事件藏进网络噪音里（architecture §6）。
+#[tauri::command]
+pub async fn p2p_ensure_session(
+    state: State<'_, AppState>,
+    friend_id: String,
+) -> Result<P2pReply, String> {
+    let friend_id = friend_id.trim().to_owned();
+    if friend_id.is_empty() {
+        return Ok(P2pReply::failure("invalid_target", "目标用户不能为空"));
+    }
+
+    // 已经有一条活的就复用：重复发起只会多一次握手，而且旧连接还没关。
+    // T3.5 真正收发时要在这里判断连接是否还有效，当前按"池里有就算可用"。
+    {
+        let pool = state.p2p_sessions.lock().await;
+        if let Some(session) = pool.get(&friend_id) {
+            return Ok(P2pReply::ready(session.role()));
+        }
+    }
+
+    let Some(local) = state.profile.read().await.clone() else {
+        return Ok(P2pReply::failure("not_logged_in", "尚未登录，无法建立直连"));
+    };
+
+    let identity = match Identity::load_or_create(Identity::default_client_dir()) {
+        Ok(identity) => identity,
+        Err(err) => return Ok(P2pReply::failure("identity_unavailable", err.to_string())),
+    };
+
+    let directory = CtrlDirectory::new(Arc::clone(&state.session));
+
+    match connect_peer(&directory, &identity, &local, &friend_id).await {
+        Ok(Some(session)) => {
+            let role = session.role();
+            // 替换旧连接：旧的在这里被 drop，TCP 随之关闭。
+            state.p2p_sessions.lock().await.insert(friend_id, session);
+            Ok(P2pReply::ready(role))
+        }
+
+        // 判负的那条已经主动关闭，对端发起的那条会正常到达。这不是错误，
+        // 但也不能说"已连接"——如实告诉调用方"这条被去重了"。
+        Ok(None) => Ok(P2pReply::failure(
+            "duplicate_connection",
+            "与对端同时发起了连接，已释放冗余的那条",
+        )),
+
+        Err(err) => Ok(P2pReply::from_error(err)),
+    }
+}
+
+/// P2P 建连结果。前端按 `code` 选文案，不解析 `message`。
+#[derive(Debug, Clone, Serialize)]
+pub struct P2pReply {
+    /// 连接是否可用。
+    pub ok: bool,
+
+    /// 稳定错误码；成功时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// 面向用户的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+
+    /// `initiator` / `acceptor`：这条连接是谁发起的。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<&'static str>,
+}
+
+impl P2pReply {
+    fn ready(role: crate::net::p2p::Role) -> Self {
+        Self {
+            ok: true,
+            code: None,
+            message: None,
+            role: Some(if role.is_initiator() {
+                "initiator"
+            } else {
+                "acceptor"
+            }),
+        }
+    }
+
+    fn failure(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code),
+            message: Some(message.into()),
+            role: None,
+        }
+    }
+
+    /// 把建连错误翻译成前端码。分类的意义在于"用户下一步该做什么"不同。
+    fn from_error(err: ConnectError) -> Self {
+        match err {
+            ConnectError::Offline => Self::failure("offline", "对方不在线，无法建立直连"),
+            ConnectError::DirectoryUnavailable => {
+                Self::failure("directory_unavailable", "控制通道不可用，请稍后重试")
+            }
+            ConnectError::FingerprintMismatch => Self::failure(
+                "tls_fingerprint_mismatch",
+                "对端证书与服务端目录不一致，已断开（可能是对方换了证书）",
+            ),
+            ConnectError::IdentityMismatch { expected, actual } => Self::failure(
+                "identity_mismatch",
+                format!("对端自称 {actual}，与目标 {expected} 不符"),
+            ),
+            ConnectError::Rejected(reason) => {
+                Self::failure("rejected", format!("对端拒绝连接：{reason}"))
+            }
+            ConnectError::NotReady => Self::failure("not_logged_in", "尚未登录，无法建立直连"),
+            ConnectError::Timeout(step, _) => Self::failure("timeout", format!("{step}超时")),
+            ConnectError::Io(err) => Self::failure("network", format!("网络错误：{err}")),
+            ConnectError::Protocol(err) => Self::failure("protocol", format!("协议错误：{err}")),
+        }
     }
 }

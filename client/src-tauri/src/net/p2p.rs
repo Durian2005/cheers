@@ -33,14 +33,17 @@ use std::time::Duration;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
-use peerline_protocol::msg::{Bye, P2pMsg};
-use peerline_protocol::tls::{build_server_config_mtls, peer_fingerprint, TlsError};
-use tokio::io::AsyncWrite;
+use peerline_protocol::msg::{Bye, Hello, P2pMsg};
+use peerline_protocol::tls::{
+    build_client_config_mtls, build_server_config_mtls, peer_fingerprint, TlsError,
+};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, RwLock};
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// 反查超时（协议 §7.2）。超时即 `identity_timeout` 并断开，不做"先收下再补校验"。
 pub const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -51,6 +54,16 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 读完后 `HELLO` 的时间上限。给 10 秒：发起方此刻可能正在等控制通道响应，
 /// 卡太紧会把慢机器误判成攻击。
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 发起方的 TCP 建连超时。与一次性探测（`ctrl`）同值：同机与局域网都在毫秒级。
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 发起方等对端回发 `HELLO` 的上限。
+///
+/// 对端此刻要做一次指纹反查（最多 2 秒）才放行，给 10 秒是留足排队与慢机器余量。
+/// 超时与"被拒"必须能分开：被拒会收到 `BYE`，超时什么也收不到——这两件事
+/// 在界面上是两句话。
+pub const HELLO_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `HELLO` 的 type 编号（协议 §4）。
 ///
@@ -71,6 +84,56 @@ pub mod reason {
     pub const HELLO_REQUIRED: &str = "hello_required";
     /// 帧格式非法 / 对端未出示证书。
     pub const PROTOCOL_VIOLATION: &str = "protocol_violation";
+    /// 本机还没登录，无法声明身份——先拒，比放进来再发现没身份干净。
+    pub const LOCAL_NOT_READY: &str = "local_not_ready";
+    /// 双端同时发起时的冗余连接（D2）。判负方发这个 reason 后关闭。
+    pub const DUPLICATE_CONNECTION: &str = "duplicate_connection";
+}
+
+/// 本机在 P2P 握手中要声明出去的身份。
+///
+/// 登录成功才有：`userId` 来自服务端签发，昵称由用户填。所以监听器先起、身份后填，
+/// 用 [`tokio::sync::RwLock`] 槽位共享——未登录时 `None`，闸门直接拒。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfProfile {
+    /// 本机 userId。
+    pub user_id: String,
+    /// 本机昵称。
+    pub nickname: String,
+}
+
+/// 连接角色。双连去重（D2）的判定依赖它，两端必须对称。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// 我主动连出去的那条。
+    Initiator,
+    /// 对端连进来、我接下的那条。
+    Acceptor,
+}
+
+impl Role {
+    /// 是否为本端主动发起。
+    pub fn is_initiator(self) -> bool {
+        matches!(self, Self::Initiator)
+    }
+}
+
+/// 双连去重的判定：这条连接该不该留下。
+///
+/// 两端会各自对**同一条连接**调用一次，必须得到相同结论，否则会互删成 0 条
+/// 或者各留一条造成重复。规则取 `userId` 字典序：
+///
+/// ```text
+/// keep = (local_id < peer_id) == role.is_initiator()
+/// ```
+///
+/// 验算（A < B，两条连接里只有 A 发起的那条该活）：
+/// - A 发起的那条：A 侧 `true == true`、B 侧 `false == false` → 两端都留；
+/// - B 发起的那条：A 侧 `true == false`、B 侧 `false == true` → 两端都丢。
+///
+/// [`dedupe_is_symmetric`] 用例对每一组 id 与角色都验了一遍这个对称性。
+pub fn should_keep(local_id: &str, peer_id: &str, role: Role) -> bool {
+    (local_id < peer_id) == role.is_initiator()
 }
 
 /// 反查失败的原因。只有"控制通道不可用"一种：查不到归属不算错误，那是 `Ok(None)`。
@@ -95,6 +158,71 @@ pub trait PeerResolver: Send + Sync + 'static {
         &'a self,
         fingerprint: &'a str,
     ) -> Pin<Box<dyn Future<Output = ResolveResult> + Send + 'a>>;
+}
+
+/// 对端端点，等价于 `PEER_ENDPOINT(17)` 的在线分支。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEndpointInfo {
+    /// 对端 IP（服务端按连接源地址填充，不是客户端自报）。
+    pub ip: String,
+    /// 对端 P2P 监听端口。
+    pub port: u16,
+    /// 对端证书指纹，用于 TLS pinning。
+    pub fingerprint: String,
+}
+
+/// 端点查询适配器：`PEER_QUERY(16)` → `PEER_ENDPOINT(17)`。
+///
+/// 与 [`PeerResolver`] 分开是因为方向相反：一个问"连我的是谁"，一个问"我要连的人在哪个地址"。
+/// 合成一个 trait 会让测试替身同时实现两个无关方法，也会让"只读目录不反查"的场景
+/// 被迫依赖反查能力。
+pub trait PeerDirectory: Send + Sync + 'static {
+    /// 查对端端点。`Ok(None)` = 对方不在线（未登录、没上报端点、或不是好友）。
+    fn endpoint<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PeerEndpointInfo>, ResolveError>> + Send + 'a>>;
+}
+
+/// 发起方建连错误。每个变体对应界面上一句不同的话——统一成"发送失败"会让
+/// "对方不在线"和"有人冒充"看起来一样（architecture §6：伪失败比伪成功安全）。
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    /// 对方不在线或未上报端点。
+    #[error("对方不在线")]
+    Offline,
+
+    /// 端点查询失败：控制通道不可用。
+    #[error("无法查询对端端点：控制通道不可用")]
+    DirectoryUnavailable,
+
+    /// 对端证书指纹与目录不符：可能是对方换了证书，也可能是有人在中间。
+    #[error("对端证书指纹与目录不一致（对方换了证书，或有人在中间冒充）")]
+    FingerprintMismatch,
+
+    /// 对端 `HELLO.userId` 与要连的人不符。
+    #[error("对端自称 {actual}，与目标 {expected} 不符")]
+    IdentityMismatch { expected: String, actual: String },
+
+    /// 对端明确拒绝（`BYE`）。
+    #[error("对端拒绝连接：{0}")]
+    Rejected(String),
+
+    /// 网络层失败。
+    #[error("网络错误：{0}")]
+    Io(#[from] std::io::Error),
+
+    /// 某一步超时。
+    #[error("{0} 超时（{1:?}）")]
+    Timeout(&'static str, Duration),
+
+    /// 帧或消息编解码失败。
+    #[error("协议错误：{0}")]
+    Protocol(String),
+
+    /// 本机身份不可用（未登录）。
+    #[error("本机尚未登录，无法发起连接")]
+    NotReady,
 }
 
 /// 监听器与事件。
@@ -134,12 +262,26 @@ pub enum P2pError {
 }
 
 /// 已通过闸门的 P2P 连接。T3.5 在这上面接文本收发。
+///
+/// `stream` 用 trait object 而不是具体类型：被动方拿到的是
+/// `tokio_rustls::server::TlsStream`，发起方拿到的是 `client::TlsStream`——
+/// 两者在 rustls 里是完全不同的类型，但上层只需要"能读写"。用枚举包一层再
+/// 到处 match 只会让每个方法都长两遍。
 pub struct P2pSession {
-    stream: TlsStream<TcpStream>,
+    stream: Box<dyn PeerIo>,
     user_id: String,
     fingerprint: String,
     peer_addr: SocketAddr,
+    role: Role,
 }
+
+/// P2P 双向字节流：`AsyncRead + AsyncWrite` 的组合别名。
+///
+/// 加 `Unpin` 是必需的：`read_frame` / `write_frame` 的泛型约束要求它，
+/// 而 trait object 默认不实现 `Unpin`。
+trait PeerIo: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> PeerIo for T {}
 
 impl std::fmt::Debug for P2pSession {
     /// 手写 `Debug`：`TlsStream` 内部的连接状态不适合打印，且私钥相关结构不该进日志。
@@ -148,6 +290,7 @@ impl std::fmt::Debug for P2pSession {
             .field("user_id", &self.user_id)
             .field("fingerprint", &self.fingerprint)
             .field("peer_addr", &self.peer_addr)
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -166,6 +309,11 @@ impl P2pSession {
     /// 对端地址。
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
+    }
+
+    /// 这条连接是本端发起还是接下的。双连去重（D2）按它判定。
+    pub fn role(&self) -> Role {
+        self.role
     }
 
     /// 读一帧。未知 type 返回 `Ok(None)`（向前兼容，协议 §6）。
@@ -194,11 +342,18 @@ pub struct P2pListener {
     acceptor: TlsAcceptor,
     fingerprint: String,
     port: u16,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
 }
 
 impl P2pListener {
     /// 绑定临时端口。身份用客户端自己的那张自签证书。
-    pub async fn bind(identity: Identity) -> Result<Self, P2pError> {
+    ///
+    /// `profile` 是登录成功后才填的本机身份槽位：闸门放行前要回发 `HELLO`，
+    /// 那时必须知道自己的 `userId` 与昵称。未填时新连接一律拒（`local_not_ready`）。
+    pub async fn bind(
+        identity: Identity,
+        profile: Arc<RwLock<Option<SelfProfile>>>,
+    ) -> Result<Self, P2pError> {
         let config = build_server_config_mtls(&identity)?;
         let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
         let port = listener.local_addr()?.port();
@@ -208,6 +363,7 @@ impl P2pListener {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             fingerprint: identity.fingerprint().to_owned(),
             port,
+            profile,
         })
     }
 
@@ -240,9 +396,13 @@ impl P2pListener {
                             let acceptor = self.acceptor.clone();
                             let resolver = Arc::clone(&resolver);
                             let events = events.clone();
+                            let profile = Arc::clone(&self.profile);
 
                             tokio::spawn(async move {
-                                handle_connection(stream, peer_addr, acceptor, resolver, events).await;
+                                handle_connection(
+                                    stream, peer_addr, acceptor, resolver, profile, events,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => {
@@ -262,6 +422,7 @@ async fn handle_connection(
     peer_addr: SocketAddr,
     acceptor: TlsAcceptor,
     resolver: Arc<dyn PeerResolver>,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
     events: mpsc::UnboundedSender<P2pEvent>,
 ) {
     let tls = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
@@ -277,7 +438,7 @@ async fn handle_connection(
         }
     };
 
-    match gate(tls, resolver.as_ref()).await {
+    match gate(tls, resolver.as_ref(), &profile).await {
         Ok(session) => {
             eprintln!(
                 "[peerline] P2P 已认证：user={} fp={} addr={}",
@@ -317,6 +478,7 @@ struct Rejection {
 async fn gate(
     mut tls: TlsStream<TcpStream>,
     resolver: &dyn PeerResolver,
+    profile: &RwLock<Option<SelfProfile>>,
 ) -> Result<P2pSession, Rejection> {
     let peer_addr = tls
         .get_ref()
@@ -380,12 +542,183 @@ async fn gate(
         return Err(reject(&mut tls, reason::IDENTITY_MISMATCH, prefix(&fingerprint)).await);
     }
 
+    // 第五步：回发自己的 `HELLO`。协议 §7.2 要求双方各发一个——发起方靠它
+    // 才能确认"对端真的放行了"，而不是"我发出去没人吭声"。缺了这一步，
+    // 发起方只能靠超时判断，而超时无法区分"被拒"和"网络慢"。
+    let Some(local) = profile.read().await.clone() else {
+        // 还没登录：没有身份可声明。先拒，比放进来再发现没身份干净。
+        return Err(reject(&mut tls, reason::LOCAL_NOT_READY, prefix(&fingerprint)).await);
+    };
+
+    let echo = P2pMsg::Hello(Hello {
+        user_id: local.user_id,
+        nickname: local.nickname,
+        avatar: None,
+        ts: time::OffsetDateTime::now_utc().unix_timestamp(),
+        sign: None,
+    });
+
+    if write_msg(&mut tls, &echo).await.is_err() {
+        return Err(Rejection {
+            reason: reason::PROTOCOL_VIOLATION,
+            fingerprint_prefix: prefix(&fingerprint),
+        });
+    }
+
     Ok(P2pSession {
-        stream: tls,
+        stream: Box::new(tls),
         user_id: owner_id,
         fingerprint,
         peer_addr,
+        role: Role::Acceptor,
     })
+}
+
+/// 主动连接一个好友。
+///
+/// 流程（协议 §7.1 发起方一侧）：
+///
+/// ```text
+/// PEER_QUERY(16) → 拿 ip/port/指纹
+///   → TLS 连接（出示本机证书，pinning 对端指纹）
+///   → 发 HELLO
+///   → 等对端回发 HELLO（对端闸门放行前发的）
+///   → 校验对端自称 == 目标 userId
+///   → 双连去重判定
+/// ```
+///
+/// 返回 `Ok(None)` 表示这条连接在去重里判负、已被主动关闭——调用方不该把它当成失败，
+/// 另一条（对端发起的那条）会正常到达。
+///
+/// 端点会过期（对方换网络、重启后端口变化），所以连一次失败会**重查一次**再试。
+/// 只重试一次：无限重试会刷爆服务端的查询接口，还会把"对方根本不在线"伪装成"正在连接"。
+pub async fn connect_peer(
+    directory: &dyn PeerDirectory,
+    identity: &Identity,
+    local: &SelfProfile,
+    peer_id: &str,
+) -> Result<Option<P2pSession>, ConnectError> {
+    match try_connect(directory, identity, local, peer_id).await {
+        Err(err) if is_retryable(&err) => {
+            // 第二次查询会拿到最新端点；再失败就是真失败，不再第三次。
+            try_connect(directory, identity, local, peer_id).await
+        }
+        other => other,
+    }
+}
+
+/// 该错误是否值得"重查端点再来一次"。
+///
+/// 被拒、指纹不符、身份不符都是**确定性**结论，重试只会重复一次同样的拒绝；
+/// 尤其是指纹不符属于安全事件，重试等于反复向中间人证明这里有人在乎。
+fn is_retryable(err: &ConnectError) -> bool {
+    matches!(
+        err,
+        ConnectError::Io(_) | ConnectError::Timeout(..) | ConnectError::DirectoryUnavailable
+    )
+}
+
+/// 一次完整的建连尝试。
+async fn try_connect(
+    directory: &dyn PeerDirectory,
+    identity: &Identity,
+    local: &SelfProfile,
+    peer_id: &str,
+) -> Result<Option<P2pSession>, ConnectError> {
+    let endpoint = match directory.endpoint(peer_id).await {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => return Err(ConnectError::Offline),
+        Err(_) => return Err(ConnectError::DirectoryUnavailable),
+    };
+
+    // 带本机证书：被动方强制 mTLS，不交证书会在服务端握手阶段被拒，
+    // 症状是"连上了立刻被断开"，很容易被当成网络抖动。
+    let config = build_client_config_mtls(&endpoint.fingerprint, identity)
+        .map_err(|err| ConnectError::Protocol(err.to_string()))?;
+
+    let addr = format!("{}:{}", endpoint.ip, endpoint.port);
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| ConnectError::Timeout("连接", CONNECT_TIMEOUT))??;
+    let _ = tcp.set_nodelay(true);
+
+    let connector = TlsConnector::from(Arc::new(config));
+    // 只做指纹 pinning，不看主机名：这个 SNI 只为满足 rustls 参数要求。
+    let server_name =
+        ServerName::try_from("peerline").map_err(|err| ConnectError::Protocol(err.to_string()))?;
+
+    let mut tls = timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| ConnectError::Timeout("TLS 握手", HANDSHAKE_TIMEOUT))?
+        .map_err(|err| classify_connect_handshake(&err))?;
+
+    let hello = P2pMsg::Hello(Hello {
+        user_id: local.user_id.clone(),
+        nickname: local.nickname.clone(),
+        avatar: None,
+        ts: time::OffsetDateTime::now_utc().unix_timestamp(),
+        sign: None,
+    });
+
+    write_msg(&mut tls, &hello)
+        .await
+        .map_err(|err| ConnectError::Protocol(err.to_string()))?;
+
+    // 等对端的回声。可能是 HELLO（放行），也可能是 BYE（拒绝）。
+    let (header, body) = timeout(HELLO_REPLY_TIMEOUT, read_frame(&mut tls))
+        .await
+        .map_err(|_| ConnectError::Timeout("对端握手应答", HELLO_REPLY_TIMEOUT))??;
+
+    match P2pMsg::decode(header.ty, &body) {
+        Ok(Some(P2pMsg::Hello(peer))) => {
+            if peer.user_id != peer_id {
+                // 证书指纹对得上、但自称是别人：几乎只能发生在客户端被改过的情况。
+                let _ = send_bye(&mut tls, reason::IDENTITY_MISMATCH).await;
+                return Err(ConnectError::IdentityMismatch {
+                    expected: peer_id.to_owned(),
+                    actual: peer.user_id,
+                });
+            }
+        }
+        Ok(Some(P2pMsg::Bye(bye))) => return Err(ConnectError::Rejected(bye.reason)),
+        _ => {
+            // 首帧既不是 HELLO 也不是 BYE：对端不符合协议，不猜它的意图。
+            return Err(ConnectError::Protocol(format!(
+                "对端首帧 type={} 不是 HELLO",
+                header.ty
+            )));
+        }
+    }
+
+    // 双连去重：两端几乎同时连会各建一条。判负的这条主动关闭，
+    // 保证最终恰好一条存活。判定必须两端对称，见 [`should_keep`]。
+    if !should_keep(&local.user_id, peer_id, Role::Initiator) {
+        let _ = send_bye(&mut tls, reason::DUPLICATE_CONNECTION).await;
+        return Ok(None);
+    }
+
+    let peer_addr = tls
+        .get_ref()
+        .0
+        .peer_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+
+    Ok(Some(P2pSession {
+        stream: Box::new(tls),
+        user_id: peer_id.to_owned(),
+        fingerprint: endpoint.fingerprint,
+        peer_addr,
+        role: Role::Initiator,
+    }))
+}
+
+/// 发起方握手错误分类：pinning 拒绝要单独报，其余算通用网络失败。
+fn classify_connect_handshake(err: &std::io::Error) -> ConnectError {
+    if peerline_protocol::tls::is_pinning_rejection(err) {
+        return ConnectError::FingerprintMismatch;
+    }
+
+    ConnectError::Io(std::io::Error::new(err.kind(), err.to_string()))
 }
 
 /// 发 `BYE` 并组装拒绝信息。写失败不影响判定——连接反正要关。
@@ -461,5 +794,40 @@ mod tests {
         assert_eq!(prefix("0123456789abcdef"), "01234567");
         assert_eq!(prefix("abc"), "abc");
         assert_eq!(prefix(""), "");
+    }
+
+    /// 只有字典序小的一方发起的那条该活。
+    #[test]
+    fn only_lexicographically_smaller_side_initiates() {
+        assert!(should_keep("alice", "bob", Role::Initiator));
+        assert!(!should_keep("bob", "alice", Role::Initiator));
+        assert!(should_keep("bob", "alice", Role::Acceptor));
+        assert!(!should_keep("alice", "bob", Role::Acceptor));
+    }
+
+    /// 去重判定在两端必须对称。
+    ///
+    /// 同一条连接在一端是 `Initiator`、在另一端是 `Acceptor`，两端各自算一次。
+    /// 只要有一组 id 得到不同结论，就会互删成 0 条（都丢）或者各留一条（都留）。
+    /// 这条用例把全部组合跑一遍，比"挑两个例子看着对"可靠。
+    #[test]
+    fn dedupe_is_symmetric() {
+        let ids = ["a", "b", "aa", "z", "u_1", "u_10", "user-9"];
+
+        for local in ids {
+            for peer in ids {
+                if local == peer {
+                    // 自己连自己没有合法场景，协议层也不会有这种 userId 对。
+                    continue;
+                }
+
+                // 连接由 local 发起：local 视角是 Initiator，peer 视角是 Acceptor。
+                assert_eq!(
+                    should_keep(local, peer, Role::Initiator),
+                    should_keep(peer, local, Role::Acceptor),
+                    "{local} 发起、{peer} 接受：两端对同一条连接的判定不一致"
+                );
+            }
+        }
     }
 }
