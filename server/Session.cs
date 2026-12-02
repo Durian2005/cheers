@@ -31,6 +31,7 @@ internal sealed class Session : IDisposable
     private readonly TokenIssuer _tokenIssuer;
     private readonly SessionRegistry _registry;
     private readonly IPresenceNotifier _presence;
+    private readonly EndpointDirectory _directory;
 
     /// <summary>本会话的关闭信号。与进程级取消令牌取并集，任一触发都停止读循环。</summary>
     private readonly CancellationTokenSource _close = new();
@@ -46,7 +47,8 @@ internal sealed class Session : IDisposable
         TokenIssuer tokenIssuer,
         IFriendStore friendStore,
         SessionRegistry? registry = null,
-        IPresenceNotifier? presence = null)
+        IPresenceNotifier? presence = null,
+        EndpointDirectory? directory = null)
     {
         _stream = stream;
         _remote = remote;
@@ -55,6 +57,7 @@ internal sealed class Session : IDisposable
         _friendStore = friendStore;
         _registry = registry ?? new SessionRegistry();
         _presence = presence ?? NullPresenceNotifier.Instance;
+        _directory = directory ?? new EndpointDirectory();
     }
 
     /// <summary>
@@ -119,8 +122,15 @@ internal sealed class Session : IDisposable
             // 顺序不能反——通知好友时对方查在线状态，此刻本会话必须已经不在表里。
             if (UserId is { } userId)
             {
-                _registry.Unregister(userId, this);
-                await SafeNotifyAsync(userId, online: false).ConfigureAwait(false);
+                // 只有「我还是当前会话」才算真的下线：被顶掉的旧会话退出得晚，
+                // 它若照样清端点、照样广播离线，好友会看到一个明明在线的人变灰，
+                // 而且要连的人会查到一个刚被删掉的端点。三件事一起由这个返回值把关。
+                if (_registry.Unregister(userId, this))
+                {
+                    // 端点跟着会话一起消失：留着会让好友查到一个已经没人监听的口。
+                    _directory.Remove(userId);
+                    await SafeNotifyAsync(userId, online: false).ConfigureAwait(false);
+                }
             }
 
             // 读循环结束时关闭写队列，让写任务把已入队的帧发完再退出。
@@ -323,6 +333,37 @@ internal sealed class Session : IDisposable
 
                 var result = await FriendRejectHandler
                     .HandleAsync(_friendStore, reject, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
+            case Endpoint endpoint:
+            {
+                // 这一帧没有响应帧（协议 §3）：报上来的东西不需要回执。
+                // 登记失败只记日志，不让客户端因为"端点没登记上"被断连——
+                // 它下次上报或重连还会再报一次。
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                EndpointHandler.Handle(_directory, endpoint, viewerId, _remote);
+                break;
+            }
+
+            case PeerQuery query:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var result = await PeerQueryHandler
+                    .HandleAsync(_friendStore, _directory, query, viewerId, cancellationToken)
                     .ConfigureAwait(false);
 
                 await SendAsync(result, cancellationToken).ConfigureAwait(false);

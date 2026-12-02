@@ -48,14 +48,19 @@ internal sealed class SessionRegistry
     /// 这个判等是必需的：账号被新连接顶掉后，旧会话要过一会儿才跑完 <c>finally</c>，
     /// 无条件移除会让目录里丢掉正在服务的新会话，表现为「刚登录就显示离线」。
     /// </remarks>
-    public void Unregister(string userId, Session session)
+    /// <returns>
+    /// 真的摘掉了自己那一条返回 <c>true</c>；已被新会话顶掉（本会话退出得晚）返回 <c>false</c>。
+    /// </returns>
+    public bool Unregister(string userId, Session session)
     {
         lock (_gate)
         {
             if (_byUser.TryGetValue(userId, out var current) && ReferenceEquals(current, session))
             {
-                _byUser.TryRemove(userId, out _);
+                return _byUser.TryRemove(userId, out _);
             }
+
+            return false;
         }
     }
 

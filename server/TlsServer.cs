@@ -24,6 +24,7 @@ internal sealed class TlsServer : IAsyncDisposable
     private readonly TokenIssuer _tokenIssuer;
     private readonly SessionRegistry _registry;
     private readonly IPresenceNotifier _presence;
+    private readonly EndpointDirectory _directory;
     private readonly CancellationTokenSource _shutdown = new();
 
     public TlsServer(
@@ -34,7 +35,8 @@ internal sealed class TlsServer : IAsyncDisposable
         IFriendStore friendStore,
         TokenIssuer tokenIssuer,
         SessionRegistry? registry = null,
-        IPresenceNotifier? presence = null)
+        IPresenceNotifier? presence = null,
+        EndpointDirectory? directory = null)
     {
         _listener = new TcpListener(address, port);
         _certificate = certificate;
@@ -45,6 +47,7 @@ internal sealed class TlsServer : IAsyncDisposable
         // 线上由 Program 注入同一份实例，全进程共用一个在线目录。
         _registry = registry ?? new SessionRegistry();
         _presence = presence ?? NullPresenceNotifier.Instance;
+        _directory = directory ?? new EndpointDirectory();
     }
 
     /// <summary>实际监听端口。构造时传 0 可让系统分配，测试用它取真实端口。</summary>
@@ -115,7 +118,8 @@ internal sealed class TlsServer : IAsyncDisposable
 
                 Console.WriteLine($"[peerline] TLS 握手完成：{remote}");
 
-                using var session = new Session(ssl, remote, _userStore, _tokenIssuer, _friendStore, _registry, _presence);
+                using var session = new Session(
+                    ssl, remote, _userStore, _tokenIssuer, _friendStore, _registry, _presence, _directory);
                 await session.RunAsync(cancellationToken).ConfigureAwait(false);
             }
         }
