@@ -22,6 +22,7 @@ pub fn run() {
     let trust_path = config::trust_path();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(commands::AppState::new(trust_path))
         .invoke_handler(tauri::generate_handler![
             commands::ping_server,
@@ -37,6 +38,12 @@ pub fn run() {
             commands::conversations,
             commands::mark_read,
             commands::queued_count,
+            commands::send_file,
+            commands::accept_file,
+            commands::reject_file,
+            commands::cancel_file,
+            commands::open_path,
+            commands::read_image_preview,
             auth::auth_register,
             auth::auth_login,
             auth::auth_logout,

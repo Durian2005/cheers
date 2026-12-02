@@ -24,9 +24,11 @@ import {
   queuedCount,
   sendText,
   type ConversationSummary,
+  type MessageKind,
   type MessageStatus,
   type StoredMessage,
 } from '../api/tauri'
+import { useFileStore } from './file'
 
 /** 单页条数。太少要频繁翻页，太多首屏会卡。 */
 const PAGE_SIZE = 50
@@ -333,7 +335,7 @@ export const useChatStore = defineStore('chat', () => {
       touchLocalSummary(
         data.peerId,
         data.message.ts,
-        preview(data.message.content),
+        previewOfMessage(data.message),
         isActive ? 0 : 1,
       )
 
@@ -347,6 +349,66 @@ export const useChatStore = defineStore('chat', () => {
       if (!data?.peerId || !data.msgId) return
       applyStatus(data.peerId, data.msgId, data.status)
     })
+
+    // 文件域事件（T4.4）：终态写回本地消息的 fileMeta，卡片就会跟着变。
+    await useFileStore().bindEvents(patchMessage)
+  }
+
+  /** 按 msgId 在所有会话里找到消息并就地修改（file:state 终态的落点）。 */
+  function patchMessage(msgId: string, mutate: (msg: StoredMessage) => void): void {
+    for (const items of Object.values(messages.value)) {
+      const target = items.find((item) => item.msgId === msgId)
+      if (target) {
+        mutate(target)
+        return
+      }
+    }
+  }
+
+  /** 会话列表摘要：文本取正文，文件/图片用前缀形态（FR-M1、FR-FL8）。 */
+  function previewOfMessage(message: StoredMessage): string {
+    if (message.msgType === 'file' || message.msgType === 'image') {
+      const prefix = message.msgType === 'image' ? '[图片]' : '[文件]'
+      return `${prefix} ${message.fileMeta?.name ?? ''}`.trim()
+    }
+    return preview(message.content)
+  }
+
+  /** 本地先上屏一条文件卡片（发送受理成功后，进度由事件驱动）。 */
+  function appendLocalFile(
+    peerId: string,
+    card: { msgId: string; ts: number; name: string; size: number; fileId: number; msgType: MessageKind },
+  ): void {
+    const items = messages.value[peerId] ?? (messages.value[peerId] = [])
+    items.push({
+      msgId: card.msgId,
+      convId: peerId,
+      direction: 'out',
+      content: '',
+      ts: card.ts,
+      status: 'sending',
+      msgType: card.msgType,
+      fileMeta: {
+        name: card.name,
+        size: card.size,
+        sha256: '',
+        chunkSize: 65536,
+        fileId: card.fileId,
+        state: 'offered',
+        transferred: 0,
+      },
+    })
+
+    touchLocalSummary(peerId, card.ts, previewOfMessage({
+      msgId: card.msgId,
+      convId: peerId,
+      direction: 'out',
+      content: '',
+      ts: card.ts,
+      status: 'sending',
+      msgType: card.msgType,
+      fileMeta: { name: card.name, size: card.size, sha256: '', chunkSize: 65536, fileId: card.fileId, state: 'offered', transferred: 0 },
+    }), 0)
   }
 
   return {
@@ -367,6 +429,7 @@ export const useChatStore = defineStore('chat', () => {
     close,
     loadMore,
     send,
+    appendLocalFile,
     resend,
     refreshQueued,
     clear,

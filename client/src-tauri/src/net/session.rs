@@ -1,4 +1,4 @@
-//! P2P 连接之上的会话层：发文本、等 `ACK`、离线补发（T3.5–T3.7）。
+//! P2P 连接之上的会话层：发文本、等 `ACK`、离线补发（T3.5–T3.7）、文件传输（T4.2–T4.3）。
 //!
 //! 为什么单独一层而不塞进 `p2p`：`p2p` 只管"这条连接可不可信、能不能读写一帧"，
 //! 一旦掺进落库、ACK 超时、队列补发，那些逻辑就无法在不建连接的情况下测试了。
@@ -13,18 +13,39 @@
 //!
 //! 连接读写分离（[`crate::net::p2p::P2pSession::split`]）是这些并发的前提：
 //! 读端长期阻塞在"等下一帧"，共用一把锁会让发送永远拿不到锁。
+//!
+//! 文件传输的四条纪律（协议 §4.3）：
+//!
+//! 1. **块与块之间不持写锁**。每块单独 `lock().send()`，文本帧可以在块间插队；
+//!    持锁跨块会让 20 MB 的传输堵死同一连接上的所有文本。
+//! 2. **接收方只接受 `seq == 期望值`**，乱序丢弃并记 `gap`，`DONE` 时直接判失败。
+//! 3. **未接收就收到块 = 协议违规**，回 `FILE_ERROR{protocol_violation}`——
+//!    不"先收着"，否则等于给了对方一条不点接收也能写盘的通道。
+//! 4. **连接断开时清理双方在途传输**：半截 `.part` 删除、状态落库，不留幽灵传输。
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::time::timeout;
 
-use peerline_protocol::msg::{Ack, P2pMsg, Text};
+use peerline_protocol::msg::{
+    Ack, FileAccept, FileChunkHeader, FileDone, FileError, FileOffer, FileReject, P2pMsg, Text,
+    FILE_CHUNK,
+};
 
-use super::p2p::{P2pSession, P2pWriter, SelfProfile};
-use crate::store::local::{MessageStatus, StoredMessage};
+use super::p2p::{P2pInbound, P2pSession, P2pWriter, SelfProfile};
+use crate::net::file::{
+    digest_hex, is_image_name, new_file_id, sanitize_file_name, sha256_of_file, CHUNK_SIZE,
+    EVENT_MIN_INTERVAL, EVENT_MIN_STEP, MAX_FILE_SIZE, OFFER_TIMEOUT,
+};
+use crate::store::files::FileCacheRecord;
+use crate::store::local::{FileMeta, MessageStatus, StoredMessage};
 use crate::store::LocalStore;
 
 /// 单条文本上限（FR-M2）。超长在客户端就拒，不产生网络请求。
@@ -43,11 +64,14 @@ const FLUSH_BATCH: i64 = 50;
 #[derive(Debug, Clone)]
 pub enum MsgEvent {
     /// 收到一条新消息（已去重、已落库）。
+    ///
+    /// `message` 装箱：文件事件的元数据比它小一个量级，不装箱时每个事件
+    /// 都按最大变体分配，进度事件一多就是白花的内存与拷贝。
     New {
         /// 对方 userId。
         peer_id: String,
         /// 消息本体。
-        message: StoredMessage,
+        message: Box<StoredMessage>,
     },
     /// 某条消息的状态变了（`sending` → `delivered` / `failed`）。
     Status {
@@ -57,6 +81,35 @@ pub enum MsgEvent {
         msg_id: String,
         /// 新状态。
         status: MessageStatus,
+    },
+    /// 文件传输进度（节流后）。只推进度条，**不落库**——库里只在状态切换时写
+    /// `transferred`，逐块写库会把 20 MB 的传输变成 3200 次写放大。
+    FileProgress {
+        /// 对方 userId。
+        peer_id: String,
+        /// 消息 id。
+        msg_id: String,
+        /// 块归属键。
+        file_id: u32,
+        /// 已传字节数。
+        transferred: u64,
+        /// 总字节数。
+        total: u64,
+        /// 最近约 1 秒的速率（字节/秒）。
+        bps: u64,
+    },
+    /// 文件传输阶段切换（终态必发）。
+    FileState {
+        /// 对方 userId。
+        peer_id: String,
+        /// 消息 id。
+        msg_id: String,
+        /// 块归属键。
+        file_id: u32,
+        /// 新阶段（[`crate::net::file::FileState::as_str`]）。
+        state: String,
+        /// 失败/取消原因码（协议 §4.3）。
+        reason: Option<String>,
     },
 }
 
@@ -114,10 +167,193 @@ pub enum SendError {
     Storage(String),
 }
 
+/// 文件传输的键：`(对端 userId, fileId)`。
+type FileKey = (String, u32);
+
 /// 一条已建立的连接：只留下写端，读端被独立的读任务持有。
 #[derive(Clone)]
 struct LinkHandle {
     writer: Arc<Mutex<P2pWriter>>,
+}
+
+// ---------------------------------------------------------------------------
+// 文件传输（T4.2–T4.3）
+// ---------------------------------------------------------------------------
+
+/// 对端对 `FILE_OFFER` 的表态。
+#[derive(Debug, Clone)]
+enum FileReply {
+    /// 同意接收，开始传块。
+    Accepted,
+    /// 拒绝（帧里带的 reason，通常是"磁盘空间不足"这类对端说明）。
+    Rejected(String),
+    /// 对端报错（`FILE_ERROR` 的 reason）。
+    Error(String),
+}
+
+/// 一条在途传输的取消句柄。发送与接收共用：`file_cancel` 只置位，
+/// 各自的循环在块边界看到标志后自行清理——**不在别的任务里替它删文件**，
+/// 那会和正在写的循环竞态。
+///
+/// 取消要带原因：`canceled`（用户主动）与 `io_error`（连接断开）在界面上
+/// 是两句话，收尾时按这里存的原因落库。
+#[derive(Debug)]
+pub struct ActiveTransfer {
+    /// 消息幂等键（落库定位用）。
+    pub msg_id: String,
+    /// 取消标志。
+    pub cancel: Arc<AtomicBool>,
+    /// 取消原因；`None` 表示未取消。
+    cancel_reason: std::sync::Mutex<Option<&'static str>>,
+}
+
+impl ActiveTransfer {
+    /// 请求取消（幂等：后一次原因不覆盖前一次）。
+    fn request_cancel(&self, reason: &'static str) {
+        let mut slot = self.cancel_reason.lock().expect("取消原因锁不可用");
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// 取走取消原因；返回 `None` 表示没有取消请求。
+    fn take_cancel_reason(&self) -> Option<&'static str> {
+        if !self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.cancel_reason
+            .lock()
+            .expect("取消原因锁不可用")
+            .take()
+            .or(Some("canceled"))
+    }
+}
+
+/// 已登记、尚未被接收方表态的提议。内存态：进程重启后这些提议
+/// 无法再被接受（对端早就超时了），界面按 `offered` 显示但按钮给"已失效"。
+#[derive(Debug, Clone)]
+struct IncomingOffer {
+    msg_id: String,
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+/// 接收中的文件上下文。块按序写入 `.part`，哈希随写随算。
+struct RecvContext {
+    msg_id: String,
+    /// 半截文件。同步 `std::fs::File`：64 KiB 的顺序写不值得为此引入异步文件
+    /// 句柄的生命周期管理，写盘耗时相对网络可以忽略。
+    file: std::fs::File,
+    /// 下一个期望到达的块号。
+    expected_seq: u32,
+    /// 随块推进的哈希（对**明文**算；闪照加密在 T4.8 接入时替换这一步）。
+    sha: ring::digest::Context,
+    transferred: u64,
+    /// 出现过乱序丢弃即置位：`DONE` 时不再看哈希，直接判失败
+    /// （缺块的哈希不可能对，提前短路省一次全文件比对）。
+    gap: bool,
+    /// 取消请求（原因与发送侧同一套语义）。
+    cancel: Arc<AtomicBool>,
+    cancel_reason: std::sync::Mutex<Option<&'static str>>,
+    /// 节流：上次进度事件的时间与已传量。
+    last_event: Instant,
+    last_event_transferred: u64,
+    part_path: PathBuf,
+    /// 元数据（落库用）。
+    name: String,
+    size: u64,
+    expected_sha: String,
+}
+
+impl RecvContext {
+    /// 请求取消（幂等）。
+    fn request_cancel(&self, reason: &'static str) {
+        let mut slot = self.cancel_reason.lock().expect("取消原因锁不可用");
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// 取走取消原因；返回 `None` 表示没有取消请求。
+    fn take_cancel_reason(&self) -> Option<&'static str> {
+        if !self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.cancel_reason
+            .lock()
+            .expect("取消原因锁不可用")
+            .take()
+            .or(Some("canceled"))
+    }
+}
+
+/// 发起一次传输的结果。传输本身在后台任务里跑，界面靠事件看进度。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendFileStart {
+    /// 消息幂等键（气泡 identity）。
+    pub msg_id: String,
+    /// 块归属键（取消命令的参数）。
+    pub file_id: u32,
+    /// 总字节数。
+    pub total: u64,
+    /// `file` / `image`。
+    pub msg_type: String,
+}
+
+/// 发起传输的本地失败。**全部是"还没发帧就失败"**：
+/// 一旦 `OFFER` 出门，后续失败走 `file:state` 事件，不再走这个返回值。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SendFileError {
+    /// 未登录。
+    #[error("尚未登录，无法发送文件")]
+    NotLoggedIn,
+
+    /// 对方不在线。文件不走离线队列：没有直连就没有传输，队列解决不了它。
+    #[error("对方不在线，无法发送文件")]
+    PeerOffline,
+
+    /// 文件不存在或不是普通文件。
+    #[error("文件不存在")]
+    NotFound,
+
+    /// 超过 200 MB（FR-FL7：选择时就拒，不发起传输）。
+    #[error("文件过大（{size} 字节，上限 {max}）")]
+    TooLarge {
+        /// 实际大小。
+        size: u64,
+        /// 上限。
+        max: u64,
+    },
+
+    /// 文件名无法辨认。
+    #[error("文件名无效")]
+    InvalidName,
+
+    /// 读文件失败。
+    #[error("读取文件失败：{0}")]
+    Io(String),
+
+    /// 本地库写入失败。
+    #[error("本地库写入失败：{0}")]
+    Storage(String),
+
+    /// 连接已断开。
+    #[error("连接已断开，文件未发出")]
+    ConnectionLost,
+}
+
+/// 对端在传输中途发来的错误原因 → 界面文案由**前端**集中映射（`stores/file.ts`），
+/// 文件 / 图片消息的会话列表摘要（FR-M1、FR-FL8）。
+fn file_preview(name: &str, msg_type: &str) -> String {
+    if msg_type == "image" {
+        format!("[图片] {name}")
+    } else {
+        format!("[文件] {name}")
+    }
 }
 
 /// P2P 会话中心。所有 Tauri 命令共享一份（放在 `AppState` 里）。
@@ -130,6 +366,19 @@ pub struct P2pHub {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     /// 正在补发的会话，用于防抖（一次上线可能触发多个事件）。
     flushing: Arc<Mutex<HashSet<String>>>,
+    /// 等 `FILE_OFFER` 表态的发送方：`(peerId, fileId)` → 回执通道。
+    ///
+    /// **先登记再发 OFFER**：如果后登记，对端反应快时 ACCEPT 会在登记前到达，
+    /// 回执被丢进空通道，发送方只能白等 60 秒。
+    file_waiters: Arc<Mutex<HashMap<FileKey, oneshot::Sender<FileReply>>>>,
+    /// 在途传输：`(peerId, fileId)` → 取消句柄。
+    transfers: Arc<Mutex<HashMap<FileKey, Arc<ActiveTransfer>>>>,
+    /// 已登记未表态的接收提议：`(peerId, fileId)` → 元数据。
+    incoming: Arc<Mutex<HashMap<FileKey, IncomingOffer>>>,
+    /// 接收中的文件：`(peerId, fileId)` → 写入上下文。
+    receiving: Arc<Mutex<HashMap<FileKey, RecvContext>>>,
+    /// 已取消传输的墓碑：取消后迟到的块静默丢弃，不回协议违规吓对端。
+    canceled_keys: Arc<Mutex<HashSet<FileKey>>>,
     events: mpsc::UnboundedSender<MsgEvent>,
 }
 
@@ -146,6 +395,11 @@ impl P2pHub {
             links: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             flushing: Arc::new(Mutex::new(HashSet::new())),
+            file_waiters: Arc::new(Mutex::new(HashMap::new())),
+            transfers: Arc::new(Mutex::new(HashMap::new())),
+            incoming: Arc::new(Mutex::new(HashMap::new())),
+            receiving: Arc::new(Mutex::new(HashMap::new())),
+            canceled_keys: Arc::new(Mutex::new(HashSet::new())),
             events,
         }
     }
@@ -208,13 +462,18 @@ impl P2pHub {
             );
         }
 
-        // 读任务：负责收文本、回 ACK、唤醒等 ACK 的发送方。
+        // 读任务：负责收文本、回 ACK、唤醒等 ACK 的发送方、推进文件传输。
         let hub = self.clone();
         let read_peer = peer_id.clone();
         tokio::spawn(async move {
             loop {
                 match reader.recv().await {
-                    Ok(Some(msg)) => hub.handle_inbound(&read_peer, msg, &writer).await,
+                    Ok(Some(P2pInbound::Message(msg))) => {
+                        hub.handle_inbound(&read_peer, msg, &writer).await
+                    }
+                    Ok(Some(P2pInbound::Chunk { header, data })) => {
+                        hub.handle_inbound_chunk(&read_peer, header, data).await
+                    }
                     // 未知 type：向前兼容，继续读。
                     Ok(None) => continue,
                     // 对端关闭或链路出错：这条连接作废。
@@ -232,6 +491,11 @@ impl P2pHub {
                     links.remove(&read_peer);
                 }
             }
+            drop(links);
+
+            // 连接没了，这条连接上的在途传输全部作废：不清理的话
+            // 接收方的 `.part` 会一直留在磁盘上，发送方会永远停在"传输中"。
+            hub.fail_peer_transfers(&read_peer).await;
         });
 
         // 补发：对方刚刚可达，把压着的消息按序送出去。
@@ -272,6 +536,9 @@ impl P2pHub {
                     content: text.content.clone(),
                     ts: text.ts,
                     status: MessageStatus::Delivered.as_str().to_owned(),
+
+                    msg_type: "text".to_owned(),
+                    file_meta: None,
                 };
 
                 match store.insert_message(&owner, &stored).await {
@@ -290,7 +557,7 @@ impl P2pHub {
 
                         let _ = self.events.send(MsgEvent::New {
                             peer_id: peer_id.to_owned(),
-                            message: stored,
+                            message: Box::new(stored),
                         });
                     }
                     Err(err) => {
@@ -320,7 +587,45 @@ impl P2pHub {
                 eprintln!("[peerline] 对端断开（{peer_id}）：{}", bye.reason);
             }
 
-            // 其余类型（TYPING / READ / FILE_*）留给后续里程碑。
+            // ---- 文件域（T4.2–T4.3）----
+            P2pMsg::FileAccept(accept) => {
+                // 只找等 OFFER 表态的发送方；找不到说明对端发了多余的 ACCEPT
+                // （重复点击 / 超时后才点），静默丢弃即可。
+                if let Some(reply) = self
+                    .file_waiters
+                    .lock()
+                    .await
+                    .remove(&(peer_id.to_owned(), accept.file_id))
+                {
+                    let _ = reply.send(FileReply::Accepted);
+                }
+            }
+
+            P2pMsg::FileReject(reject) => {
+                if let Some(reply) = self
+                    .file_waiters
+                    .lock()
+                    .await
+                    .remove(&(peer_id.to_owned(), reject.file_id))
+                {
+                    let _ = reply.send(FileReply::Rejected(reject.reason));
+                }
+            }
+
+            P2pMsg::FileError(error) => {
+                self.handle_file_error(peer_id, error).await;
+            }
+
+            P2pMsg::FileOffer(offer) => {
+                self.handle_file_offer(peer_id, offer, writer).await;
+            }
+
+            P2pMsg::FileDone(done) => {
+                self.handle_file_done(peer_id, done, writer).await;
+            }
+
+            // FileChunk 走二进制分流（P2pInbound::Chunk），到不了这里。
+            // 其余类型（TYPING / READ）留给后续里程碑。
             _ => {}
         }
     }
@@ -373,6 +678,9 @@ impl P2pHub {
             content: content.clone(),
             ts,
             status: MessageStatus::Sending.as_str().to_owned(),
+
+            msg_type: "text".to_owned(),
+            file_meta: None,
         };
 
         if let Some(store) = self.store().await {
@@ -459,6 +767,9 @@ impl P2pHub {
             content: content.to_owned(),
             ts,
             status: MessageStatus::Queued.as_str().to_owned(),
+
+            msg_type: "text".to_owned(),
+            file_meta: None,
         };
 
         store
@@ -591,6 +902,1243 @@ impl P2pHub {
             peer_id: peer_id.to_owned(),
             msg_id: msg_id.to_owned(),
             status,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 文件传输（T4.2–T4.3）
+    // -----------------------------------------------------------------------
+
+    /// 发起一次文件传输。
+    ///
+    /// 本方法只负责「校验 → 落库 → 发 `OFFER`」，之后的等表态、传块、收尾
+    /// 都在 [`Self::run_outgoing_transfer`] 后台任务里——命令层不能等传完才返回，
+    /// 否则 20 MB 的文件会把界面卡在"发送按钮转圈"上。
+    pub async fn send_file(
+        &self,
+        peer_id: &str,
+        path: &str,
+    ) -> Result<SendFileStart, SendFileError> {
+        let owner = self.owner_id().await.ok_or(SendFileError::NotLoggedIn)?;
+        let store = self
+            .store()
+            .await
+            .ok_or_else(|| SendFileError::Storage("本地库不可用".to_owned()))?;
+        let link = self
+            .links
+            .lock()
+            .await
+            .get(peer_id)
+            .cloned()
+            .ok_or(SendFileError::PeerOffline)?;
+
+        let source = PathBuf::from(path);
+        let meta = tokio::fs::metadata(&source)
+            .await
+            .map_err(|_| SendFileError::NotFound)?;
+        if !meta.is_file() {
+            return Err(SendFileError::NotFound);
+        }
+
+        let size = meta.len();
+        if size > MAX_FILE_SIZE {
+            return Err(SendFileError::TooLarge {
+                size,
+                max: MAX_FILE_SIZE,
+            });
+        }
+
+        let raw_name = source
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        if raw_name.is_empty() {
+            return Err(SendFileError::InvalidName);
+        }
+        let name = sanitize_file_name(raw_name);
+
+        let digest = sha256_of_file(&source)
+            .await
+            .map_err(|err| SendFileError::Io(err.to_string()))?;
+        let sha_hex = digest_hex(&digest);
+        let msg_type = if is_image_name(&name) {
+            "image"
+        } else {
+            "file"
+        };
+
+        // fileId 进程内唯一：与所有在途表的键比对，冲突就换一个
+        //（u32 随机空间 43 亿，重试 8 次后仍撞的概率约等于 0）。
+        let file_id = {
+            let mut id = new_file_id();
+            for _ in 0..8 {
+                let key = (peer_id.to_owned(), id);
+                let busy = self.transfers.lock().await.contains_key(&key)
+                    || self.incoming.lock().await.contains_key(&key)
+                    || self.receiving.lock().await.contains_key(&key);
+                if !busy {
+                    break;
+                }
+                id = new_file_id();
+            }
+            id
+        };
+
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let ts = now_millis();
+
+        // 先落库再发帧（本层铁律 1）。文件消息的 `status` 同样走 sending：
+        // 它的"送达"由 FILE_ACCEPT 确认，与文本的 ACK 语义对齐。
+        let stored = StoredMessage {
+            msg_id: msg_id.clone(),
+            conv_id: peer_id.to_owned(),
+            direction: "out".to_owned(),
+            content: String::new(),
+            ts,
+            status: MessageStatus::Sending.as_str().to_owned(),
+            msg_type: msg_type.to_owned(),
+            file_meta: Some(FileMeta {
+                name: name.clone(),
+                size,
+                sha256: sha_hex.clone(),
+                chunk_size: CHUNK_SIZE as u32,
+                file_id,
+                state: crate::net::file::FileState::Offered.as_str().to_owned(),
+                reason: None,
+                transferred: 0,
+                local_path: Some(path.to_owned()),
+            }),
+        };
+
+        store
+            .insert_message(&owner, &stored)
+            .await
+            .map_err(|err| SendFileError::Storage(err.to_string()))?;
+        let _ = store
+            .touch_conversation(&owner, peer_id, ts, &file_preview(&name, msg_type), 0)
+            .await;
+
+        let key = (peer_id.to_owned(), file_id);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.file_waiters.lock().await.insert(key.clone(), reply_tx);
+
+        // 先登记再发 OFFER（见字段注释）：登记慢半拍，对方的快手指
+        // 就会把 ACCEPT 发进一个不存在的通道里。
+        let transfer = Arc::new(ActiveTransfer {
+            msg_id: msg_id.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_reason: std::sync::Mutex::new(None),
+        });
+        self.transfers
+            .lock()
+            .await
+            .insert(key, Arc::clone(&transfer));
+
+        let offer = P2pMsg::FileOffer(FileOffer {
+            file_id,
+            name: name.clone(),
+            size,
+            sha256: sha_hex.clone(),
+            chunk_size: CHUNK_SIZE as u32,
+            burn: None,
+            aes_key: None,
+            iv: None,
+        });
+
+        if link.writer.lock().await.send(&offer).await.is_err() {
+            self.cleanup_transfer(&owner, peer_id, &transfer, file_id, "io_error")
+                .await;
+            return Err(SendFileError::ConnectionLost);
+        }
+
+        let hub = self.clone();
+        let peer = peer_id.to_owned();
+        let task_msg_id = msg_id.clone();
+        let task_path = source.clone();
+        let task_name = name.clone();
+        let task_sha = sha_hex.clone();
+        let task_writer = Arc::clone(&link.writer);
+        tokio::spawn(async move {
+            hub.run_outgoing_transfer(
+                peer,
+                file_id,
+                task_msg_id,
+                task_path,
+                size,
+                task_sha,
+                task_name,
+                task_writer,
+                reply_rx,
+                transfer,
+            )
+            .await;
+        });
+
+        Ok(SendFileStart {
+            msg_id,
+            file_id,
+            total: size,
+            msg_type: msg_type.to_owned(),
+        })
+    }
+
+    /// 后台任务：等 `ACCEPT` → 逐块发送 → `DONE`。
+    ///
+    /// 块循环的三条铁律见模块注释。速率取"距上次事件"的窗口而不是全程平均：
+    /// 全程平均在传完后会突然跳变，用户看到的是假数字。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_outgoing_transfer(
+        self,
+        peer_id: String,
+        file_id: u32,
+        msg_id: String,
+        path: PathBuf,
+        size: u64,
+        sha_hex: String,
+        name: String,
+        writer: Arc<Mutex<P2pWriter>>,
+        reply_rx: oneshot::Receiver<FileReply>,
+        transfer: Arc<ActiveTransfer>,
+    ) {
+        let owner = self.owner_id().await;
+        let store = self.store().await;
+
+        // ---- 等 ACCEPT（60 秒，协议 §4.3）----
+        let reply = tokio::select! {
+            r = reply_rx => r.ok(),
+            _ = tokio::time::sleep(OFFER_TIMEOUT) => {
+                // 超时要告诉对端：它的卡片还停在「接收 / 拒绝」，不知道这头已经放弃。
+                let error = P2pMsg::FileError(FileError {
+                    file_id,
+                    reason: "timeout".to_owned(),
+                });
+                let _ = writer.lock().await.send(&error).await;
+                self.settle_outgoing(&owner, &store, &peer_id, &msg_id, file_id,
+                    crate::net::file::FileState::Failed, Some("timeout")).await;
+                self.unregister(&peer_id, file_id, &transfer).await;
+                return;
+            }
+        };
+
+        let Some(reply) = reply else {
+            // 通道关闭 = 取消命令已代为表态（cancel_file 会把 canceled 塞回来）。
+            // 这里按取消收尾，避免双重落库。
+            self.settle_outgoing(
+                &owner,
+                &store,
+                &peer_id,
+                &msg_id,
+                file_id,
+                crate::net::file::FileState::Canceled,
+                Some("canceled"),
+            )
+            .await;
+            self.unregister(&peer_id, file_id, &transfer).await;
+            return;
+        };
+
+        match reply {
+            FileReply::Rejected(reason) => {
+                // 拒绝是对端主动发的帧，它自己知道结果，不用回 FILE_ERROR。
+                self.settle_outgoing(
+                    &owner,
+                    &store,
+                    &peer_id,
+                    &msg_id,
+                    file_id,
+                    crate::net::file::FileState::Rejected,
+                    Some(&reason),
+                )
+                .await;
+                self.unregister(&peer_id, file_id, &transfer).await;
+                return;
+            }
+            FileReply::Error(reason) => {
+                let state = if reason == "canceled" {
+                    crate::net::file::FileState::Canceled
+                } else {
+                    crate::net::file::FileState::Failed
+                };
+                // 本端取消（cancel_file 塞回的 canceled）对端并不知道，必须告诉它；
+                // 对端自己报的错再回显一次也无害（它那头没有在途传输，会静默忽略）。
+                let error = P2pMsg::FileError(FileError {
+                    file_id,
+                    reason: reason.clone(),
+                });
+                let _ = writer.lock().await.send(&error).await;
+                self.settle_outgoing(
+                    &owner,
+                    &store,
+                    &peer_id,
+                    &msg_id,
+                    file_id,
+                    state,
+                    Some(&reason),
+                )
+                .await;
+                self.unregister(&peer_id, file_id, &transfer).await;
+                return;
+            }
+            FileReply::Accepted => {}
+        }
+
+        // 对方同意 → 消息算"送达"（传输成败是另一件事，走 fileMeta.state）。
+        if let (Some(owner), Some(store)) = (&owner, &store) {
+            let _ = store
+                .mark_status(owner, &msg_id, MessageStatus::Delivered)
+                .await;
+            self.emit_status(&peer_id, &msg_id, MessageStatus::Delivered);
+            let _ = store
+                .update_file_state(
+                    owner,
+                    &msg_id,
+                    crate::net::file::FileState::Transferring.as_str(),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+        }
+        self.emit_file_state(
+            &peer_id,
+            &msg_id,
+            file_id,
+            crate::net::file::FileState::Transferring.as_str(),
+            None,
+        );
+
+        // ---- 逐块发送 ----
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(err) => {
+                self.settle_outgoing(
+                    &owner,
+                    &store,
+                    &peer_id,
+                    &msg_id,
+                    file_id,
+                    crate::net::file::FileState::Failed,
+                    Some("io_error"),
+                )
+                .await;
+                eprintln!("[peerline] 打开源文件失败（{name}）：{err}");
+                self.unregister(&peer_id, file_id, &transfer).await;
+                return;
+            }
+        };
+
+        let mut buffer = vec![0u8; CHUNK_SIZE];
+        let mut seq: u32 = 0;
+        let mut transferred: u64 = 0;
+        let mut last_event = Instant::now() - EVENT_MIN_INTERVAL;
+        let mut last_event_transferred: u64 = 0;
+        let mut failure: Option<(&'static str, Option<String>)> = None;
+
+        loop {
+            // 取消/断线检查在**块边界**：64 KiB 一块的发送耗时亚毫秒级，
+            // 界面取消的延迟体感为零；跨块持锁才是要避免的事。
+            if let Some(reason) = transfer.take_cancel_reason() {
+                failure = Some((reason, None));
+                break;
+            }
+
+            let read = match file.read(&mut buffer).await {
+                Ok(0) => break, // 读完了
+                Ok(read) => read,
+                Err(err) => {
+                    eprintln!("[peerline] 读源文件失败（{name}）：{err}");
+                    failure = Some(("io_error", None));
+                    break;
+                }
+            };
+
+            let mut body = Vec::with_capacity(FileChunkHeader::LEN + read);
+            body.extend_from_slice(&FileChunkHeader { file_id, seq }.encode());
+            body.extend_from_slice(&buffer[..read]);
+
+            if writer
+                .lock()
+                .await
+                .send_raw(FILE_CHUNK, &body)
+                .await
+                .is_err()
+            {
+                failure = Some(("io_error", None));
+                break;
+            }
+
+            seq += 1;
+            transferred += read as u64;
+
+            // 进度节流（协议口径 100ms / 1%）：3200 块逐块推事件会把 WebView 打满。
+            let now = Instant::now();
+            let step = (transferred - last_event_transferred) as f64 / size.max(1) as f64;
+            if now.duration_since(last_event) >= EVENT_MIN_INTERVAL || step >= EVENT_MIN_STEP {
+                let elapsed = now.duration_since(last_event).as_secs_f64().max(0.001);
+                let bps = ((transferred - last_event_transferred) as f64 / elapsed) as u64;
+                let _ = self.events.send(MsgEvent::FileProgress {
+                    peer_id: peer_id.clone(),
+                    msg_id: msg_id.clone(),
+                    file_id,
+                    transferred,
+                    total: size,
+                    bps,
+                });
+                last_event = now;
+                last_event_transferred = transferred;
+            }
+        }
+
+        if let Some((reason, _)) = failure {
+            // 主动取消要对端知道（它也要清状态）；断线则发不出去，静默即可。
+            let state = if reason == "canceled" {
+                crate::net::file::FileState::Canceled
+            } else {
+                crate::net::file::FileState::Failed
+            };
+            let error = P2pMsg::FileError(FileError {
+                file_id,
+                reason: reason.to_owned(),
+            });
+            let _ = writer.lock().await.send(&error).await;
+            self.settle_outgoing(
+                &owner,
+                &store,
+                &peer_id,
+                &msg_id,
+                file_id,
+                state,
+                Some(reason),
+            )
+            .await;
+            self.unregister(&peer_id, file_id, &transfer).await;
+            return;
+        }
+
+        // ---- DONE：含义是"我发完了"，成败由接收方校验决定（协议 §4.3）----
+        let done = P2pMsg::FileDone(FileDone {
+            file_id,
+            sha256: sha_hex.clone(),
+        });
+        if writer.lock().await.send(&done).await.is_err() {
+            self.settle_outgoing(
+                &owner,
+                &store,
+                &peer_id,
+                &msg_id,
+                file_id,
+                crate::net::file::FileState::Failed,
+                Some("io_error"),
+            )
+            .await;
+            self.unregister(&peer_id, file_id, &transfer).await;
+            return;
+        }
+
+        // 发送方的"完成"是乐观态：若接收方随后校验失败回 FILE_ERROR，
+        // handle_file_error 会把它改回 failed。
+        self.settle_outgoing(
+            &owner,
+            &store,
+            &peer_id,
+            &msg_id,
+            file_id,
+            crate::net::file::FileState::Done,
+            None,
+        )
+        .await;
+        if let (Some(owner), Some(store)) = (&owner, &store) {
+            let _ = store
+                .upsert_file(
+                    owner,
+                    &FileCacheRecord {
+                        file_id,
+                        name,
+                        size,
+                        sha256: sha_hex,
+                        local_path: path.to_string_lossy().to_string(),
+                        direction: "out".to_owned(),
+                        state: "done".to_owned(),
+                        ts: now_millis(),
+                    },
+                )
+                .await;
+        }
+        self.unregister(&peer_id, file_id, &transfer).await;
+    }
+
+    /// 接收方同意：登记写盘上下文，回 `FILE_ACCEPT`。
+    pub async fn accept_file(&self, peer_id: &str, file_id: u32) -> Result<(), String> {
+        let owner = self.owner_id().await.ok_or("尚未登录")?;
+        let store = self.store().await.ok_or("本地库不可用")?;
+        let link = self
+            .links
+            .lock()
+            .await
+            .get(peer_id)
+            .cloned()
+            .ok_or("连接已断开")?;
+
+        let key = (peer_id.to_owned(), file_id);
+        let Some(offer) = self.incoming.lock().await.remove(&key) else {
+            return Err("该文件已失效（发送方可能已取消或超时）".to_owned());
+        };
+
+        let accept = P2pMsg::FileAccept(FileAccept { file_id });
+        if link.writer.lock().await.send(&accept).await.is_err() {
+            // 回执发不出去 = 连接死了：提议作废，界面按失败处理。
+            let _ = store
+                .update_file_state(
+                    &owner,
+                    &offer.msg_id,
+                    crate::net::file::FileState::Failed.as_str(),
+                    Some("io_error"),
+                    None,
+                    None,
+                )
+                .await;
+            self.emit_file_state(
+                peer_id,
+                &offer.msg_id,
+                file_id,
+                crate::net::file::FileState::Failed.as_str(),
+                Some("io_error"),
+            );
+            return Err("连接已断开".to_owned());
+        }
+
+        // `.part` 与正式文件同目录（同一文件系统内 rename 才是原子的）：
+        // `<files_dir>/<sha16>/<名字>.part`。
+        let dir = crate::config::files_dir().join(&offer.sha256[..16.min(offer.sha256.len())]);
+        std::fs::create_dir_all(&dir).map_err(|err| format!("创建目录失败：{err}"))?;
+        let part_path = dir.join(format!("{}.part", offer.name));
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .map_err(|err| format!("创建临时文件失败：{err}"))?;
+
+        let ctx = RecvContext {
+            msg_id: offer.msg_id.clone(),
+            file,
+            expected_seq: 0,
+            sha: ring::digest::Context::new(&ring::digest::SHA256),
+            transferred: 0,
+            gap: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_reason: std::sync::Mutex::new(None),
+            last_event: Instant::now() - EVENT_MIN_INTERVAL,
+            last_event_transferred: 0,
+            part_path,
+            name: offer.name.clone(),
+            size: offer.size,
+            expected_sha: offer.sha256.clone(),
+        };
+
+        self.receiving.lock().await.insert(key, ctx);
+
+        let _ = store
+            .update_file_state(
+                &owner,
+                &offer.msg_id,
+                crate::net::file::FileState::Transferring.as_str(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        self.emit_file_state(
+            peer_id,
+            &offer.msg_id,
+            file_id,
+            crate::net::file::FileState::Transferring.as_str(),
+            None,
+        );
+        Ok(())
+    }
+
+    /// 接收方拒绝。`reason` 是给发送方看的说明文案。
+    pub async fn reject_file(
+        &self,
+        peer_id: &str,
+        file_id: u32,
+        reason: &str,
+    ) -> Result<(), String> {
+        let owner = self.owner_id().await.ok_or("尚未登录")?;
+        let store = self.store().await.ok_or("本地库不可用")?;
+        let link = self
+            .links
+            .lock()
+            .await
+            .get(peer_id)
+            .cloned()
+            .ok_or("连接已断开")?;
+
+        let key = (peer_id.to_owned(), file_id);
+        let Some(offer) = self.incoming.lock().await.remove(&key) else {
+            return Err("该文件已失效".to_owned());
+        };
+
+        let reject = P2pMsg::FileReject(FileReject {
+            file_id,
+            reason: reason.to_owned(),
+        });
+        let _ = link.writer.lock().await.send(&reject).await;
+
+        let _ = store
+            .update_file_state(
+                &owner,
+                &offer.msg_id,
+                crate::net::file::FileState::Rejected.as_str(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        self.emit_file_state(
+            peer_id,
+            &offer.msg_id,
+            file_id,
+            crate::net::file::FileState::Rejected.as_str(),
+            None,
+        );
+        Ok(())
+    }
+
+    /// 取消一条传输（发送方或接收方均可）。返回是否找到在途传输。
+    pub async fn cancel_file(&self, peer_id: &str, file_id: u32) -> bool {
+        let key = (peer_id.to_owned(), file_id);
+
+        // 发送侧：置取消原因；等 OFFER 表态的任务会被提前唤醒，
+        // 传块中的任务在下一个块边界退出并发 FILE_ERROR{canceled}。
+        if let Some(transfer) = self.transfers.lock().await.get(&key) {
+            transfer.request_cancel("canceled");
+            // OFFER 等待阶段没有循环可退，直接把等待者叫醒。
+            if let Some(reply) = self.file_waiters.lock().await.remove(&key) {
+                let _ = reply.send(FileReply::Error("canceled".to_owned()));
+            }
+            return true;
+        }
+
+        // 接收侧：置取消原因；块处理循环在下一个块（或超时的块间隔）里清理。
+        // 这里同时把墓碑登记上，避免迟到的块被判成协议违规。
+        if let Some(ctx) = self.receiving.lock().await.get(&key) {
+            ctx.request_cancel("canceled");
+            return true;
+        }
+
+        false
+    }
+
+    /// 收到对端发来的 `FILE_OFFER`：复核 → 落库 → 登记提议 → 上屏。
+    async fn handle_file_offer(
+        &self,
+        peer_id: &str,
+        offer: FileOffer,
+        writer: &Arc<Mutex<P2pWriter>>,
+    ) {
+        let key = (peer_id.to_owned(), offer.file_id);
+
+        let reject = |reason: &str| -> FileError {
+            FileError {
+                file_id: offer.file_id,
+                reason: reason.to_owned(),
+            }
+        };
+
+        // 尺寸与块大小以**本端**上限为准：对端可能是改过的客户端。
+        if offer.size > MAX_FILE_SIZE {
+            let _ = writer
+                .lock()
+                .await
+                .send(&P2pMsg::FileError(reject("file_too_large")))
+                .await;
+            return;
+        }
+        if offer.chunk_size != CHUNK_SIZE as u32 {
+            let _ = writer
+                .lock()
+                .await
+                .send(&P2pMsg::FileError(reject("protocol_violation")))
+                .await;
+            return;
+        }
+        // 闪照图片走加密通道，T4.8 才接入；先明确拒绝而不是静默当普通文件收。
+        if offer.burn == Some(true) || offer.aes_key.is_some() {
+            let _ = writer
+                .lock()
+                .await
+                .send(&P2pMsg::FileError(reject("protocol_violation")))
+                .await;
+            return;
+        }
+
+        // 重复提议（同 key 在途）：静默丢弃，不重复落库。
+        if self.transfers.lock().await.contains_key(&key)
+            || self.receiving.lock().await.contains_key(&key)
+            || self.incoming.lock().await.contains_key(&key)
+        {
+            return;
+        }
+
+        let Some(owner) = self.owner_id().await else {
+            let _ = writer
+                .lock()
+                .await
+                .send(&P2pMsg::FileError(reject("io_error")))
+                .await;
+            return;
+        };
+        let Some(store) = self.store().await else {
+            // 没有本地库就没有"收下的东西"可言：宁可拒收，不假装接住。
+            let _ = writer
+                .lock()
+                .await
+                .send(&P2pMsg::FileError(reject("io_error")))
+                .await;
+            return;
+        };
+
+        let name = sanitize_file_name(&offer.name);
+        let msg_type = if is_image_name(&name) {
+            "image"
+        } else {
+            "file"
+        };
+        let ts = now_millis();
+        let msg_id = uuid::Uuid::new_v4().to_string();
+
+        let stored = StoredMessage {
+            msg_id: msg_id.clone(),
+            conv_id: peer_id.to_owned(),
+            direction: "in".to_owned(),
+            content: String::new(),
+            ts,
+            // 提议本身已经收到了；传输成败在 fileMeta 里另说。
+            status: MessageStatus::Delivered.as_str().to_owned(),
+            msg_type: msg_type.to_owned(),
+            file_meta: Some(FileMeta {
+                name: name.clone(),
+                size: offer.size,
+                sha256: offer.sha256.clone(),
+                chunk_size: offer.chunk_size,
+                file_id: offer.file_id,
+                state: crate::net::file::FileState::Offered.as_str().to_owned(),
+                reason: None,
+                transferred: 0,
+                local_path: None,
+            }),
+        };
+
+        match store.insert_message(&owner, &stored).await {
+            // false = 对端重发了同一提议：不重复上屏。
+            Ok(false) => return,
+            Ok(true) => {
+                let _ = store
+                    .touch_conversation(&owner, peer_id, ts, &file_preview(&name, msg_type), 1)
+                    .await;
+                let _ = self.events.send(MsgEvent::New {
+                    peer_id: peer_id.to_owned(),
+                    message: Box::new(stored),
+                });
+            }
+            Err(err) => {
+                // 落不了库就没法记录这个提议：按 I/O 错误拒收，让对端也停表。
+                eprintln!("[peerline] 文件提议落库失败（{peer_id}）：{err}");
+                let _ = writer
+                    .lock()
+                    .await
+                    .send(&P2pMsg::FileError(reject("io_error")))
+                    .await;
+                return;
+            }
+        }
+
+        self.incoming.lock().await.insert(
+            key,
+            IncomingOffer {
+                msg_id,
+                name,
+                size: offer.size,
+                sha256: offer.sha256,
+            },
+        );
+    }
+
+    /// 收到一个文件块。写盘、哈希、进度全部在这里。
+    async fn handle_inbound_chunk(&self, peer_id: &str, header: FileChunkHeader, data: Vec<u8>) {
+        let key = (peer_id.to_owned(), header.file_id);
+
+        let mut ctxs = self.receiving.lock().await;
+        let Some(ctx) = ctxs.get_mut(&key) else {
+            drop(ctxs);
+
+            // 取消墓碑：迟到的块静默丢弃（取消是本端主动行为，别回错误吓对端）。
+            if self.canceled_keys.lock().await.contains(&key) {
+                return;
+            }
+
+            // 未接受就收到块 = 协议违规（协议 §4.3）。
+            // 不"先收着"：那是给了对方一条不点接收也能写盘的通道。
+            if let Some(link) = self.links.lock().await.get(peer_id).cloned() {
+                let error = P2pMsg::FileError(FileError {
+                    file_id: header.file_id,
+                    reason: "protocol_violation".to_owned(),
+                });
+                let _ = link.writer.lock().await.send(&error).await;
+            }
+            return;
+        };
+
+        // 取消检查：本端点了取消，就地清理（对端回 FILE_ERROR 后它也停表）。
+        if let Some(reason) = ctx.take_cancel_reason() {
+            let msg_id = ctx.msg_id.clone();
+            let part = ctx.part_path.clone();
+            let file_id = header.file_id;
+            ctxs.remove(&key);
+            drop(ctxs);
+            self.canceled_keys.lock().await.insert(key.clone());
+
+            let _ = std::fs::remove_file(&part);
+            self.finish_inbound(
+                peer_id,
+                &msg_id,
+                file_id,
+                crate::net::file::FileState::Canceled,
+                Some(reason),
+                None,
+            )
+            .await;
+            if let Some(link) = self.links.lock().await.get(peer_id).cloned() {
+                let error = P2pMsg::FileError(FileError {
+                    file_id,
+                    reason: reason.to_owned(),
+                });
+                let _ = link.writer.lock().await.send(&error).await;
+            }
+            return;
+        }
+
+        // 块超长：改过的客户端才会发，按协议违规断这条传输。
+        if data.len() > CHUNK_SIZE {
+            let msg_id = ctx.msg_id.clone();
+            ctxs.remove(&key);
+            drop(ctxs);
+            self.fail_inbound(peer_id, &msg_id, header.file_id, "protocol_violation")
+                .await;
+            return;
+        }
+
+        // 只接受 `seq == 期望值`：乱序即 gap，DONE 时直接判失败（协议没有补块请求）。
+        if header.seq != ctx.expected_seq {
+            ctx.gap = true;
+            eprintln!(
+                "[peerline] 乱序块（{} 期望 {} 实际 {}），丢弃",
+                ctx.name, ctx.expected_seq, header.seq
+            );
+            return;
+        }
+
+        let write_result = ctx.file.write_all(&data).and_then(|_| ctx.file.flush());
+        if let Err(err) = write_result {
+            let reason = if err.raw_os_error() == Some(112) {
+                // ERROR_DISK_FULL：比笼统的 io_error 更能让人看懂该去删点什么。
+                "disk_full"
+            } else {
+                "io_error"
+            };
+            let msg_id = ctx.msg_id.clone();
+            ctxs.remove(&key);
+            drop(ctxs);
+            self.fail_inbound(peer_id, &msg_id, header.file_id, reason)
+                .await;
+            return;
+        }
+
+        ctx.sha.update(&data);
+        ctx.transferred += data.len() as u64;
+        ctx.expected_seq += 1;
+
+        let now = Instant::now();
+        let step = (ctx.transferred - ctx.last_event_transferred) as f64 / ctx.size.max(1) as f64;
+        if now.duration_since(ctx.last_event) >= EVENT_MIN_INTERVAL || step >= EVENT_MIN_STEP {
+            let elapsed = now.duration_since(ctx.last_event).as_secs_f64().max(0.001);
+            let bps = ((ctx.transferred - ctx.last_event_transferred) as f64 / elapsed) as u64;
+            let _ = self.events.send(MsgEvent::FileProgress {
+                peer_id: peer_id.to_owned(),
+                msg_id: ctx.msg_id.clone(),
+                file_id: header.file_id,
+                transferred: ctx.transferred,
+                total: ctx.size,
+                bps,
+            });
+            ctx.last_event = now;
+            ctx.last_event_transferred = ctx.transferred;
+        }
+    }
+
+    /// 收到 `FILE_DONE`：校验 → 转正 / 判失败。
+    async fn handle_file_done(
+        &self,
+        peer_id: &str,
+        done: FileDone,
+        writer: &Arc<Mutex<P2pWriter>>,
+    ) {
+        let key = (peer_id.to_owned(), done.file_id);
+        let Some(ctx) = self.receiving.lock().await.remove(&key) else {
+            // 没有在途接收却收到 DONE：协议违规。
+            let error = P2pMsg::FileError(FileError {
+                file_id: done.file_id,
+                reason: "protocol_violation".to_owned(),
+            });
+            let _ = writer.lock().await.send(&error).await;
+            return;
+        };
+
+        let _ = ctx.file.sync_all();
+
+        let blocks_ok = !ctx.gap;
+        let hash_ok =
+            ctx.expected_sha == done.sha256 && digest_hex(&ctx.sha.finish()) == ctx.expected_sha;
+
+        let msg_id = ctx.msg_id.clone();
+        let file_id = done.file_id;
+
+        if !(blocks_ok && hash_ok) {
+            let _ = std::fs::remove_file(&ctx.part_path);
+            self.finish_inbound(
+                peer_id,
+                &msg_id,
+                file_id,
+                crate::net::file::FileState::Failed,
+                Some("sha256_mismatch"),
+                None,
+            )
+            .await;
+            let error = P2pMsg::FileError(FileError {
+                file_id,
+                reason: "sha256_mismatch".to_owned(),
+            });
+            let _ = writer.lock().await.send(&error).await;
+            return;
+        }
+
+        // 校验通过才改名转正。目标目录按 sha 前 16 位隔离：同名不同内容的文件
+        // 互不覆盖（data-model §3.4）。
+        let dir = ctx
+            .part_path
+            .parent()
+            .expect(".part 必有父目录")
+            .to_path_buf();
+        let final_path = dir.join(&ctx.name);
+        if let Err(err) = std::fs::rename(&ctx.part_path, &final_path) {
+            eprintln!("[peerline] 文件转正失败（{}）：{err}", ctx.name);
+            let _ = std::fs::remove_file(&ctx.part_path);
+            self.fail_inbound(peer_id, &msg_id, file_id, "io_error")
+                .await;
+            return;
+        }
+
+        self.finish_inbound(
+            peer_id,
+            &msg_id,
+            file_id,
+            crate::net::file::FileState::Done,
+            None,
+            Some(final_path.to_string_lossy().to_string()),
+        )
+        .await;
+
+        // file_cache 是"这个 fileId 最后落在哪"的索引（打开文件夹用），
+        // 元数据从接收上下文里来，不编造。
+        if let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) {
+            let _ = store
+                .upsert_file(
+                    &owner,
+                    &FileCacheRecord {
+                        file_id,
+                        name: ctx.name.clone(),
+                        size: ctx.size,
+                        sha256: ctx.expected_sha.clone(),
+                        local_path: final_path.to_string_lossy().to_string(),
+                        direction: "in".to_owned(),
+                        state: "done".to_owned(),
+                        ts: now_millis(),
+                    },
+                )
+                .await;
+        }
+    }
+
+    /// 对端发来 `FILE_ERROR`：表态阶段 → 唤醒等待者；传输阶段 → 双方各自收尾。
+    async fn handle_file_error(&self, peer_id: &str, error: FileError) {
+        let key = (peer_id.to_owned(), error.file_id);
+        let reason = error.reason.clone();
+
+        // 表态阶段：等待者直接拿结果。
+        if let Some(reply) = self.file_waiters.lock().await.remove(&key) {
+            let _ = reply.send(FileReply::Error(reason));
+            return;
+        }
+
+        // 传输阶段（本端是发送方）：对端取消了或校验失败了。
+        if let Some(transfer) = self.transfers.lock().await.remove(&key) {
+            let state = if reason == "canceled" {
+                crate::net::file::FileState::Canceled
+            } else {
+                crate::net::file::FileState::Failed
+            };
+            if let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) {
+                let _ = store
+                    .update_file_state(
+                        &owner,
+                        &transfer.msg_id,
+                        state.as_str(),
+                        Some(&reason),
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            self.emit_file_state(
+                peer_id,
+                &transfer.msg_id,
+                error.file_id,
+                state.as_str(),
+                Some(&reason),
+            );
+            return;
+        }
+
+        // 传输阶段（本端是接收方）：对端主动报错（少见，通常是它出 IO 错）。
+        if let Some(ctx) = self.receiving.lock().await.remove(&key) {
+            let _ = std::fs::remove_file(&ctx.part_path);
+            self.finish_inbound(
+                peer_id,
+                &ctx.msg_id,
+                error.file_id,
+                crate::net::file::FileState::Failed,
+                Some(&reason),
+                None,
+            )
+            .await;
+            return;
+        }
+
+        // 表态阶段的接收提议：发送方取消 / 超时后，卡片不能永远挂在「接收 / 拒绝」。
+        if let Some(offer) = self.incoming.lock().await.remove(&key) {
+            let state = if reason == "canceled" {
+                crate::net::file::FileState::Canceled
+            } else {
+                crate::net::file::FileState::Failed
+            };
+            self.finish_inbound(
+                peer_id,
+                &offer.msg_id,
+                error.file_id,
+                state,
+                Some(&reason),
+                None,
+            )
+            .await;
+        }
+    }
+
+    /// 连接断开：这条连接上的所有在途传输作废。
+    async fn fail_peer_transfers(&self, peer_id: &str) {
+        let keys: Vec<(String, u32)> = self
+            .transfers
+            .lock()
+            .await
+            .keys()
+            .filter(|(peer, _)| peer == peer_id)
+            .cloned()
+            .collect();
+
+        for key in keys {
+            if let Some(reply) = self.file_waiters.lock().await.remove(&key) {
+                // 还在等表态：唤醒发送任务，让它按统一路径收尾。
+                let _ = reply.send(FileReply::Error("io_error".to_owned()));
+            }
+            if let Some(transfer) = self.transfers.lock().await.remove(&key) {
+                // 传块中：请求取消（原因 = 连接断开），循环退出时会按此收尾。
+                transfer.request_cancel("io_error");
+            }
+        }
+
+        let recv_keys: Vec<(String, u32)> = self
+            .receiving
+            .lock()
+            .await
+            .keys()
+            .filter(|(peer, _)| peer == peer_id)
+            .cloned()
+            .collect();
+
+        for key in recv_keys {
+            if let Some(ctx) = self.receiving.lock().await.remove(&key) {
+                let _ = std::fs::remove_file(&ctx.part_path);
+                self.finish_inbound(
+                    peer_id,
+                    &ctx.msg_id,
+                    key.1,
+                    crate::net::file::FileState::Failed,
+                    Some("io_error"),
+                    None,
+                )
+                .await;
+            }
+        }
+
+        // 未表态的提议：对方断线后无法再完成，按失败收尾，不让卡片永远挂在"接收/拒绝"。
+        let offer_keys: Vec<(String, u32)> = self
+            .incoming
+            .lock()
+            .await
+            .keys()
+            .filter(|(peer, _)| peer == peer_id)
+            .cloned()
+            .collect();
+        for key in offer_keys {
+            if let Some(offer) = self.incoming.lock().await.remove(&key) {
+                self.finish_inbound(
+                    peer_id,
+                    &offer.msg_id,
+                    key.1,
+                    crate::net::file::FileState::Failed,
+                    Some("io_error"),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// 发送侧统一收尾：落库 + 广播状态。
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_outgoing(
+        &self,
+        owner: &Option<String>,
+        store: &Option<LocalStore>,
+        peer_id: &str,
+        msg_id: &str,
+        file_id: u32,
+        state: crate::net::file::FileState,
+        reason: Option<&str>,
+    ) {
+        if let (Some(owner), Some(store)) = (owner, store) {
+            let _ = store
+                .update_file_state(owner, msg_id, state.as_str(), reason, None, None)
+                .await;
+        }
+        self.emit_file_state(peer_id, msg_id, file_id, state.as_str(), reason);
+    }
+
+    /// 接收侧统一收尾：落库（含最终路径）+ 广播。
+    ///
+    /// `file_cache` 的登记不在这里——它需要文件名/大小/哈希，只有 `FILE_DONE`
+    /// 的上下文里才有，由 [`Self::handle_file_done`] 在校验通过后自己登记。
+    async fn finish_inbound(
+        &self,
+        peer_id: &str,
+        msg_id: &str,
+        file_id: u32,
+        state: crate::net::file::FileState,
+        reason: Option<&str>,
+        local_path: Option<String>,
+    ) {
+        if let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) {
+            let _ = store
+                .update_file_state(
+                    &owner,
+                    msg_id,
+                    state.as_str(),
+                    reason,
+                    None,
+                    local_path.as_deref(),
+                )
+                .await;
+        }
+        self.emit_file_state(peer_id, msg_id, file_id, state.as_str(), reason);
+    }
+
+    /// 接收侧失败收尾（删 `.part` + 落库 + 广播 + 回对端）。
+    async fn fail_inbound(&self, peer_id: &str, msg_id: &str, file_id: u32, reason: &str) {
+        self.emit_file_state(
+            peer_id,
+            msg_id,
+            file_id,
+            crate::net::file::FileState::Failed.as_str(),
+            Some(reason),
+        );
+        if let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) {
+            let _ = store
+                .update_file_state(
+                    &owner,
+                    msg_id,
+                    crate::net::file::FileState::Failed.as_str(),
+                    Some(reason),
+                    None,
+                    None,
+                )
+                .await;
+        }
+    }
+
+    /// 从在途表里摘除一条发送侧传输。
+    async fn unregister(&self, peer_id: &str, file_id: u32, transfer: &Arc<ActiveTransfer>) {
+        let mut transfers = self.transfers.lock().await;
+        // 只摘"自己这条"：同一 fileId 可能已被新一轮传输顶替。
+        if transfers
+            .get(&(peer_id.to_owned(), file_id))
+            .is_some_and(|current| Arc::ptr_eq(current, transfer))
+        {
+            transfers.remove(&(peer_id.to_owned(), file_id));
+        }
+        self.file_waiters
+            .lock()
+            .await
+            .remove(&(peer_id.to_owned(), file_id));
+    }
+
+    /// 清理一条发起失败的传输（OFFER 都没发出去）。
+    async fn cleanup_transfer(
+        &self,
+        owner: &str,
+        peer_id: &str,
+        transfer: &Arc<ActiveTransfer>,
+        file_id: u32,
+        reason: &str,
+    ) {
+        self.settle_outgoing(
+            &Some(owner.to_owned()),
+            &self.store().await,
+            peer_id,
+            &transfer.msg_id,
+            file_id,
+            crate::net::file::FileState::Failed,
+            Some(reason),
+        )
+        .await;
+        self.unregister(peer_id, file_id, transfer).await;
+    }
+
+    fn emit_file_state(
+        &self,
+        peer_id: &str,
+        msg_id: &str,
+        file_id: u32,
+        state: &str,
+        reason: Option<&str>,
+    ) {
+        let _ = self.events.send(MsgEvent::FileState {
+            peer_id: peer_id.to_owned(),
+            msg_id: msg_id.to_owned(),
+            file_id,
+            state: state.to_owned(),
+            reason: reason.map(str::to_owned),
         });
     }
 }

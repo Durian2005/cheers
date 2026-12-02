@@ -271,6 +271,8 @@ async fn 重复消息只落一条_第二次返回false() {
         content: "重传".to_owned(),
         ts: 1,
         status: "delivered".to_owned(),
+        msg_type: "text".to_owned(),
+        file_meta: None,
     };
 
     assert!(
@@ -419,6 +421,8 @@ async fn 换账号看不到上一个账号的消息() {
         content: "只给 alice 看".to_owned(),
         ts: 1,
         status: "delivered".to_owned(),
+        msg_type: "text".to_owned(),
+        file_meta: None,
     };
 
     store.insert_message("alice", &message).await.unwrap();

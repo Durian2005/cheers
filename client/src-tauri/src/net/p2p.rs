@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
-use peerline_protocol::msg::{Bye, Hello, P2pMsg};
+use peerline_protocol::msg::{Bye, FileChunkHeader, Hello, P2pMsg, FILE_CHUNK};
 use peerline_protocol::tls::{
     build_client_config_mtls, build_server_config_mtls, peer_fingerprint, TlsError,
 };
@@ -353,13 +353,42 @@ pub struct P2pReader {
     half: tokio::io::ReadHalf<Box<dyn PeerIo>>,
 }
 
+/// 读到的一帧：JSON 消息，或文件块（`FILE_CHUNK` 不走 JSON，协议 §4.1）。
+#[derive(Debug)]
+pub enum P2pInbound {
+    /// 普通消息（走 `P2pMsg` 的编解码）。
+    Message(P2pMsg),
+    /// 文件块：8 字节头 + 裸数据。
+    Chunk {
+        /// 块归属与序号。
+        header: FileChunkHeader,
+        /// 块数据（不含 8 字节头）。
+        data: Vec<u8>,
+    },
+}
+
 impl P2pReader {
     /// 读一帧。未知 type 返回 `Ok(None)`（向前兼容）。
     ///
     /// 返回 `Err` 即连接已不可用（对端关闭、网络断、帧非法），调用方应丢弃这条链路。
-    pub async fn recv(&mut self) -> Result<Option<P2pMsg>, P2pError> {
+    pub async fn recv(&mut self) -> Result<Option<P2pInbound>, P2pError> {
         let (header, body) = read_frame(&mut self.half).await?;
-        P2pMsg::decode(header.ty, &body).map_err(|err| P2pError::Protocol(err.to_string()))
+
+        // FILE_CHUNK 必须在消息枚举之前分流：它的负载不是 JSON，
+        // 送进 P2pMsg::decode 会失败，而"未知 type 丢弃"会让文件传输
+        // 表现为"接收方收不到任何块"——静默丢数据比报错难查得多。
+        if header.ty == FILE_CHUNK {
+            let (chunk_header, data) = FileChunkHeader::decode(&body)
+                .ok_or_else(|| P2pError::Protocol("FILE_CHUNK 负载不足 8 字节头".to_owned()))?;
+            return Ok(Some(P2pInbound::Chunk {
+                header: chunk_header,
+                data: data.to_vec(),
+            }));
+        }
+
+        P2pMsg::decode(header.ty, &body)
+            .map(|msg| msg.map(P2pInbound::Message))
+            .map_err(|err| P2pError::Protocol(err.to_string()))
     }
 }
 
@@ -378,6 +407,18 @@ impl P2pWriter {
     /// 写一帧。
     pub async fn send(&mut self, msg: &P2pMsg) -> Result<(), P2pError> {
         write_msg(&mut self.half, msg).await
+    }
+
+    /// 写一帧**裸二进制**负载（`FILE_CHUNK(33)` 专用，协议 §4.1）。
+    ///
+    /// 文件块不走 JSON：`msg::P2pMsg` 的编码器只会产 JSON，而块的负载是
+    /// `fileId|seq|data` 拼出的裸字节。这里绕过消息枚举直接写帧，
+    /// 头部校验（版本、长度上限）仍走同一套 `Header::validate`，不会放松。
+    pub async fn send_raw(&mut self, ty: u8, body: &[u8]) -> Result<(), P2pError> {
+        let header = Header::new(ty, body.len() as u32);
+        header.validate()?;
+        write_frame(&mut self.half, header, body).await?;
+        Ok(())
     }
 }
 

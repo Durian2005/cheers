@@ -256,10 +256,15 @@ export interface StoredMessage {
   convId: string
   /** `out` 自己发的 / `in` 收到的。 */
   direction: 'out' | 'in'
+  /** 文本内容；文件消息为空串。 */
   content: string
   /** 毫秒时间戳。 */
   ts: number
   status: MessageStatus
+  /** `text` / `file` / `image`。旧历史缺省按 `text` 处理。 */
+  msgType?: MessageKind
+  /** 文件元数据；文本消息没有。 */
+  fileMeta?: FileMeta
 }
 
 /** 会话列表一行（服务端不参与，来自本地库）。 */
@@ -361,4 +366,137 @@ export async function queuedCount(): Promise<number> {
 export async function ensureP2pSession(friendId: string): Promise<P2pReply> {
   if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
   return invoke<P2pReply>('p2p_ensure_session', { friendId })
+}
+
+// ---------------------------------------------------------------------------
+// 文件域（T4.2–T4.4）。类型与 Rust 侧 `FileSendReply` / `FileOpReply` /
+// `ImagePreviewReply` / `MsgEvent::File*` 一一对应。
+// ---------------------------------------------------------------------------
+
+/** 文件传输阶段（data-model §3.1 `fileMeta.state`）。 */
+export type FileState =
+  | 'offered'
+  | 'transferring'
+  | 'done'
+  | 'failed'
+  | 'canceled'
+  | 'rejected'
+
+/** 文件消息的传输元数据。字段与 Rust 侧 `FileMeta` 逐字对应。 */
+export interface FileMeta {
+  name: string
+  size: number
+  sha256: string
+  chunkSize: number
+  fileId: number
+  state: FileState
+  reason?: string
+  transferred: number
+  localPath?: string
+}
+
+/** 消息类型。旧历史缺省按 `text` 处理。 */
+export type MessageKind = 'text' | 'file' | 'image'
+
+/** 发送文件的返回。`ok` 只表示"已受理"，进度靠 `file:progress` 事件。 */
+export interface FileSendResult {
+  ok: boolean
+  /** `peer_offline` / `too_large` / `not_found` / `storage` / `connection_lost` / … */
+  code?: string
+  message?: string
+  msgId?: string
+  fileId?: number
+  total?: number
+  msgType?: MessageKind
+}
+
+/** 接收 / 拒绝 / 取消的统一返回。 */
+export interface FileOpResult {
+  ok: boolean
+  message?: string
+}
+
+/** 图片内联预览的返回。`too_large` 时界面降级为文件卡片。 */
+export interface ImagePreviewResult {
+  ok: boolean
+  code?: string
+  /** `data:image/png;base64,…`，直接给 `<img :src>`。 */
+  dataUrl?: string
+  size?: number
+}
+
+/**
+ * 发送一个文件（FR-FL1）。超过 200 MB 在 Rust 侧就被拒（FR-FL7）。
+ * 受理后传输在后台进行，卡片状态由 `file:progress` / `file:state` 事件驱动。
+ */
+export async function sendFile(friendId: string, path: string): Promise<FileSendResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
+  return invoke<FileSendResult>('send_file', { friendId, path })
+}
+
+/** 同意接收（FR-FL2）。 */
+export async function acceptFile(friendId: string, fileId: number): Promise<FileOpResult> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FileOpResult>('accept_file', { friendId, fileId })
+}
+
+/** 拒绝接收（FR-FL2）。发送方看到"对方已拒绝"。 */
+export async function rejectFile(friendId: string, fileId: number): Promise<FileOpResult> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FileOpResult>('reject_file', { friendId, fileId })
+}
+
+/** 取消传输（FR-FL4）。双方都可以点。 */
+export async function cancelFile(friendId: string, fileId: number): Promise<FileOpResult> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FileOpResult>('cancel_file', { friendId, fileId })
+}
+
+/**
+ * 用系统方式打开路径。`reveal=true` 时在资源管理器里定位文件（打开所在文件夹），
+ * `false` 时用默认程序打开（图片看大图用系统看图工具，不内置查看器）。
+ */
+export async function openPath(path: string, reveal: boolean): Promise<FileOpResult> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行' }
+  return invoke<FileOpResult>('open_path', { path, reveal })
+}
+
+/**
+ * 读取图片做内联预览。经 Rust 转 base64 data URL，
+ * 不用资产协议直指磁盘路径——那会把任意路径暴露成可请求的资源。
+ * 超过 8 MB 返回 `too_large`，界面降级为文件卡片。
+ */
+export async function readImagePreview(path: string): Promise<ImagePreviewResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri' }
+  return invoke<ImagePreviewResult>('read_image_preview', { path })
+}
+
+/**
+ * 系统文件选择对话框（tauri-plugin-dialog）。
+ * 单选：PRD FR-FL1 定的是"单次选择一个文件"。
+ */
+export async function pickFile(): Promise<string | null> {
+  if (!inTauri()) return null
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const picked = await open({ multiple: false, directory: false })
+  return typeof picked === 'string' ? picked : null
+}
+
+/** `file:progress` 事件载荷。节流到 100ms / 1%，只推进度条。 */
+export interface FileProgressPayload {
+  peerId: string
+  msgId: string
+  fileId: number
+  transferred: number
+  total: number
+  bps: number
+}
+
+/** `file:state` 事件载荷。阶段切换（终态必发）。 */
+export interface FileStatePayload {
+  peerId: string
+  msgId: string
+  fileId: number
+  state: FileState
+  reason?: string
 }

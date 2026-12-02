@@ -10,6 +10,7 @@
 //! 2. **索引在启动时确保存在**，不靠脚本。本地库随安装走，没人会记得跑脚本。
 //! 3. **`ownerId` 由服务端确认的登录身份决定**，不接受前端传参（FR-A3：换账号必须看不到上一个账号的数据）。
 
+pub mod files;
 pub mod local;
 
 use std::time::Duration;
@@ -23,6 +24,9 @@ pub const COLL_MESSAGES: &str = "messages";
 
 /// 会话摘要集合。
 pub const COLL_CONVERSATIONS: &str = "conversations";
+
+/// 文件传输索引集合（data-model §3.4）。
+pub const COLL_FILE_CACHE: &str = "file_cache";
 
 /// 本地库错误。
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +85,11 @@ impl LocalStore {
         self.db.collection(COLL_CONVERSATIONS)
     }
 
+    /// 文件传输索引集合。
+    pub fn file_cache(&self) -> Collection<mongodb::bson::Document> {
+        self.db.collection(COLL_FILE_CACHE)
+    }
+
     /// 删除整个本地库。
     ///
     /// 用于"清空本地数据"这类显式操作，以及测试重置。删除后同一个句柄仍可继续用
@@ -135,6 +144,21 @@ impl LocalStore {
                         IndexOptions::builder()
                             .unique(true)
                             .name(Some("uniq_owner_peer".to_owned()))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+
+        // file_cache：同一文件的重复传输只留一条记录（upsert 语义在 files.rs）。
+        self.file_cache()
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "ownerId": 1, "fileId": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .name(Some("uniq_owner_file".to_owned()))
                             .build(),
                     )
                     .build(),

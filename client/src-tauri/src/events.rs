@@ -148,8 +148,10 @@ pub fn state_name(state: &ConnState) -> &'static str {
 /// 不需要判断——消息只在有连接时才产生。
 ///
 /// 事件：
-/// - `msg:new` `{ peerId, message: { msgId, convId, direction, content, ts, status } }`
+/// - `msg:new` `{ peerId, message: { msgId, convId, direction, content, ts, status, msgType, fileMeta? } }`
 /// - `msg:status` `{ peerId, msgId, status }`
+/// - `file:progress` `{ peerId, msgId, fileId, transferred, total, bps }`（节流后，只推进度条）
+/// - `file:state` `{ peerId, msgId, fileId, state, reason? }`（阶段切换，终态必发）
 pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -168,6 +170,42 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
                         "peerId": peer_id,
                         "msgId": msg_id,
                         "status": status.as_str(),
+                    }),
+                ),
+
+                MsgEvent::FileProgress {
+                    peer_id,
+                    msg_id,
+                    file_id,
+                    transferred,
+                    total,
+                    bps,
+                } => app.emit(
+                    "file:progress",
+                    json!({
+                        "peerId": peer_id,
+                        "msgId": msg_id,
+                        "fileId": file_id,
+                        "transferred": transferred,
+                        "total": total,
+                        "bps": bps,
+                    }),
+                ),
+
+                MsgEvent::FileState {
+                    peer_id,
+                    msg_id,
+                    file_id,
+                    state,
+                    reason,
+                } => app.emit(
+                    "file:state",
+                    json!({
+                        "peerId": peer_id,
+                        "msgId": msg_id,
+                        "fileId": file_id,
+                        "state": state,
+                        "reason": reason,
                     }),
                 ),
             };

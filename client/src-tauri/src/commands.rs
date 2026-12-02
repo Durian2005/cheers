@@ -819,3 +819,334 @@ pub async fn queued_count(state: State<'_, AppState>) -> Result<u64, String> {
         .await
         .map_err(|err| err.to_string())
 }
+
+// ---------------------------------------------------------------------------
+// 文件域（T4.2–T4.4）。返回结构与 `SendReply` 同一套口径：`ok` + 稳定 `code`，
+// 界面按码选文案，不解析 error 字符串。
+// ---------------------------------------------------------------------------
+
+/// 发送文件的返回。传输本身在后台任务里跑，这里只回"已受理"。
+#[derive(Debug, Clone, Serialize)]
+pub struct FileSendReply {
+    /// 是否受理（文件存在、大小合规、对方在线）。
+    pub ok: bool,
+
+    /// 稳定错误码：`not_logged_in` / `peer_offline` / `not_found` /
+    /// `too_large` / `invalid_name` / `io_error` / `storage` / `connection_lost`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// 面向用户的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+
+    /// 消息 id（气泡 identity，与 `file:state` 事件的 `msgId` 对上）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+
+    /// 块归属键（取消命令的参数）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u32>,
+
+    /// 总字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+
+    /// `file` / `image`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg_type: Option<String>,
+}
+
+/// 发送一个文件（FR-FL1）。
+///
+/// 超过 200 MB 在这里就拒（FR-FL7），不产生任何网络请求；受理后传输在后台跑，
+/// 进度与状态变化经 `file:progress` / `file:state` 事件推给界面。
+#[tauri::command]
+pub async fn send_file(
+    state: State<'_, AppState>,
+    friend_id: String,
+    path: String,
+) -> Result<FileSendReply, String> {
+    let friend_id = friend_id.trim().to_owned();
+    if friend_id.is_empty() {
+        return Ok(FileSendReply {
+            ok: false,
+            code: Some("invalid_target"),
+            message: Some("目标用户不能为空".to_owned()),
+            msg_id: None,
+            file_id: None,
+            total: None,
+            msg_type: None,
+        });
+    }
+
+    match state.hub.send_file(&friend_id, path.trim()).await {
+        Ok(start) => Ok(FileSendReply {
+            ok: true,
+            code: None,
+            message: None,
+            msg_id: Some(start.msg_id),
+            file_id: Some(start.file_id),
+            total: Some(start.total),
+            msg_type: Some(start.msg_type),
+        }),
+        Err(err) => {
+            use crate::net::session::SendFileError;
+            let (code, message) = match &err {
+                SendFileError::NotLoggedIn => ("not_logged_in", "尚未登录，无法发送文件"),
+                SendFileError::PeerOffline => ("peer_offline", "对方不在线，无法发送文件"),
+                SendFileError::NotFound => ("not_found", "文件不存在或无法读取"),
+                SendFileError::TooLarge { size, max } => {
+                    return Ok(FileSendReply {
+                        ok: false,
+                        code: Some("too_large"),
+                        message: Some(format!(
+                            "文件过大（{:.1} MB，上限 {:.0} MB）",
+                            *size as f64 / 1024.0 / 1024.0,
+                            *max as f64 / 1024.0 / 1024.0
+                        )),
+                        msg_id: None,
+                        file_id: None,
+                        total: None,
+                        msg_type: None,
+                    });
+                }
+                SendFileError::InvalidName => ("invalid_name", "文件名无效"),
+                SendFileError::Io(detail) => {
+                    return Ok(FileSendReply {
+                        ok: false,
+                        code: Some("io_error"),
+                        message: Some(format!("读取文件失败：{detail}")),
+                        msg_id: None,
+                        file_id: None,
+                        total: None,
+                        msg_type: None,
+                    });
+                }
+                SendFileError::Storage(detail) => {
+                    return Ok(FileSendReply {
+                        ok: false,
+                        code: Some("storage"),
+                        message: Some(format!("本地库不可用：{detail}")),
+                        msg_id: None,
+                        file_id: None,
+                        total: None,
+                        msg_type: None,
+                    });
+                }
+                SendFileError::ConnectionLost => ("connection_lost", "连接已断开，文件未发出"),
+            };
+
+            Ok(FileSendReply {
+                ok: false,
+                code: Some(code),
+                message: Some(message.to_owned()),
+                msg_id: None,
+                file_id: None,
+                total: None,
+                msg_type: None,
+            })
+        }
+    }
+}
+
+/// 布尔操作的统一返回（接收 / 拒绝 / 取消文件）。
+#[derive(Debug, Clone, Serialize)]
+pub struct FileOpReply {
+    /// 是否找到在途传输并已受理。
+    pub ok: bool,
+
+    /// 失败说明；成功时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// 同意接收一个文件（FR-FL2）。
+#[tauri::command]
+pub async fn accept_file(
+    state: State<'_, AppState>,
+    friend_id: String,
+    file_id: u32,
+) -> Result<FileOpReply, String> {
+    match state.hub.accept_file(friend_id.trim(), file_id).await {
+        Ok(()) => Ok(FileOpReply {
+            ok: true,
+            message: None,
+        }),
+        Err(message) => Ok(FileOpReply {
+            ok: false,
+            message: Some(message),
+        }),
+    }
+}
+
+/// 拒绝接收一个文件（FR-FL2）。发送方会看到"对方已拒绝"。
+#[tauri::command]
+pub async fn reject_file(
+    state: State<'_, AppState>,
+    friend_id: String,
+    file_id: u32,
+) -> Result<FileOpReply, String> {
+    match state
+        .hub
+        .reject_file(friend_id.trim(), file_id, "对方拒绝接收")
+        .await
+    {
+        Ok(()) => Ok(FileOpReply {
+            ok: true,
+            message: None,
+        }),
+        Err(message) => Ok(FileOpReply {
+            ok: false,
+            message: Some(message),
+        }),
+    }
+}
+
+/// 取消一条传输（FR-FL4）。双方都可以点；临时文件由各自清理。
+#[tauri::command]
+pub async fn cancel_file(
+    state: State<'_, AppState>,
+    friend_id: String,
+    file_id: u32,
+) -> Result<FileOpReply, String> {
+    let found = state.hub.cancel_file(friend_id.trim(), file_id).await;
+    Ok(FileOpReply {
+        ok: found,
+        message: found.then(|| "已请求取消".to_owned()),
+    })
+}
+
+/// 用系统默认方式打开一个路径（FR-FL5、FR-FL6）。
+///
+/// `reveal = true` 时在资源管理器里**定位**文件（打开文件夹并选中）；
+/// `false` 时直接打开（图片点开看大图用系统看图工具，不内置查看器）。
+/// 路径不存在时返回 `ok:false`，不静默——"点了没反应"最让用户困惑。
+#[tauri::command]
+pub async fn open_path(path: String, reveal: bool) -> Result<FileOpReply, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(FileOpReply {
+            ok: false,
+            message: Some("路径为空".to_owned()),
+        });
+    }
+    if !std::path::Path::new(trimmed).exists() {
+        return Ok(FileOpReply {
+            ok: false,
+            message: Some("文件已不在原位置".to_owned()),
+        });
+    }
+
+    let target = if reveal {
+        format!("/select,{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    // explorer 的返回码没有意义（它经常"成功"地返回 1），不判码，只看是否启动成功。
+    match std::process::Command::new("explorer").arg(&target).spawn() {
+        Ok(_) => Ok(FileOpReply {
+            ok: true,
+            message: None,
+        }),
+        Err(err) => Ok(FileOpReply {
+            ok: false,
+            message: Some(format!("无法打开：{err}")),
+        }),
+    }
+}
+
+/// 图片内联预览的返回。
+#[derive(Debug, Clone, Serialize)]
+pub struct ImagePreviewReply {
+    /// 是否成功读出。
+    pub ok: bool,
+
+    /// 失败码：`too_large`（超过内联上限，降级为文件卡片）/ `not_found` / `io_error`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// `data:image/png;base64,…` 形态的地址，直接给 `<img :src>`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+
+    /// 文件字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// 内联预览的大小上限。给 WebView 塞 20 MB 的 base64 是把内存问题
+/// 伪装成界面问题——超限就降级为文件卡片。
+const PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 读取一张图片做内联预览（FR-FL6）。
+///
+/// 经 Rust 读文件转 base64 `data:` URL，而不是用资产协议直接指向磁盘路径：
+/// 后者会把**任意路径**暴露成可被 WebView 请求的资源，而这里只放行
+/// 明确是图片、明确小于上限的单个文件。
+#[tauri::command]
+pub async fn read_image_preview(path: String) -> Result<ImagePreviewReply, String> {
+    let trimmed = path.trim().to_owned();
+    let meta = match tokio::fs::metadata(&trimmed).await {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Ok(ImagePreviewReply {
+                ok: false,
+                code: Some("not_found"),
+                data_url: None,
+                size: None,
+            });
+        }
+    };
+
+    let size = meta.len();
+    if size > PREVIEW_MAX_BYTES {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("too_large"),
+            data_url: None,
+            size: Some(size),
+        });
+    }
+
+    let ext = std::path::Path::new(&trimmed)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        // 非图片扩展名不读：这不是预览的活。
+        _ => {
+            return Ok(ImagePreviewReply {
+                ok: false,
+                code: Some("not_found"),
+                data_url: None,
+                size: Some(size),
+            });
+        }
+    };
+
+    match tokio::fs::read(&trimmed).await {
+        Ok(bytes) => {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok(ImagePreviewReply {
+                ok: true,
+                code: None,
+                data_url: Some(format!("data:{mime};base64,{encoded}")),
+                size: Some(size),
+            })
+        }
+        Err(_) => Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("io_error"),
+            data_url: None,
+            size: Some(size),
+        }),
+    }
+}

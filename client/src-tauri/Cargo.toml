@@ -18,6 +18,9 @@ tauri-build = { version = "2.6.3", features = [] }
 [dependencies]
 # 默认特性包含 wry（Windows 上走 WebView2），不要关。
 tauri = { version = "2.11.5", features = [] }
+# 系统文件选择对话框（FR-FL1 的「发送文件」入口）。
+# 不自绘选择器：原生对话框才是"桌面软件"该有的样子。
+tauri-plugin-dialog = "2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

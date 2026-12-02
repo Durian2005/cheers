@@ -88,6 +88,27 @@ pub fn trust_path() -> std::path::PathBuf {
     .join(crate::trust::TRUST_FILE_NAME)
 }
 
+/// 传输文件的落盘根目录：`%LOCALAPPDATA%\PeerLineData\profiles\<档案>\files`。
+///
+/// **必须按档案分开**：多实例（同机多账号）共用一个目录时，A 收的文件出现在 B 的
+/// 「打开文件夹」里——路径指向别的账号的数据目录，界面上像数据串号。
+/// 最终文件再按 `<sha256前16>\<净化文件名>` 分目录：同名不同内容互不覆盖（data-model §3.4）。
+///
+/// `PEERLINE_FILES_DIR` 允许整体重定向（集成测试用它避免写进真实数据目录）；
+/// 与 `PEERLINE_MONGO_URI` 同一套口径。
+pub fn files_dir() -> std::path::PathBuf {
+    if let Ok(redirect) = std::env::var("PEERLINE_FILES_DIR") {
+        if !redirect.trim().is_empty() {
+            return std::path::PathBuf::from(redirect);
+        }
+    }
+
+    match profile() {
+        Some(tag) => data_root().join("profiles").join(tag).join("files"),
+        None => data_root().join("profiles").join("default").join("files"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,7 +10,7 @@
 //! - **分页用 `ts` 游标而不是 skip**。并发写入时 offset 会漏条或重复，
 //!   而"往上翻历史发现少了一条"是最难被发现的 bug。
 
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Bson, Document};
 use serde::Serialize;
 
 use super::{is_duplicate_key, LocalStore, StoreError};
@@ -53,12 +53,46 @@ pub struct StoredMessage {
     pub conv_id: String,
     /// `out` / `in`。
     pub direction: String,
-    /// 文本内容。
+    /// 文本内容。文件消息为空串；**闪照文字也为空**（密文在 `enc`，T4.7）。
     pub content: String,
     /// 毫秒时间戳。
     pub ts: i64,
     /// 状态字符串（与 [`MessageStatus::as_str`] 同源）。
     pub status: String,
+    /// `text` / `file` / `image`。旧消息缺省按 `text` 处理。
+    pub msg_type: String,
+    /// 文件元数据；文本消息为 `None`。见 [`FileMeta`]。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_meta: Option<FileMeta>,
+}
+
+/// 文件消息的传输元数据（data-model §3.1 `fileMeta`）。
+///
+/// `status` 回答"这条消息有没有送到对方"，这里回答"这份文件传到哪一步了"——
+/// 两个问题混在一个字段里，会让所有既有 `status` 判断都要重新理解文件语义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMeta {
+    /// **净化后**的文件名（去路径、去控制字符、≤ 120 字符）。
+    pub name: String,
+    /// 字节数，≤ [`crate::net::file::MAX_FILE_SIZE`]。
+    pub size: u64,
+    /// 原始文件哈希（小写 hex）；闪照图片按明文计算（本卡不涉及）。
+    pub sha256: String,
+    /// 固定 64 KiB。
+    pub chunk_size: u32,
+    /// `FILE_CHUNK` 的归属键，进程内唯一（协议里是 u32）。
+    pub file_id: u32,
+    /// 传输阶段（`offered` / `transferring` / `done` / `failed` / `canceled` / `rejected`…）。
+    pub state: String,
+    /// `state=failed/canceled` 时的原因码，对齐协议 §4.3 的 `reason` 枚举。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 已传字节数，用于重启后的进度显示（不追求精确到块）。
+    pub transferred: u64,
+    /// 本地路径：发送方是源文件，接收方完成后是落盘位置。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
 }
 
 /// 会话摘要（列表页用，避免扫 `messages`）。
@@ -82,18 +116,22 @@ impl LocalStore {
         owner_id: &str,
         msg: &StoredMessage,
     ) -> Result<bool, StoreError> {
-        let document = doc! {
+        let mut document = doc! {
             "ownerId": owner_id,
             "convId": &msg.conv_id,
             "msgId": &msg.msg_id,
             "direction": &msg.direction,
-            "type": "text",
+            "type": &msg.msg_type,
             "content": &msg.content,
             "ts": mongodb::bson::DateTime::from_millis(msg.ts),
             "status": &msg.status,
             "burn": false,
             "deleted": false,
         };
+
+        if let Some(meta) = &msg.file_meta {
+            document.insert("fileMeta", file_meta_to_bson(meta));
+        }
 
         match self.messages().insert_one(document).await {
             Ok(_) => Ok(true),
@@ -298,6 +336,40 @@ impl LocalStore {
 
         Ok(count)
     }
+
+    /// 更新文件传输状态。只动 `fileMeta` 的四个字段，不碰 `status`——
+    /// 那是"消息是否送达"的语义，见 [`FileMeta`] 的说明。
+    ///
+    /// `transferred` 用 `$max` 而不是 `$set`：取消/失败与进度事件的写可能交错，
+    /// 让一个过期的进度值把"已传 3 MB"覆盖回"已传 1 MB"毫无意义。
+    pub async fn update_file_state(
+        &self,
+        owner_id: &str,
+        msg_id: &str,
+        state: &str,
+        reason: Option<&str>,
+        transferred: Option<u64>,
+        local_path: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut set = doc! { "fileMeta.state": state };
+        if let Some(reason) = reason {
+            set.insert("fileMeta.reason", reason);
+        }
+        if let Some(local_path) = local_path {
+            set.insert("fileMeta.localPath", local_path);
+        }
+
+        let mut update = doc! { "$set": set };
+        if let Some(transferred) = transferred {
+            update.insert("$max", doc! { "fileMeta.transferred": transferred as i64 });
+        }
+
+        self.messages()
+            .update_one(doc! { "ownerId": owner_id, "msgId": msg_id }, update)
+            .await?;
+
+        Ok(())
+    }
 }
 
 /// `Document` → [`StoredMessage`]。缺字段用空值兜底：历史库里可能有旧格式，
@@ -313,7 +385,63 @@ fn document_to_message(document: &Document) -> StoredMessage {
             .map(|value| value.timestamp_millis())
             .unwrap_or(0),
         status: document.get_str("status").unwrap_or_default().to_owned(),
+        msg_type: document.get_str("type").unwrap_or("text").to_owned(),
+        file_meta: document
+            .get_document("fileMeta")
+            .ok()
+            .and_then(file_meta_from_bson),
     }
+}
+
+/// [`FileMeta`] → BSON 子文档。字段名与 data-model §3.1 逐字一致（驼峰）。
+fn file_meta_to_bson(meta: &FileMeta) -> Document {
+    let mut document = doc! {
+        "name": &meta.name,
+        "size": meta.size as i64,
+        "sha256": &meta.sha256,
+        "chunkSize": meta.chunk_size,
+        "fileId": meta.file_id,
+        "state": &meta.state,
+        "transferred": meta.transferred as i64,
+    };
+
+    if let Some(reason) = &meta.reason {
+        document.insert("reason", reason);
+    }
+    if let Some(local_path) = &meta.local_path {
+        document.insert("localPath", local_path);
+    }
+
+    document
+}
+
+/// BSON 子文档 → [`FileMeta`]。缺字段按 0 / 空处理，不因一条畸形文档丢整页历史。
+fn file_meta_from_bson(document: &Document) -> Option<FileMeta> {
+    let get_u64 = |key: &str| -> u64 {
+        match document.get(key) {
+            Some(Bson::Int64(value)) => (*value).max(0) as u64,
+            Some(Bson::Int32(value)) => (*value).max(0) as u64,
+            _ => 0,
+        }
+    };
+
+    let name = document.get_str("name").unwrap_or_default().to_owned();
+    if name.is_empty() {
+        // 没有名字的 fileMeta 无法渲染，按缺失处理而不是造一个空卡片。
+        return None;
+    }
+
+    Some(FileMeta {
+        name,
+        size: get_u64("size"),
+        sha256: document.get_str("sha256").unwrap_or_default().to_owned(),
+        chunk_size: u32::try_from(get_u64("chunkSize")).unwrap_or(0),
+        file_id: u32::try_from(get_u64("fileId")).unwrap_or(0),
+        state: document.get_str("state").unwrap_or("failed").to_owned(),
+        reason: document.get_str("reason").ok().map(str::to_owned),
+        transferred: get_u64("transferred"),
+        local_path: document.get_str("localPath").ok().map(str::to_owned),
+    })
 }
 
 fn document_to_conversation(document: &Document) -> ConversationSummary {

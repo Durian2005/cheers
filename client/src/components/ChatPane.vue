@@ -12,7 +12,8 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
-import type { StoredMessage } from '../api/tauri'
+import { pickFile, sendFile, type StoredMessage } from '../api/tauri'
+import FileCard from './FileCard.vue'
 
 const chat = useChatStore()
 const friend = useFriendStore()
@@ -179,6 +180,45 @@ async function submit(): Promise<void> {
   await scrollToBottom()
 }
 
+/**
+ * 选文件并发送（FR-FL1）。
+ *
+ * 走系统对话框（原生外观，PRD 的"桌面软件"底线）；超过 200 MB 在 Rust 侧就拒，
+ * 提示写在输入区上方，与文本失败同一处，不打断当前会话。
+ */
+async function pickAndSendFile(): Promise<void> {
+  const peerId = chat.activeId
+  if (!peerId) return
+
+  const path = await pickFile()
+  if (!path) return // 用户取消选择，不算错误
+
+  await scrollToBottom()
+  const result = await sendFile(peerId, path)
+
+  if (!result.ok && result.message) {
+    notice.value = result.message
+  } else if (result.ok) {
+    // 本地立刻上屏卡片：fileId/msgId 从受理结果来，
+    // 后续进度由 file:progress / file:state 事件驱动（stores/file.ts）。
+    chat.appendLocalFile(peerId, {
+      msgId: result.msgId!,
+      ts: Date.now(),
+      name: pathNameOf(path),
+      size: result.total ?? 0,
+      fileId: result.fileId!,
+      msgType: result.msgType ?? 'file',
+    })
+  }
+
+  await scrollToBottom()
+}
+
+/** 从完整路径取文件名（显示用；Rust 侧另有净化）。 */
+function pathNameOf(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path
+}
+
 async function retry(message: StoredMessage): Promise<void> {
   await chat.resend(message)
 }
@@ -242,7 +282,14 @@ watch(
           <p v-if="message.showTime" class="stamp">{{ formatTime(message.ts) }}</p>
 
           <div class="line" :class="message.direction === 'out' ? 'out' : 'in'">
-            <div class="bubble" :class="{ failed: message.status === 'failed' }">
+            <!-- 文件 / 图片走卡片，文本走气泡；两者的状态标记共用同一套。 -->
+            <div
+              v-if="message.msgType === 'file' || message.msgType === 'image'"
+              class="bubble file-bubble"
+            >
+              <FileCard :message="message" />
+            </div>
+            <div v-else class="bubble" :class="{ failed: message.status === 'failed' }">
               {{ message.content }}
             </div>
 
@@ -285,7 +332,7 @@ watch(
               </svg>
 
               <button
-                v-if="message.status === 'failed'"
+                v-if="message.status === 'failed' && message.msgType !== 'file' && message.msgType !== 'image'"
                 class="retry"
                 type="button"
                 title="重新发送"
@@ -304,6 +351,25 @@ watch(
         <p v-if="notice" class="notice">{{ notice }}</p>
 
         <div class="input-wrap">
+          <button
+            class="attach"
+            type="button"
+            title="发送文件"
+            :disabled="!chat.activeId"
+            @click="pickAndSendFile"
+          >
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path
+                d="M13.5 6.5 8 12a2.1 2.1 0 0 0 3 3l5.2-5.2a3.6 3.6 0 0 0-5.1-5.1L5.6 10.2a5.1 5.1 0 0 0 7.2 7.2l4.7-4.7"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
           <textarea
             ref="inputEl"
             v-model="draft"
@@ -588,6 +654,32 @@ watch(
   background: var(--accent);
   color: #fff;
   border-bottom-right-radius: var(--r-sm);
+}
+
+/* 文件 / 图片卡片：卡片自带面板底色，气泡壳只留圆角与对齐，
+   不再叠一层方向色——蓝色底上再放蓝色边框卡片没法看。 */
+.bubble.file-bubble {
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+
+.line.in .bubble.file-bubble {
+  background: transparent;
+  border: none;
+  border-bottom-left-radius: var(--r-sm);
+}
+
+.line.out .bubble.file-bubble {
+  background: transparent;
+  color: var(--text);
+  border: none;
+  border-bottom-right-radius: var(--r-sm);
+}
+
+/* 文件气泡的辅助按钮（重发不会出现，但保留状态标记的底色可读性） */
+.line.out .bubble.file-bubble + .state {
+  color: var(--text-dim);
 }
 
 .line.out .bubble.failed {
