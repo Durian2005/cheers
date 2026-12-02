@@ -22,7 +22,10 @@
 //! 日志纪律：任何地方不得打印 `password_hash` / `token`（AGENTS §11）。
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -30,9 +33,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
-use peerline_protocol::msg::{ControlMsg, Empty, FriendItem};
+use peerline_protocol::msg::{ControlMsg, Empty, Endpoint, FriendItem, PeerIdentifyReq};
 
 use super::ctrl::{establish_tls, CtrlError};
+use super::p2p::{PeerResolver, ResolveError, ResolveResult};
 use crate::trust::TrustStore;
 
 /// 断线后的重连间隔（FR-C3：服务端恢复后 ≤10s 恢复在线，固定 3s + 建连耗时足够）。
@@ -66,6 +70,18 @@ pub enum ConnState {
 pub struct Credentials {
     pub username: String,
     pub password_hash: String,
+}
+
+/// 本机 P2P 端点：登录成功后随 `ENDPOINT(6)` 上报给服务端。
+///
+/// 端口由系统分配（`bind(…, 0)`），指纹取自本机证书——两者都必须在**监听器起来之后**
+/// 才能确定，所以不能写死在配置里。
+#[derive(Debug, Clone)]
+pub struct EndpointInfo {
+    /// P2P 监听端口。
+    pub port: u16,
+    /// 本机证书指纹（64 位小写 hex），与 `PEER_IDENTIFY_REQ` 里传来的值同源。
+    pub fingerprint: String,
 }
 
 /// 会话对外事件。经 `events.rs` 转发为 `域:动作` 命名的 Tauri 事件。
@@ -129,6 +145,10 @@ pub enum Expect {
     Reject,
     /// 发出 [`ControlMsg::FriendListReq`]，等 `FriendListResp`。
     List,
+    /// 发出 [`ControlMsg::PeerIdentifyReq`]，等 `PeerIdentify`。
+    ///
+    /// P2P 被动方的闸门用它反查对端指纹归属（协议 §7.2）。
+    Identify,
 }
 
 impl Expect {
@@ -141,6 +161,7 @@ impl Expect {
                 | (Expect::Accept, ControlMsg::FriendAcceptResult(_))
                 | (Expect::Reject, ControlMsg::FriendRejectResult(_))
                 | (Expect::List, ControlMsg::FriendListResp(_))
+                | (Expect::Identify, ControlMsg::PeerIdentify(_))
         )
     }
 }
@@ -198,11 +219,33 @@ impl CtrlSession {
         trust_path: PathBuf,
         credentials: Credentials,
     ) -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
+        Self::spawn_with_endpoint(addr, trust_path, credentials, None)
+    }
+
+    /// 启动会话，并在登录成功后上报 P2P 端点。
+    ///
+    /// 与 [`Self::spawn`] 分开而不是加参数：测试不关心端点上报（多数用例的 P2P
+    /// 监听器根本不存在），但**生产必须有**——没有端点，好友查不到我，
+    /// 现象是"连不上"，而不是"不安全"。
+    pub fn spawn_with_endpoint(
+        addr: String,
+        trust_path: PathBuf,
+        credentials: Credentials,
+        endpoint: Option<EndpointInfo>,
+    ) -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(run(addr, trust_path, credentials, cmd_rx, req_rx, event_tx));
+        tokio::spawn(run(
+            addr,
+            trust_path,
+            credentials,
+            endpoint,
+            cmd_rx,
+            req_rx,
+            event_tx,
+        ));
 
         (Self { cmd_tx, req_tx }, event_rx)
     }
@@ -247,11 +290,85 @@ impl CtrlSession {
     }
 }
 
+/// 上报本机 P2P 端点（`ENDPOINT(6)`）。
+///
+/// 这一帧**没有应答**：服务端要么收下、要么丢弃并记日志。所以失败只记日志不阻断会话——
+/// 未上报的后果是好友查我拿到 `online=false`（表现为"连不上"），重连时还会再报一次。
+///
+/// `lan_ip` 发 `None`：服务端按连接的源地址填充，客户端自报的地址不被采信
+/// （自报值能把好友引向第三方地址，见 `docs/tasks/M3.md` T3.1）。
+async fn report_endpoint(stream: &mut super::ctrl::TlsStream, endpoint: &EndpointInfo) {
+    let msg = ControlMsg::Endpoint(Endpoint {
+        listen_port: endpoint.port,
+        lan_ip: None,
+        cert_fingerprint: endpoint.fingerprint.clone(),
+    });
+
+    let body = match msg.encode() {
+        Ok(body) => body,
+        Err(err) => {
+            eprintln!("[peerline] 端点帧编码失败：{err}");
+            return;
+        }
+    };
+
+    if let Err(err) = write_frame(stream, Header::new(msg.ty(), body.len() as u32), &body).await {
+        eprintln!("[peerline] 上报 P2P 端点失败：{err}");
+    }
+}
+
+/// 把控制通道包装成 P2P 闸门需要的反查器（协议 §7.2 第 3 步）。
+///
+/// 用 `std::sync::Mutex` 而不是 tokio 的：只在取句柄时短暂持有，**绝不跨 `.await`**——
+/// 跨 await 持 std 锁会阻塞整个运行时线程，那是最难复现的一类卡死。
+///
+/// 会话句柄是"当前登录的那个"：登出后槽位为空，反查一律返回 [`ResolveError::Unavailable`]，
+/// 闸门按 fail-closed 拒绝新连接。这正是协议 §7.3 要的语义——控制通道断了就不该再放人进来。
+pub struct CtrlResolver {
+    session: Arc<Mutex<Option<CtrlSession>>>,
+}
+
+impl CtrlResolver {
+    /// 用共享槽位构造。槽位与 `AppState.session` 是同一个。
+    pub fn new(session: Arc<Mutex<Option<CtrlSession>>>) -> Self {
+        Self { session }
+    }
+}
+
+impl PeerResolver for CtrlResolver {
+    fn resolve<'a>(
+        &'a self,
+        fingerprint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ResolveResult> + Send + 'a>> {
+        // 先把句柄取出来（克隆成拥有所有权的值），再进 async 块，避免持锁跨 await。
+        let session = self.session.lock().ok().and_then(|slot| slot.clone());
+        let fingerprint = fingerprint.to_owned();
+
+        Box::pin(async move {
+            let Some(session) = session else {
+                return Err(ResolveError::Unavailable);
+            };
+
+            let request = ControlMsg::PeerIdentifyReq(PeerIdentifyReq {
+                cert_fingerprint: fingerprint,
+            });
+
+            match session.request(request, Expect::Identify).await {
+                Ok(ControlMsg::PeerIdentify(result)) => Ok(result.user_id),
+                // 配对规则保证不会走到这里；真走到了说明 Expect 表写错，按不可用处理。
+                Ok(_) => Err(ResolveError::Unavailable),
+                Err(_) => Err(ResolveError::Unavailable),
+            }
+        })
+    }
+}
+
 /// 会话任务主循环。状态转移全部经 `event_tx` 对外广播。
 async fn run(
     addr: String,
     trust_path: PathBuf,
     credentials: Credentials,
+    endpoint: Option<EndpointInfo>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     mut req_rx: mpsc::UnboundedReceiver<OutboundRequest>,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -274,6 +391,12 @@ async fn run(
                     nickname,
                     avatar,
                 });
+
+                // 先报端点再进 serve：反查是"别人连我"的路径，端点没上报时
+                // 好友查到的只是 online=false，表现为"连不上"。
+                if let Some(endpoint) = endpoint.as_ref() {
+                    report_endpoint(stream.as_mut(), endpoint).await;
+                }
 
                 match serve(stream.as_mut(), &mut cmd_rx, &mut req_rx, &events).await {
                     Serve::Logout => {

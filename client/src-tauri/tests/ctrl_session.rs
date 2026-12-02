@@ -15,14 +15,15 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use peerline_client_lib::net::ctrl_session::{
-    ConnState, Credentials, CtrlSession, Expect, SessionEvent,
+    ConnState, Credentials, CtrlResolver, CtrlSession, EndpointInfo, Expect, SessionEvent,
 };
+use peerline_client_lib::net::p2p::{PeerResolver, ResolveError};
 use peerline_client_lib::trust::{TrustDecision, TrustStore};
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
 use peerline_protocol::msg::{
-    ControlMsg, Empty, FriendReq, FriendSearch, FriendSearchResult, LoginErr, LoginOk, Presence,
-    Relation, SearchItem,
+    ControlMsg, Empty, FriendReq, FriendSearch, FriendSearchResult, LoginErr, LoginOk,
+    PeerIdentify, PeerIdentifyReq, Presence, Relation, SearchItem,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -35,9 +36,11 @@ use common::{server_config, TempDir};
 const TY_LOGIN: u8 = 1;
 const TY_LOGIN_OK: u8 = 2;
 const TY_LOGIN_ERR: u8 = 3;
+const TY_ENDPOINT: u8 = 6;
 const TY_PING: u8 = 18;
 const TY_PONG: u8 = 19;
 const TY_FRIEND_SEARCH: u8 = 9;
+const TY_PEER_IDENTIFY_REQ: u8 = 50;
 
 /// 服务端视角的事件记录，测试据此断言"服务端到底看到了什么"。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +51,8 @@ enum Seen {
     Login,
     /// 收到 PING 帧。
     Ping,
+    /// 收到 ENDPOINT 帧：登录后上报的 P2P 监听端口与证书指纹。
+    Endpoint { port: u16, fingerprint: String },
 }
 
 #[derive(Clone)]
@@ -161,7 +166,7 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                         Err(_) => break,
                     },
                 };
-                let (header, _body) = frame;
+                let (header, body) = frame;
 
                 match header.ty {
                     TY_LOGIN => {
@@ -220,6 +225,18 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                             )
                             .await
                             .expect("PONG 写出失败");
+                        }
+                    }
+
+                    // 端点上报没有应答帧：只记录服务端收到了什么，供测试断言。
+                    TY_ENDPOINT => {
+                        if let Ok(Some(ControlMsg::Endpoint(endpoint))) =
+                            ControlMsg::decode(header.ty, &body)
+                        {
+                            opts.push_seen(Seen::Endpoint {
+                                port: endpoint.listen_port,
+                                fingerprint: endpoint.cert_fingerprint,
+                            });
                         }
                     }
 
@@ -719,4 +736,129 @@ async fn 请求超时后服务端掐线_在途请求立即失败并重连() {
         10,
     )
     .await;
+}
+
+/// 登录成功后上报 P2P 端点：没有这一步，好友查我永远是 `online=false`，
+/// 现象是"连不上"，而不是"不安全"——所以它必须有端到端用例守着。
+#[tokio::test]
+async fn 登录成功后上报P2P端点() {
+    let dir = TempDir::new("session-endpoint");
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let (opts, _gate) = ServerOptions::new();
+    let addr = spawn_server(&identity, opts.clone()).await;
+
+    let endpoint = EndpointInfo {
+        port: 51234,
+        fingerprint: "ab".repeat(32),
+    };
+
+    let (_session, events) = CtrlSession::spawn_with_endpoint(
+        addr,
+        dir.path().join("known_hosts.json"),
+        test_credentials("alice"),
+        Some(endpoint.clone()),
+    );
+    let events = collect(events);
+
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::LoginOk { .. }),
+        "LoginOk",
+        10,
+    )
+    .await;
+
+    // 登录成功才是上报时机：未认证帧会被服务端守卫回 1003 并断开。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(Seen::Endpoint { port, fingerprint }) = opts
+            .seen()
+            .into_iter()
+            .find(|item| matches!(item, Seen::Endpoint { .. }))
+        {
+            assert_eq!(port, endpoint.port, "上报的端口必须来自监听器");
+            assert_eq!(
+                fingerprint, endpoint.fingerprint,
+                "上报的指纹必须是本机证书指纹"
+            );
+            break;
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "5 秒内没等到 ENDPOINT 帧，服务端实际收到：{:?}",
+            opts.seen()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 反查走真实控制通道：请求 → 服务端应答 → 解析成闸门要的结果。
+///
+/// 闸门单测用的是假反查器，覆盖不到这一层；`Expect::Identify` 写错、
+/// 或用错消息变体时，闸门会永远拿不到归属，表现为"所有 P2P 连接都被拒"。
+#[tokio::test]
+async fn 反查经控制通道拿到归属() {
+    let dir = TempDir::new("session-identify");
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let (opts, _gate) = ServerOptions::new();
+    let addr = spawn_server(&identity, opts.clone()).await;
+
+    opts.script(
+        TY_PEER_IDENTIFY_REQ,
+        ControlMsg::PeerIdentify(PeerIdentify {
+            user_id: Some("alice".to_owned()),
+        }),
+    );
+
+    let fingerprint = "cd".repeat(32);
+    let (session, events) = CtrlSession::spawn(
+        addr,
+        dir.path().join("known_hosts.json"),
+        test_credentials("alice"),
+    );
+    let events = collect(events);
+
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::LoginOk { .. }),
+        "LoginOk",
+        10,
+    )
+    .await;
+
+    // 直接请求：验证 Expect::Identify 的配对规则。
+    let reply = session
+        .request(
+            ControlMsg::PeerIdentifyReq(PeerIdentifyReq {
+                cert_fingerprint: fingerprint.clone(),
+            }),
+            Expect::Identify,
+        )
+        .await
+        .expect("反查请求失败");
+
+    assert_eq!(
+        reply,
+        ControlMsg::PeerIdentify(PeerIdentify {
+            user_id: Some("alice".to_owned()),
+        })
+    );
+
+    // 经 CtrlResolver：这是生产路径（闸门实际调的就是它）。
+    let slot = Arc::new(StdMutex::new(Some(session.clone())));
+    let resolver = CtrlResolver::new(Arc::clone(&slot));
+    assert_eq!(
+        resolver.resolve(&fingerprint).await,
+        Ok(Some("alice".to_owned()))
+    );
+
+    // 登出后槽位为空：反查一律"不可用"，闸门据此拒绝新连接（协议 §7.3）。
+    slot.lock().expect("槽位锁中毒").take();
+    assert_eq!(
+        resolver.resolve(&fingerprint).await,
+        Err(ResolveError::Unavailable)
+    );
+
+    session.shutdown();
 }

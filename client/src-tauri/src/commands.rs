@@ -4,7 +4,7 @@
 //! 不放业务逻辑。这样 `net` / `trust` 都能被单测直接调用，不必起一个窗口。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::State;
@@ -18,6 +18,19 @@ use crate::net::ctrl;
 use crate::net::ctrl_session::{CtrlSession, Expect, RequestError};
 use crate::trust::TrustStore;
 
+/// 本机 P2P 监听器的句柄。
+///
+/// 端口与指纹必须由监听器给出（端口由系统分配），所以登录前要先把它起来。
+/// 监听器本身是独立任务，`shutdown` 一变化就退出——应用退出时靠它收尾。
+pub struct P2pHandle {
+    /// 实际监听端口，随 `ENDPOINT(6)` 上报。
+    pub port: u16,
+    /// 本机证书指纹，同样是上报内容。
+    pub fingerprint: String,
+    /// 停止信号。
+    pub shutdown: tokio::sync::watch::Sender<bool>,
+}
+
 /// 应用级状态。
 ///
 /// 信任存储是文件，两次首次连接同时写会互相覆盖，因此用一把异步锁串行化。
@@ -28,7 +41,13 @@ pub struct AppState {
     /// 常驻控制通道会话。`std::sync::Mutex` 就够：只在命令边界短暂持有，
     /// 从不在 `.await` 期间持锁（会话任务自己长驻后台，不占这把锁）。
     /// 凭据在会话任务里，这里只存句柄——登出 = 收回句柄，凭据随任务终止消失。
-    pub(crate) session: Mutex<Option<CtrlSession>>,
+    ///
+    /// `Arc` 是为了让 P2P 闸门的反查器共享同一个槽位：它要在每条入站连接上
+    /// 问"现在登录的是谁"，而不是各自持有一份可能过期的句柄。
+    pub(crate) session: Arc<Mutex<Option<CtrlSession>>>,
+    /// P2P 监听器。用 `tokio::sync::Mutex`：启动过程里有 `bind().await`，
+    /// 持锁跨 await 才能避免并发登录各起一个监听器。
+    pub(crate) p2p: tokio::sync::Mutex<Option<P2pHandle>>,
 }
 
 impl AppState {
@@ -37,7 +56,8 @@ impl AppState {
         Self {
             trust_path,
             lock: tokio::sync::Mutex::new(()),
-            session: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
+            p2p: tokio::sync::Mutex::new(None),
         }
     }
 }

@@ -17,21 +17,25 @@
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use ring::digest;
 use ring::pbkdf2;
 use serde::Serialize;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
+use peerline_protocol::identity::Identity;
 use peerline_protocol::msg::{ControlMsg, Register, RegisterResult};
 use tokio::io::AsyncWriteExt;
 
 use crate::net::ctrl::{establish_tls, CtrlError};
 use crate::net::ctrl_session::LOGIN_TIMEOUT;
-use crate::net::ctrl_session::{Credentials, CtrlSession};
+use crate::net::ctrl_session::{Credentials, CtrlResolver, CtrlSession, EndpointInfo};
+use crate::net::p2p::{P2pEvent, P2pListener};
 use crate::trust::TrustStore;
 
 /// PBKDF2 迭代数（data-model §5；`fixtures` 里的 120000 是示意值，真源是 10 000）。
@@ -321,13 +325,18 @@ pub async fn auth_login(
 
     let stage1 = derive_stage1(&username, &password);
 
-    let (session, event_rx) = CtrlSession::spawn(
+    // 先确保 P2P 监听器在跑：端点要在登录成功后随 ENDPOINT 帧上报，
+    // 而端口由系统分配，只有监听器起来才知道。
+    let endpoint = ensure_p2p(&state).await;
+
+    let (session, event_rx) = CtrlSession::spawn_with_endpoint(
         addr,
         state.trust_path.clone(),
         Credentials {
             username: username.clone(),
             password_hash: stage1,
         },
+        endpoint,
     );
 
     // 事件转发只在这里接触 AppHandle：会话核心不依赖 Tauri，测试才能不起窗口。
@@ -364,6 +373,82 @@ pub async fn auth_logout(state: tauri::State<'_, crate::commands::AppState>) -> 
 #[tauri::command]
 pub async fn auth_last_username() -> Result<Option<String>, String> {
     Ok(load_last_username(&session_file_path()))
+}
+
+/// 确保 P2P 监听器已启动，返回要上报的端点。
+///
+/// 重复登录复用同一个监听器：端口与指纹不变，重启反而会让已经拿到端点的人连不上。
+///
+/// 起不来**不是**致命错误，返回 `None` 让登录继续：这个客户端仍能登录、加好友、
+/// 看到谁在线，只是别人连不上它（对端看到的是"不在线"）。身份目录不可写、
+/// 端口被防火墙吃掉都会走到这条路径——为它们挡住整个登录，损失远大于收益。
+async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
+    let mut slot = state.p2p.lock().await;
+
+    if let Some(handle) = slot.as_ref() {
+        return Some(EndpointInfo {
+            port: handle.port,
+            fingerprint: handle.fingerprint.clone(),
+        });
+    }
+
+    let identity = match Identity::load_or_create(Identity::default_client_dir()) {
+        Ok(identity) => identity,
+        Err(err) => {
+            eprintln!("[peerline] P2P 身份不可用，跳过监听：{err}");
+            return None;
+        }
+    };
+
+    let listener = match P2pListener::bind(identity).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[peerline] P2P 监听器启动失败：{err}");
+            return None;
+        }
+    };
+
+    let port = listener.port();
+    let fingerprint = listener.fingerprint().to_owned();
+
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+    tokio::spawn(listener.run(
+        Arc::new(CtrlResolver::new(Arc::clone(&state.session))),
+        events_tx,
+        shutdown_rx,
+    ));
+
+    // 眼下还没有界面消费这些事件（T3.8 才接线），但连接必须被**持有**：
+    // 直接丢掉 `P2pSession` 会让刚通过认证的连接立刻断开，日志看起来像"认证后又掉线"。
+    // T3.5 会在这里接文本收发。
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                P2pEvent::Ready(mut session) => {
+                    tokio::spawn(async move {
+                        // 读到对方关闭或出错为止。业务帧暂不处理。
+                        while session.recv().await.is_ok() {}
+                        eprintln!("[peerline] P2P 连接结束：user={}", session.user_id());
+                    });
+                }
+                P2pEvent::Rejected {
+                    reason, peer_addr, ..
+                } => {
+                    eprintln!("[peerline] P2P 被拒：{reason}（{peer_addr}）");
+                }
+            }
+        }
+    });
+
+    *slot = Some(crate::commands::P2pHandle {
+        port,
+        fingerprint: fingerprint.clone(),
+        shutdown,
+    });
+
+    Some(EndpointInfo { port, fingerprint })
 }
 
 /// 本地校验码的默认文案。前端按 code 自己映射，这里只是兜底。
