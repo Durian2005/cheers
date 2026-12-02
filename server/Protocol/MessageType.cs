@@ -66,8 +66,16 @@ public enum MessageType : byte
     /// <summary>19 · 心跳应答（S→C）。</summary>
     Pong = 19,
 
+    // 50–59：P2P 被动方身份反查段（协议 §3.2）。目前占用 50/51，其余留作扩展。
+
+    /// <summary>50 · 按证书指纹反查归属（C→S）。</summary>
+    PeerIdentifyReq = 50,
+
+    /// <summary>51 · 指纹归属结果（S→C）。</summary>
+    PeerIdentify = 51,
+
     // 60–69：好友域扩展段（协议 §3.1）。1–19 已连续占满，20–49 是 P2P，
-    // 50–59 预留给 P2P 被动方身份反查（协议 §7），因此好友域从 60 起。
+    // 50–59 已被身份反查占用，因此好友域从 60 起。
 
     /// <summary>60 · 请求待处理好友申请列表（C→S）。</summary>
     FriendPendingReq = 60,

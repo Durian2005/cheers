@@ -17,7 +17,7 @@ public sealed class ContractTests
     /// <summary>控制通道样本：基础段 1–19 + 好友域扩展段 60–69（同一目录、同一连接）。</summary>
     [Fact]
     public void ControlFixturesRoundTrip() =>
-        CheckFixtures("control", new[] { (1, 19), (60, 69) }, expectedCount: 25);
+        CheckFixtures("control", new[] { (1, 19), (50, 59), (60, 69) }, expectedCount: 27);
 
     [Fact]
     public void P2pFixturesRoundTrip() => CheckFixtures("p2p", new[] { (20, 49) }, expectedCount: 11);

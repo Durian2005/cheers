@@ -40,13 +40,15 @@ public sealed class MessageCodecTests
         }
     }
 
-    /// <summary>数量断言：控制通道 19 种、P2P 11 种 JSON 消息（FILE_CHUNK 走二进制，不计）。</summary>
+    /// <summary>数量断言：控制通道 1–19 每种各一种、50–59 是反查段、P2P 11 种 JSON 消息（FILE_CHUNK 走二进制，不计）。</summary>
     [Fact]
     public void MessageTypeCountsMatchProtocol()
     {
         var all = Enum.GetValues<MessageType>();
 
         Assert.Equal(19, all.Count(t => (byte)t is >= 1 and <= 19));
+        Assert.Equal(2, all.Count(t => (byte)t is >= 50 and <= 59));
+        Assert.Equal(6, all.Count(t => (byte)t is >= 60 and <= 69));
         Assert.Equal(11, all.Count(t => (byte)t is >= 20 and <= 49 && t != MessageType.FileChunk));
     }
 
@@ -128,6 +130,9 @@ public sealed class MessageCodecTests
         MessageType.PeerEndpoint => new PeerEndpoint("u2", true, "192.168.1.5", 51234, new string('c', 64)),
         MessageType.Ping => new Ping(),
         MessageType.Pong => new Pong(),
+
+        MessageType.PeerIdentifyReq => new PeerIdentifyReq(new string('c', 64)),
+        MessageType.PeerIdentify => new PeerIdentify(),
 
         MessageType.FriendPendingReq => new FriendPendingReq(),
         MessageType.FriendPending => new FriendPending(

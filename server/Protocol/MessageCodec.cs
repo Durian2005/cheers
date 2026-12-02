@@ -54,6 +54,11 @@ public static class MessageCodec
         MessageType.Ping => Read<Ping>(body),
         MessageType.Pong => Read<Pong>(body),
 
+        // 50–59：P2P 被动方身份反查段（协议 §3.2）。与 1–19 同属控制通道，只是编号分段，
+        // 别因为落在 50 段就把它当 P2P 消息塞进 P2pMsg。
+        MessageType.PeerIdentifyReq => Read<PeerIdentifyReq>(body),
+        MessageType.PeerIdentify => Read<PeerIdentify>(body),
+
         // 60–69：好友域扩展段（协议 §3.1）。与 1–19 同属控制通道，只是编号分段。
         MessageType.FriendPendingReq => Read<FriendPendingReq>(body),
         MessageType.FriendPending => Read<FriendPending>(body),

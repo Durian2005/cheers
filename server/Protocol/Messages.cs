@@ -335,6 +335,36 @@ public sealed record PeerEndpoint(
     public MessageType Type => MessageType.PeerEndpoint;
 }
 
+/// <summary>按证书指纹反查归属（type 50）。</summary>
+/// <param name="CertFingerprint">对端证书 DER 的 SHA-256，小写十六进制（与 <see cref="Endpoint"/> 上报格式一致）。</param>
+/// <remarks>
+/// P2P 被动方在握手后只拿到指纹（证明对端确实持有对应私钥），不知道是谁；
+/// 归属只能由服务端目录回答（协议 §7.2）。这一帧刻意**不带自称身份**，
+/// 因为对端说的 userId 在这个方向上没有任何证明力。
+/// </remarks>
+public sealed record PeerIdentifyReq(
+    [property: JsonPropertyName("certFingerprint")] string CertFingerprint) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.PeerIdentifyReq;
+}
+
+/// <summary>指纹归属结果（type 51）。</summary>
+/// <param name="UserId">归属的账号 id；<c>null</c> 表示无法确认。</param>
+/// <remarks>
+/// <c>null</c> 是**正常结果**而不是错误：指纹查不到、或该用户不是请求者的好友时一律返回 null。
+/// 被动方遇到 null 按拒绝处理（fail-closed），不要为此新增错误码——否则客户端要多写一条只为
+/// "反查失败"服务的分支，收益为零。
+/// </remarks>
+public sealed record PeerIdentify(
+    [property: JsonPropertyName("userId")] string? UserId = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.PeerIdentify;
+}
+
 /// <summary>心跳，无负载。</summary>
 public sealed record Ping : IMessage
 {

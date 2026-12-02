@@ -270,6 +270,30 @@ pub struct PeerEndpoint {
     pub cert_fingerprint: Option<String>,
 }
 
+/// 反查指纹归属的请求（type 50）。
+///
+/// P2P 被动方在 TLS 握手后拿得到对端证书指纹——这证明对端确实持有对应私钥——
+/// 但不知道这个人是谁。归属只能由服务端目录回答（`docs/protocol.md` §7.2），
+/// 所以这一帧只带指纹，**不带任何自称身份**：带上 `userId` 就等于让对端自己报家门。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerIdentifyReq {
+    /// 对端证书 DER 的 SHA-256，小写十六进制，与 `ENDPOINT` 上报格式逐字节一致。
+    pub cert_fingerprint: String,
+}
+
+/// 反查指纹归属的结果（type 51）。
+///
+/// `user_id` 缺省是**正常结果**，不是错误：指纹查不到、或该用户不是请求者的好友时，
+/// 服务端一律返回缺省。被动方按拒绝处理（fail-closed），不要为此新增错误码。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerIdentify {
+    /// 指纹归属的 `userId`；`None` 表示无法确认。
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // P2P 通道负载（客户端 ↔ 客户端）
 // ---------------------------------------------------------------------------
@@ -460,7 +484,10 @@ msg_set!(
         (17, "对端端点响应", PeerEndpoint, PeerEndpoint),
         (18, "心跳", Ping, Empty),
         (19, "心跳应答", Pong, Empty),
-        // 60–69：好友域扩展。1–19 已连续占满，20–49 是 P2P，50–59 预留给 P2P 被动方身份反查。
+        // 50–59：P2P 被动方身份反查（协议 §3.2）。目前只用 50/51，其余留作扩展。
+        (50, "反查指纹归属", PeerIdentifyReq, PeerIdentifyReq),
+        (51, "指纹归属结果", PeerIdentify, PeerIdentify),
+        // 60–69：好友域扩展。1–19 已连续占满，20–49 是 P2P，50–59 已被反查占用。
         (60, "请求待处理申请列表", FriendPendingReq, Empty),
         (61, "待处理申请列表", FriendPending, FriendPending),
         (62, "好友申请结果", FriendAddResult, FriendOpResult),
@@ -621,6 +648,12 @@ mod tests {
             }),
             ControlMsg::Ping(Empty {}),
             ControlMsg::Pong(Empty {}),
+            // 50–59：P2P 被动方身份反查
+            ControlMsg::PeerIdentifyReq(PeerIdentifyReq {
+                cert_fingerprint: "cc".repeat(32),
+            }),
+            // 缺省 userId 也要能往返：这是"查不到"的正常形态，不是错误
+            ControlMsg::PeerIdentify(PeerIdentify { user_id: None }),
             // 60–69：好友域扩展段
             ControlMsg::FriendPendingReq(Empty {}),
             ControlMsg::FriendPending(FriendPending {
@@ -711,8 +744,9 @@ mod tests {
     #[test]
     fn control_roundtrip_all_types() {
         let samples = control_samples();
-        // 数量断言：§3 基础段 19 种 + §3.1 好友域扩展段 6 种 = 25，少了或多了一个都会暴露。
-        assert_eq!(samples.len(), 25);
+        // 数量断言：§3 基础段 19 种 + §3.2 反查 2 种 + §3.1 好友域扩展段 6 种 = 27，
+        // 少了或多了一个都会暴露。
+        assert_eq!(samples.len(), 27);
         // 与宏生成的类型清单对齐：新增消息但没补样本时，这两个数字会对不上。
         assert_eq!(samples.len(), ControlMsg::ALL_TYPES.len());
         for msg in samples {
