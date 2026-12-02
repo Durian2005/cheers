@@ -136,5 +136,14 @@ public sealed class LoginHandlerTests
             IReadOnlyCollection<string> userIds,
             CancellationToken cancellationToken = default)
             => throw new NotSupportedException("CorruptedStore 不参与按 id 查询用例");
+
+        /// <inheritdoc/>
+        public Task<UserRecord?> UpdateProfileAsync(
+            string userId,
+            string? nickname,
+            string? signature,
+            string? avatar,
+            CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("CorruptedStore 不参与资料更新用例");
     }
 }

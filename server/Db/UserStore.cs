@@ -84,6 +84,21 @@ internal interface IUserStore
     /// <summary>插入新账号。撞唯一索引抛 <see cref="UsernameTakenException"/>。</summary>
     Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 更新资料：只写传入的字段（<c>null</c> 表示"这一项不动"），返回落库后的账号。
+    /// </summary>
+    /// <returns>账号不存在（或 id 格式非法）时返回 <c>null</c>。</returns>
+    /// <remarks>
+    /// 用一次 <c>FindOneAndUpdate</c> 读完返回，而不是 <c>UpdateOne</c> + 再查：
+    /// 后者在并发保存时可能读到另一次修改的结果，回给客户端的资料就不是本次提交的值。
+    /// </remarks>
+    Task<UserRecord?> UpdateProfileAsync(
+        string userId,
+        string? nickname,
+        string? signature,
+        string? avatar,
+        CancellationToken cancellationToken = default);
+
     /// <summary>登录成功后刷新 <c>lastLoginAt</c>。失败只记日志不抛——时间戳不比登录本身重要。</summary>
     Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default);
 
@@ -165,6 +180,59 @@ internal sealed class MongoUserStore(IMongoDatabase database) : IUserStore
             // 并发注册同名账号的竞态只能在这里兜住：查询查重永远可能两个都看到「不存在」。
             throw new UsernameTakenException(user.Username);
         }
+    }
+
+    public async Task<UserRecord?> UpdateProfileAsync(
+        string userId,
+        string? nickname,
+        string? signature,
+        string? avatar,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+
+        // id 来自已认证会话，但仍按「格式非法 = 不存在」处理：
+        // 这里抛异常只能得到一个 500，而调用方要的是「账号不在了」。
+        if (!ObjectId.TryParse(userId, out var objectId))
+        {
+            return null;
+        }
+
+        var updates = new List<UpdateDefinition<UserRecord>>(3);
+        if (nickname is not null)
+        {
+            updates.Add(Builders<UserRecord>.Update.Set(u => u.Nickname, nickname));
+        }
+
+        if (signature is not null)
+        {
+            updates.Add(Builders<UserRecord>.Update.Set(u => u.Signature, signature));
+        }
+
+        if (avatar is not null)
+        {
+            updates.Add(Builders<UserRecord>.Update.Set(u => u.Avatar, avatar));
+        }
+
+        // 空更新会让 Mongo 抛 "update document must have at least one element"，
+        // 处理器已经拦了这种情况，这里再兜一次：返回当前文档，语义上等于"什么都没改"。
+        if (updates.Count == 0)
+        {
+            return await FindByUserIdAsync(userId, cancellationToken).ConfigureAwait(false);
+        }
+
+        var options = new FindOneAndUpdateOptions<UserRecord>
+        {
+            ReturnDocument = ReturnDocument.After,
+        };
+
+        return await _users
+            .FindOneAndUpdateAsync(
+                Builders<UserRecord>.Filter.Eq(u => u.Id, objectId),
+                Builders<UserRecord>.Update.Combine(updates),
+                options,
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)

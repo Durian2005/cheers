@@ -40,7 +40,7 @@ public sealed class MessageCodecTests
         }
     }
 
-    /// <summary>数量断言：控制通道 1–19 每种各一种、50–59 是反查段、P2P 11 种 JSON 消息（FILE_CHUNK 走二进制，不计）。</summary>
+    /// <summary>数量断言：控制通道 1–19、50–59 反查、60–69 好友域（含 66）、70–79 账号扩展、P2P 11 种 JSON 消息。</summary>
     [Fact]
     public void MessageTypeCountsMatchProtocol()
     {
@@ -48,7 +48,8 @@ public sealed class MessageCodecTests
 
         Assert.Equal(19, all.Count(t => (byte)t is >= 1 and <= 19));
         Assert.Equal(2, all.Count(t => (byte)t is >= 50 and <= 59));
-        Assert.Equal(6, all.Count(t => (byte)t is >= 60 and <= 69));
+        Assert.Equal(7, all.Count(t => (byte)t is >= 60 and <= 69));
+        Assert.Equal(2, all.Count(t => (byte)t is >= 70 and <= 79));
         Assert.Equal(11, all.Count(t => (byte)t is >= 20 and <= 49 && t != MessageType.FileChunk));
     }
 
@@ -141,6 +142,10 @@ public sealed class MessageCodecTests
         MessageType.FriendAcceptResult => new FriendAcceptResult(true),
         MessageType.FriendReject => new FriendReject("u1"),
         MessageType.FriendRejectResult => new FriendRejectResult(true),
+        MessageType.FriendProfile => new FriendProfile("u1", "一号改名了", "a3", "新签名"),
+
+        MessageType.ProfileUpdate => new ProfileUpdate("新昵称", "新签名", "a4"),
+        MessageType.ProfileUpdated => new ProfileUpdated(true, null, null, new ProfileUser("新昵称", "a4", "新签名")),
 
         MessageType.Hello => new Hello("u1", "一号", 1_730_000_000_000, "a1", "sign"),
         MessageType.Text => new Text("m1", 1_730_000_000_000, "你好", true, 5),

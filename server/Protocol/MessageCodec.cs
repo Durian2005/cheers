@@ -66,6 +66,11 @@ public static class MessageCodec
         MessageType.FriendAcceptResult => Read<FriendAcceptResult>(body),
         MessageType.FriendReject => Read<FriendReject>(body),
         MessageType.FriendRejectResult => Read<FriendRejectResult>(body),
+        MessageType.FriendProfile => Read<FriendProfile>(body),
+
+        // 70–79：账号扩展段（协议 §3.3）。同样跑在控制通道上，不是 P2P 消息。
+        MessageType.ProfileUpdate => Read<ProfileUpdate>(body),
+        MessageType.ProfileUpdated => Read<ProfileUpdated>(body),
 
         MessageType.Hello => Read<Hello>(body),
         MessageType.Text => Read<Text>(body),

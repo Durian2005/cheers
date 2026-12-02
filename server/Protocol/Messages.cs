@@ -311,6 +311,77 @@ public sealed record FriendRejectResult(
     public MessageType Type => MessageType.FriendRejectResult;
 }
 
+/// <summary>好友资料变更推送（type 66）。</summary>
+/// <param name="UserId">改了资料的那个好友。</param>
+/// <param name="Nickname">新的显示名。</param>
+/// <param name="Avatar">新头像，未设置为 <c>null</c>。</param>
+/// <param name="Signature">新签名，未设置为 <c>null</c>。</param>
+/// <remarks>
+/// 只推给**在线好友**：离线好友上线后拉 <c>FRIEND_LIST</c> 自然拿到新值。
+/// 服务端不为离线用户存"待推送"，否则就是第二个离线队列（ADR-002 / ADR-009 的同一口径）。
+/// </remarks>
+public sealed record FriendProfile(
+    [property: JsonPropertyName("userId")] string UserId,
+    [property: JsonPropertyName("nickname")] string Nickname,
+    [property: JsonPropertyName("avatar")] string? Avatar = null,
+    [property: JsonPropertyName("signature")] string? Signature = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.FriendProfile;
+}
+
+// ---------------------------------------------------------------------------
+// 账号扩展段（type 70–79，协议 §3.3）
+// ---------------------------------------------------------------------------
+
+/// <summary>落库后的完整资料，作为 <see cref="ProfileUpdated.User"/> 回传。</summary>
+/// <param name="Nickname">当前昵称。</param>
+/// <param name="Avatar">当前头像，未设置为 <c>null</c>。</param>
+/// <param name="Signature">当前签名，未设置为 <c>null</c>。</param>
+/// <remarks>
+/// 不复用 <see cref="FriendItem"/>：后者带 <c>online</c>，那是"此刻在不在线"，
+/// 与资料本身无关；混在一起会让客户端以为资料回执能用来维护在线目录。
+/// </remarks>
+public sealed record ProfileUser(
+    [property: JsonPropertyName("nickname")] string Nickname,
+    [property: JsonPropertyName("avatar")] string? Avatar = null,
+    [property: JsonPropertyName("signature")] string? Signature = null);
+
+/// <summary>更新个人资料（type 70）。三个字段都可选，缺省表示"这一项不动"。</summary>
+/// <param name="Nickname">新昵称；<c>null</c> 表示不改。</param>
+/// <param name="Signature">新签名；<c>null</c> 表示不改。</param>
+/// <param name="Avatar">新头像（内置编号 <c>a1</c>…<c>a12</c>）；<c>null</c> 表示不改。</param>
+/// <remarks>
+/// **三项全缺省是客户端 bug**，服务端回 1007 而不是当 no-op：
+/// 静默成功会让"保存按钮点了没反应"变成正常路径，用户无法与网络故障区分。
+/// </remarks>
+public sealed record ProfileUpdate(
+    [property: JsonPropertyName("nickname")] string? Nickname = null,
+    [property: JsonPropertyName("signature")] string? Signature = null,
+    [property: JsonPropertyName("avatar")] string? Avatar = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.ProfileUpdate;
+}
+
+/// <summary>资料更新结果（type 71）。</summary>
+/// <param name="Ok">是否保存成功。</param>
+/// <param name="Code">失败原因，取值见协议 §5；成功时为 <c>null</c>。</param>
+/// <param name="Message">面向用户的失败说明。</param>
+/// <param name="User">落库后的完整资料；失败时为 <c>null</c>。</param>
+public sealed record ProfileUpdated(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("code")] ushort? Code = null,
+    [property: JsonPropertyName("message")] string? Message = null,
+    [property: JsonPropertyName("user")] ProfileUser? User = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.ProfileUpdated;
+}
+
 /// <summary>查询某个好友的直连端点。</summary>
 public sealed record PeerQuery(
     [property: JsonPropertyName("userId")] string UserId) : IMessage

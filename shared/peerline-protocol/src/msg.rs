@@ -241,6 +241,22 @@ pub struct FriendReject {
     pub from_user_id: String,
 }
 
+/// 好友资料变更（type 66）。
+///
+/// 好友改了昵称 / 签名 / 头像后，服务端只推给**在线好友**；离线好友靠下次 `FRIEND_LIST` 拿新值。
+/// 不为离线用户存"待推送" —— 那等于又造一个离线队列，与 ADR-009 的口径冲突。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendProfile {
+    /// 改了资料的那个好友。
+    pub user_id: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
 /// 在线状态变化。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +308,53 @@ pub struct PeerIdentify {
     /// 指纹归属的 `userId`；`None` 表示无法确认。
     #[serde(default)]
     pub user_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 账号扩展段（type 70–79，资料更新）
+// ---------------------------------------------------------------------------
+
+/// 落库后的完整资料（`PROFILE_UPDATED.user`）。
+///
+/// 独立成类型而不是复用 `FriendItem`：`FriendItem` 带 `online`，那是"此刻在不在线"，
+/// 与资料本身无关。把在线状态塞进资料回执，等于让客户端以为可以据此维护在线目录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileUser {
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+/// 更新个人资料（type 70）。
+///
+/// 三个字段都可选，`None` 表示"这一项不动"。**三项全缺省是客户端 bug**，服务端回 `1007`：
+/// 当成 no-op 处理会让"保存按钮点了没反应"变成正常路径，而用户无法区分它和网络故障。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileUpdate {
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// 资料更新结果（type 71）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileUpdated {
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<u16>,
+    #[serde(default)]
+    pub message: Option<String>,
+    /// 落库后的完整资料；`ok = false` 时缺省。
+    #[serde(default)]
+    pub user: Option<ProfileUser>,
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +557,11 @@ msg_set!(
         (63, "同意申请结果", FriendAcceptResult, FriendOpResult),
         (64, "拒绝好友申请", FriendReject, FriendReject),
         (65, "拒绝申请结果", FriendRejectResult, FriendOpResult),
+        (66, "好友资料变更", FriendProfile, FriendProfile),
+        // 70–79：账号扩展段。1–19 已满、20–49 是 P2P、50–59 是反查、60–69 是好友域，
+        // 资料更新属于账号域，另开一段（协议 §3.3、§6）。
+        (70, "更新个人资料", ProfileUpdate, ProfileUpdate),
+        (71, "资料更新结果", ProfileUpdated, ProfileUpdated),
     ]
 );
 
@@ -684,6 +752,36 @@ mod tests {
                 code: None,
                 message: None,
             }),
+            ControlMsg::FriendProfile(FriendProfile {
+                user_id: "u1".into(),
+                nickname: "一号改名了".into(),
+                avatar: Some("a3".into()),
+                signature: Some("新签名".into()),
+            }),
+            // 70–79：账号扩展段
+            ControlMsg::ProfileUpdate(ProfileUpdate {
+                nickname: Some("新昵称".into()),
+                signature: None,
+                avatar: Some("a4".into()),
+            }),
+            // 成功与失败两种形态都要往返：失败时 user 必须缺省，
+            // 写成必填会把"校验没过"变成解析异常。
+            ControlMsg::ProfileUpdated(ProfileUpdated {
+                ok: true,
+                code: None,
+                message: None,
+                user: Some(ProfileUser {
+                    nickname: "新昵称".into(),
+                    avatar: Some("a4".into()),
+                    signature: None,
+                }),
+            }),
+            ControlMsg::ProfileUpdated(ProfileUpdated {
+                ok: false,
+                code: Some(1007),
+                message: Some("昵称长度非法".into()),
+                user: None,
+            }),
         ]
     }
 
@@ -744,11 +842,19 @@ mod tests {
     #[test]
     fn control_roundtrip_all_types() {
         let samples = control_samples();
-        // 数量断言：§3 基础段 19 种 + §3.2 反查 2 种 + §3.1 好友域扩展段 6 种 = 27，
+        // 数量断言：§3 基础段 19 + §3.2 反查 2 + §3.1 好友域扩展 7 + §3.3 账号扩展 2 = 30 种，
         // 少了或多了一个都会暴露。
-        assert_eq!(samples.len(), 27);
-        // 与宏生成的类型清单对齐：新增消息但没补样本时，这两个数字会对不上。
-        assert_eq!(samples.len(), ControlMsg::ALL_TYPES.len());
+        assert_eq!(ControlMsg::ALL_TYPES.len(), 30);
+
+        // 同一个 type 允许多份样本（成功/失败、带字段/缺省），所以按 ty 去重后
+        // 再与宏生成的类型清单逐个对齐——比"样本条数 == 类型条数"更准确。
+        let covered: std::collections::BTreeSet<u8> = samples.iter().map(ControlMsg::ty).collect();
+        assert_eq!(covered.len(), ControlMsg::ALL_TYPES.len());
+        assert!(
+            ControlMsg::ALL_TYPES.iter().all(|ty| covered.contains(ty)),
+            "有控制消息类型没有样本"
+        );
+
         for msg in samples {
             let body = msg.encode().unwrap();
             let back = ControlMsg::decode(msg.ty(), &body).unwrap().unwrap();

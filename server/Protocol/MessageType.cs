@@ -95,6 +95,18 @@ public enum MessageType : byte
     /// <summary>65 · 拒绝好友申请的结果（S→C）。</summary>
     FriendRejectResult = 65,
 
+    /// <summary>66 · 好友资料变更推送（S→C）。</summary>
+    FriendProfile = 66,
+
+    // 70–79：账号扩展段（协议 §3.3）。资料更新属于账号域，与好友域分开编号；
+    // 1–19 已满，只能另开一段。
+
+    /// <summary>70 · 更新个人资料（C→S）。</summary>
+    ProfileUpdate = 70,
+
+    /// <summary>71 · 资料更新结果（S→C）。</summary>
+    ProfileUpdated = 71,
+
     /// <summary>20 · 建连后声明身份（P2P）。</summary>
     Hello = 20,
 

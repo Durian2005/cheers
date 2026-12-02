@@ -64,6 +64,44 @@ internal sealed class FakeUserStore : IUserStore
         return Task.CompletedTask;
     }
 
+    /// <summary>资料更新调用次数，用于断言"校验失败时一次库都不碰"。</summary>
+    public int UpdateProfileCalls { get; private set; }
+
+    /// <inheritdoc/>
+    public Task<UserRecord?> UpdateProfileAsync(
+        string userId,
+        string? nickname,
+        string? signature,
+        string? avatar,
+        CancellationToken cancellationToken = default)
+    {
+        UpdateProfileCalls++;
+
+        var user = _users.Values.FirstOrDefault(u => string.Equals(u.UserId, userId, StringComparison.Ordinal));
+        if (user is null)
+        {
+            return Task.FromResult<UserRecord?>(null);
+        }
+
+        // 与真库同语义：null 表示这一项不动。
+        if (nickname is not null)
+        {
+            user.Nickname = nickname;
+        }
+
+        if (signature is not null)
+        {
+            user.Signature = signature;
+        }
+
+        if (avatar is not null)
+        {
+            user.Avatar = avatar;
+        }
+
+        return Task.FromResult<UserRecord?>(user);
+    }
+
     /// <summary>按用户名前缀搜索，精确匹配排最前——与 <c>MongoUserStore</c> 的排序口径一致。</summary>
     public Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(
         string keyword,
@@ -237,5 +275,14 @@ public sealed class RegisterHandlerTests
             IReadOnlyCollection<string> userIds,
             CancellationToken cancellationToken = default)
             => inner.FindByIdsAsync(userIds, cancellationToken);
+
+        /// <summary>资料更新与并发注册窗口无关，直接委托。</summary>
+        public Task<UserRecord?> UpdateProfileAsync(
+            string userId,
+            string? nickname,
+            string? signature,
+            string? avatar,
+            CancellationToken cancellationToken = default)
+            => inner.UpdateProfileAsync(userId, nickname, signature, avatar, cancellationToken);
     }
 }

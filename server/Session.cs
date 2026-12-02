@@ -342,6 +342,33 @@ internal sealed class Session : IDisposable
                 break;
             }
 
+            case ProfileUpdate update:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var outcome = await ProfileHandler
+                    .HandleAsync(_userStore, _friendStore, update, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                // 先回本人的应答，再推好友：好友连接抖动不该让"改自己昵称"失败。
+                await SendAsync(outcome.Response, cancellationToken).ConfigureAwait(false);
+
+                if (outcome.Notification is { } profile)
+                {
+                    // PushAsync 内部按在线目录投递、离线即丢弃（协议 §3.3：只推在线好友）。
+                    foreach (var friendId in outcome.FriendIds)
+                    {
+                        await PushAsync(friendId, profile).ConfigureAwait(false);
+                    }
+                }
+
+                break;
+            }
+
             case Endpoint endpoint:
             {
                 // 这一帧没有响应帧（协议 §3）：报上来的东西不需要回执。
