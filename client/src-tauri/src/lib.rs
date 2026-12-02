@@ -8,8 +8,10 @@
 
 pub mod auth;
 pub mod commands;
+pub mod config;
 pub mod events;
 pub mod net;
+pub mod store;
 pub mod trust;
 
 /// 启动应用。`main.rs` 只调用它，业务逻辑留在 lib 里便于测试与复用。
@@ -29,6 +31,11 @@ pub fn run() {
             commands::friend_reject,
             commands::friend_list,
             commands::p2p_ensure_session,
+            commands::send_text,
+            commands::history,
+            commands::conversations,
+            commands::mark_read,
+            commands::queued_count,
             auth::auth_register,
             auth::auth_login,
             auth::auth_logout,

@@ -36,6 +36,7 @@ use crate::net::ctrl::{establish_tls, CtrlError};
 use crate::net::ctrl_session::LOGIN_TIMEOUT;
 use crate::net::ctrl_session::{Credentials, CtrlResolver, CtrlSession, EndpointInfo};
 use crate::net::p2p::{P2pEvent, P2pListener};
+use crate::store::LocalStore;
 use crate::trust::TrustStore;
 
 /// PBKDF2 迭代数（data-model §5；`fixtures` 里的 120000 是示意值，真源是 10 000）。
@@ -325,6 +326,26 @@ pub async fn auth_login(
 
     let stage1 = derive_stage1(&username, &password);
 
+    // 本地库：连不上不是登录失败的理由——历史不可用，但聊天本身照常。
+    // 只尝试一次（建成后一直复用）；`connect` 内部有 2 秒超时，不会把登录拖住。
+    if state.local_store().await.is_none() {
+        match LocalStore::connect(&crate::config::mongo_uri(), &crate::config::db_name()).await {
+            Ok(store) => {
+                if let Err(err) = store.ensure_indexes().await {
+                    // 索引建不出来不致命（功能会退化成"可能重复"），但必须留痕。
+                    eprintln!("[peerline] 本地库索引创建失败：{err}");
+                }
+                *state.store.write().await = Some(store);
+            }
+            Err(err) => eprintln!("[peerline] 本地库不可用，历史功能关闭：{err}"),
+        }
+    }
+
+    // 消息事件通道只交接一次：转发任务常驻，登出也不停（登出只是不再产生事件）。
+    if let Some(rx) = state.msg_rx.lock().expect("消息事件槽位锁中毒").take() {
+        crate::events::spawn_msg_forwarder(app.clone(), rx);
+    }
+
     // 先确保 P2P 监听器在跑：端点要在登录成功后随 ENDPOINT 帧上报，
     // 而端口由系统分配，只有监听器起来才知道。
     let endpoint = ensure_p2p(&state).await;
@@ -424,24 +445,17 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
         shutdown_rx,
     ));
 
-    // 被动方接到的连接与主动发起的连接进同一个池子（T3.5 在上面收发文本）。
-    // 去重判定发生在两端各自的握手路径上，这里只负责"新的替换旧的"——
-    // 旧的在这里被 drop，TCP 随之关闭，不会留下两条都通但只有一条被使用的局面。
-    let pool = Arc::clone(&state.p2p_sessions);
+    // 被动方接到的连接也交给会话中心：拆读写、起读循环、补发离线队列
+    // （T3.5–T3.7 的行为对"我连出去"和"别人连进来"是同一条路径）。
+    let hub = state.hub.clone();
     tokio::spawn(async move {
         while let Some(event) = events_rx.recv().await {
             match event {
                 P2pEvent::Ready(session) => {
                     let peer_id = session.user_id().to_owned();
                     let role = session.role();
-
-                    // 拿锁只做插入，不在锁内 await 任何 IO。
-                    let replaced = pool.lock().await.insert(peer_id.clone(), *session);
-                    if replaced.is_some() {
-                        eprintln!("[peerline] P2P 连接被新连接替换：user={peer_id}");
-                    }
-
                     eprintln!("[peerline] P2P 已就绪：user={peer_id} role={role:?}");
+                    hub.attach(*session).await;
                 }
                 P2pEvent::Rejected {
                     reason, peer_addr, ..

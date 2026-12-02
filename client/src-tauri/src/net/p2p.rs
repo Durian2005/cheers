@@ -331,6 +331,54 @@ impl P2pSession {
     pub async fn close_with(&mut self, reason: &str) -> Result<(), P2pError> {
         send_bye(&mut self.stream, reason).await
     }
+
+    /// 拆成读、写两半。
+    ///
+    /// 收发必须能并发：读端会长时间阻塞在"等下一帧"，如果共用一个 `Mutex`，
+    /// 发送端永远拿不到锁——表现为"能收不能发"，而且看不出是锁的问题。
+    pub fn split(self) -> (P2pReader, P2pWriter) {
+        let (read, write) = tokio::io::split(self.stream);
+        (
+            P2pReader { half: read },
+            P2pWriter {
+                half: write,
+                peer_id: self.user_id,
+            },
+        )
+    }
+}
+
+/// 连接读端。
+pub struct P2pReader {
+    half: tokio::io::ReadHalf<Box<dyn PeerIo>>,
+}
+
+impl P2pReader {
+    /// 读一帧。未知 type 返回 `Ok(None)`（向前兼容）。
+    ///
+    /// 返回 `Err` 即连接已不可用（对端关闭、网络断、帧非法），调用方应丢弃这条链路。
+    pub async fn recv(&mut self) -> Result<Option<P2pMsg>, P2pError> {
+        let (header, body) = read_frame(&mut self.half).await?;
+        P2pMsg::decode(header.ty, &body).map_err(|err| P2pError::Protocol(err.to_string()))
+    }
+}
+
+/// 连接写端。
+pub struct P2pWriter {
+    half: tokio::io::WriteHalf<Box<dyn PeerIo>>,
+    peer_id: String,
+}
+
+impl P2pWriter {
+    /// 对端 userId。写端单独持有一份，日志里不用再查池子。
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    /// 写一帧。
+    pub async fn send(&mut self, msg: &P2pMsg) -> Result<(), P2pError> {
+        write_msg(&mut self.half, msg).await
+    }
 }
 
 /// P2P 监听器。

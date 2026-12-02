@@ -25,6 +25,7 @@ use tokio::sync::RwLock;
 
 use crate::net::ctrl_session::{ConnState, SessionEvent};
 use crate::net::p2p::SelfProfile;
+use crate::net::session::MsgEvent;
 
 /// 启动转发任务。会话任务结束（channel 关闭）后转发任务自然退出。
 ///
@@ -123,4 +124,42 @@ pub fn state_name(state: &ConnState) -> &'static str {
         ConnState::Connected => "connected",
         ConnState::Reconnecting => "reconnecting",
     }
+}
+
+/// 消息事件转发（T3.5–T3.7）。
+///
+/// 与 `spawn_forwarder` 分开：那条链路只关心"登录/连接"，这条只关心"消息"。
+/// 合成一条会让"登出后要不要继续转发消息"变成需要判断的问题，而答案其实是
+/// 不需要判断——消息只在有连接时才产生。
+///
+/// 事件：
+/// - `msg:new` `{ peerId, message: { msgId, convId, direction, content, ts, status } }`
+/// - `msg:status` `{ peerId, msgId, status }`
+pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) {
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let result = match &event {
+                MsgEvent::New { peer_id, message } => {
+                    app.emit("msg:new", json!({ "peerId": peer_id, "message": message }))
+                }
+
+                MsgEvent::Status {
+                    peer_id,
+                    msg_id,
+                    status,
+                } => app.emit(
+                    "msg:status",
+                    json!({
+                        "peerId": peer_id,
+                        "msgId": msg_id,
+                        "status": status.as_str(),
+                    }),
+                ),
+            };
+
+            if let Err(err) = result {
+                eprintln!("[peerline] 消息事件推送失败：{err}");
+            }
+        }
+    });
 }
