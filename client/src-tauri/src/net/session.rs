@@ -164,6 +164,22 @@ impl P2pHub {
         self.store.read().await.clone()
     }
 
+    /// 某位好友还压着几条待发消息。
+    ///
+    /// 好友上线时用它决定「要不要为这个人建连」：上线是高频事件，
+    /// 没有待发消息还去握手，只会在两端各留一条空转的连接。
+    pub async fn queued_for_peer(&self, peer_id: &str) -> usize {
+        let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) else {
+            return 0;
+        };
+
+        store
+            .queued_for(&owner, peer_id, 1)
+            .await
+            .map(|items| items.len())
+            .unwrap_or(0)
+    }
+
     /// 接管一条已认证的 P2P 连接：拆成读写两半，起读任务，并触发一次补发。
     pub async fn attach(&self, session: P2pSession) {
         // 先把上次崩溃遗留的 `sending` 退回队列，否则它们永远不会被补发。
@@ -229,45 +245,60 @@ impl P2pHub {
     async fn handle_inbound(&self, peer_id: &str, msg: P2pMsg, writer: &Arc<Mutex<P2pWriter>>) {
         match msg {
             P2pMsg::Text(text) => {
-                let owner = self.owner_id().await;
-
                 // 接收侧也要挡长度：对端可能是改过的客户端，不能只信发送侧。
                 if text.content.chars().count() > MAX_TEXT_CHARS {
                     eprintln!("[peerline] 丢弃超长消息（来自 {peer_id}）");
                     return;
                 }
 
-                if let Some(owner) = owner {
-                    let stored = StoredMessage {
-                        msg_id: text.msg_id.clone(),
-                        conv_id: peer_id.to_owned(),
-                        direction: "in".to_owned(),
-                        content: text.content.clone(),
-                        ts: text.ts,
-                        status: MessageStatus::Delivered.as_str().to_owned(),
-                    };
+                // ACK 的含义是「我已经可靠地收下了」，所以只有**真的落库之后**才能回。
+                // 落库不成就直接 return：对面 10 秒后标 failed，用户知道没送到。
+                // 反过来（先 ACK 再落库、或落库失败也 ACK）会让消息静默消失，
+                // 而发送方看到的是「已送达」——这是最坏的一种失败。
+                let Some(owner) = self.owner_id().await else {
+                    eprintln!("[peerline] 未登录时收到消息，拒绝 ACK（{peer_id}）");
+                    return;
+                };
 
-                    if let Some(store) = self.store().await {
-                        match store.insert_message(&owner, &stored).await {
-                            // false = 重复帧（网络抖动重传）：不重复上屏、不重复计数。
-                            Ok(false) => {}
-                            Ok(true) => {
-                                let preview = preview_of(&text.content);
-                                let _ = store
-                                    .touch_conversation(&owner, peer_id, text.ts, &preview, 1)
-                                    .await;
+                let Some(store) = self.store().await else {
+                    eprintln!("[peerline] 本地库不可用，拒绝 ACK（{peer_id}）");
+                    return;
+                };
 
-                                let _ = self.events.send(MsgEvent::New {
-                                    peer_id: peer_id.to_owned(),
-                                    message: stored,
-                                });
-                            }
-                            Err(err) => eprintln!("[peerline] 消息落库失败：{err}"),
-                        }
+                let stored = StoredMessage {
+                    msg_id: text.msg_id.clone(),
+                    conv_id: peer_id.to_owned(),
+                    direction: "in".to_owned(),
+                    content: text.content.clone(),
+                    ts: text.ts,
+                    status: MessageStatus::Delivered.as_str().to_owned(),
+                };
+
+                match store.insert_message(&owner, &stored).await {
+                    // false = 重复帧（网络抖动重传）：不重复上屏、不重复计数，但要回 ACK。
+                    Ok(false) => {
+                        eprintln!(
+                            "[peerline] 重复消息帧（{peer_id} / {}），不重复上屏",
+                            text.msg_id
+                        );
+                    }
+                    Ok(true) => {
+                        let preview = preview_of(&text.content);
+                        let _ = store
+                            .touch_conversation(&owner, peer_id, text.ts, &preview, 1)
+                            .await;
+
+                        let _ = self.events.send(MsgEvent::New {
+                            peer_id: peer_id.to_owned(),
+                            message: stored,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("[peerline] 消息落库失败，拒绝 ACK（{peer_id}）：{err}");
+                        return;
                     }
                 }
 
-                // 无论是否重复都要回 ACK：重复帧不回，对端会一直重试。
                 let ack = P2pMsg::Ack(Ack {
                     msg_id: text.msg_id,
                     ts: now_millis(),
@@ -298,7 +329,12 @@ impl P2pHub {
     ///
     /// 在线：落库 `sending` → 发帧 → 等 `ACK`（10 秒）→ `delivered` / `failed`。
     /// 离线：落库 `queued`，等对方上线由 [`Self::flush_queue`] 补发。
-    pub async fn send_text(&self, peer_id: &str, content: &str) -> Result<SendOutcome, SendError> {
+    pub async fn send_text(
+        &self,
+        peer_id: &str,
+        content: &str,
+        msg_id: Option<String>,
+    ) -> Result<SendOutcome, SendError> {
         let owner = self.owner_id().await.ok_or(SendError::NotLoggedIn)?;
 
         // 只把行尾的 `\r` 去掉：Windows 的换行是 `\r\n`，而协议里存 `\n`。
@@ -316,7 +352,10 @@ impl P2pHub {
             });
         }
 
-        let msg_id = uuid::Uuid::new_v4().to_string();
+        // 幂等键默认由后端生成，但界面会**先**生成一个传下来：
+        // 本地气泡要靠同一个 id 才能接住随后到达的 `msg:status` 事件。
+        // 后端自己生成的话，事件到达时前端没有那个 id，气泡会永远停在 `sending`。
+        let msg_id = msg_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let ts = now_millis();
         let link = self.links.lock().await.get(peer_id).cloned();
 

@@ -361,7 +361,14 @@ pub async fn auth_login(
     );
 
     // 事件转发只在这里接触 AppHandle：会话核心不依赖 Tauri，测试才能不起窗口。
-    crate::events::spawn_forwarder(app, event_rx, Arc::clone(&state.profile));
+    // `session` 与 `hub` 传进去是为了好友上线时唤醒离线队列（events.rs 的 Presence 分支）。
+    crate::events::spawn_forwarder(
+        app,
+        event_rx,
+        Arc::clone(&state.profile),
+        Arc::clone(&state.session),
+        state.hub.clone(),
+    );
 
     // 同一时刻只保留一个会话：重复登录 = 顶替旧会话。
     let mut slot = state.session.lock().expect("会话槽位锁中毒");
@@ -417,7 +424,7 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
         });
     }
 
-    let identity = match Identity::load_or_create(Identity::default_client_dir()) {
+    let identity = match Identity::load_or_create(crate::config::identity_dir()) {
         Ok(identity) => identity,
         Err(err) => {
             eprintln!("[peerline] P2P 身份不可用，跳过监听：{err}");

@@ -7,7 +7,7 @@
  */
 export const STAGE = {
   /** 里程碑编号，标题栏角标用。 */
-  id: 'M2',
+  id: 'M3',
   /** 该阶段的能力主题，状态栏与关于页用。 */
-  title: '好友',
+  title: '消息',
 } as const

@@ -400,10 +400,66 @@ pub async fn friend_list(state: State<'_, AppState>) -> Result<FriendListReply, 
     }
 }
 
+/// 建连失败的原因。`Connect` 里包着传输层的分类，`NotReady` / `Identity`
+/// 是「本机还没准备好」，两者的用户动作不同（等一下 vs 修环境）。
+#[derive(Debug)]
+pub enum LinkError {
+    /// 本机尚未登录（身份槽位为空）。
+    NotReady,
+    /// 本机证书读写失败。
+    Identity(String),
+    /// 建连过程中的网络/协议/安全失败。
+    Connect(ConnectError),
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotReady => write!(f, "尚未登录"),
+            Self::Identity(detail) => write!(f, "本机身份不可用：{detail}"),
+            Self::Connect(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// 确保到某位好友的 P2P 连接可用：已在线直接复用，否则发起连接并交给会话中心。
+///
+/// 抽成公共函数是因为有**两个**入口：用户点开会话（`p2p_ensure_session`）、
+/// 好友上线唤醒补发（`events.rs`）。两处各写一遍的话，「连上要 attach」
+/// 这种关键副作用迟早有一处漏掉——漏了就是「连上了但离线消息永远补不出去」。
+///
+/// 返回 `Ok(None)` 表示双端同时发起、本端被判负（那条已主动关闭，不是错误）。
+pub async fn ensure_link(
+    session: &Arc<Mutex<Option<CtrlSession>>>,
+    profile: &Arc<tokio::sync::RwLock<Option<SelfProfile>>>,
+    hub: &P2pHub,
+    friend_id: &str,
+) -> Result<Option<crate::net::p2p::Role>, LinkError> {
+    let Some(local) = profile.read().await.clone() else {
+        return Err(LinkError::NotReady);
+    };
+
+    let identity = Identity::load_or_create(crate::config::identity_dir())
+        .map_err(|err| LinkError::Identity(err.to_string()))?;
+
+    let directory = CtrlDirectory::new(Arc::clone(session));
+
+    match connect_peer(&directory, &identity, &local, friend_id).await {
+        Ok(Some(link)) => {
+            let role = link.role();
+            // 交给会话中心：拆读写、起读循环、顺手补发离线队列。
+            hub.attach(link).await;
+            Ok(Some(role))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => Err(LinkError::Connect(err)),
+    }
+}
+
 /// 建立到指定好友的 P2P 连接（T3.4）。
 ///
 /// 返回 `ok: true` 表示连接已进池、可以发消息；`role` 说明这条是本端发起还是接下的。
-/// 各失败码对应界面上一句不同的话——把"对方不在线"和"指纹不符"都说成"发送失败"，
+/// 各失败码对应界面上一句不同的话——把「对方不在线」和「指纹不符」都说成「发送失败」，
 /// 就等于把安全事件藏进网络噪音里（architecture §6）。
 #[tauri::command]
 pub async fn p2p_ensure_session(
@@ -419,33 +475,21 @@ pub async fn p2p_ensure_session(
         return Ok(P2pReply::ready(crate::net::p2p::Role::Initiator));
     }
 
-    let Some(local) = state.profile.read().await.clone() else {
-        return Ok(P2pReply::failure("not_logged_in", "尚未登录，无法建立直连"));
-    };
-
-    let identity = match Identity::load_or_create(Identity::default_client_dir()) {
-        Ok(identity) => identity,
-        Err(err) => return Ok(P2pReply::failure("identity_unavailable", err.to_string())),
-    };
-
-    let directory = CtrlDirectory::new(Arc::clone(&state.session));
-
-    match connect_peer(&directory, &identity, &local, &friend_id).await {
-        Ok(Some(session)) => {
-            let role = session.role();
-            // 交给会话中心：拆读写、起读循环、顺手补发离线队列。
-            state.hub.attach(session).await;
-            Ok(P2pReply::ready(role))
-        }
+    match ensure_link(&state.session, &state.profile, &state.hub, &friend_id).await {
+        Ok(Some(role)) => Ok(P2pReply::ready(role)),
 
         // 判负的那条已经主动关闭，对端发起的那条会正常到达。这不是错误，
-        // 但也不能说"已连接"——如实告诉调用方"这条被去重了"。
+        // 但也不能说「已连接」——如实告诉调用方「这条被去重了」。
         Ok(None) => Ok(P2pReply::failure(
             "duplicate_connection",
             "与对端同时发起了连接，已释放冗余的那条",
         )),
 
-        Err(err) => Ok(P2pReply::from_error(err)),
+        Err(LinkError::NotReady) => {
+            Ok(P2pReply::failure("not_logged_in", "尚未登录，无法建立直连"))
+        }
+        Err(LinkError::Identity(detail)) => Ok(P2pReply::failure("identity_unavailable", detail)),
+        Err(LinkError::Connect(err)) => Ok(P2pReply::from_error(err)),
     }
 }
 
@@ -527,13 +571,14 @@ pub async fn send_text(
     state: State<'_, AppState>,
     friend_id: String,
     content: String,
+    msg_id: Option<String>,
 ) -> Result<SendReply, String> {
     let friend_id = friend_id.trim().to_owned();
     if friend_id.is_empty() {
         return Ok(SendReply::failure("invalid_target", "目标用户不能为空"));
     }
 
-    match state.hub.send_text(&friend_id, &content).await {
+    match state.hub.send_text(&friend_id, &content, msg_id).await {
         Ok(outcome) => Ok(SendReply::from_outcome(outcome)),
         Err(err) => Ok(SendReply::from_error(err)),
     }

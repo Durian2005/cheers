@@ -17,23 +17,37 @@ import ChatPane from './components/ChatPane.vue'
 import StatusBar from './components/StatusBar.vue'
 import { useAuthStore } from './stores/auth'
 import { useFriendStore } from './stores/friend'
+import { useChatStore } from './stores/chat'
 import ContactsView from './components/ContactsView.vue'
 import { useConnectionStore } from './stores/connection'
 
 const auth = useAuthStore()
 const conn = useConnectionStore()
 const friend = useFriendStore()
+const chat = useChatStore()
 const { phase } = storeToRefs(auth)
 
 /** 中间栏当前显示哪一栏（NavRail 上报）。设置在 M4 落地前只显示占位。 */
 const active = ref<NavKey>('chat')
 type NavKey = 'chat' | 'contacts' | 'settings'
 
+/**
+ * 从联系人点某位好友 → 切到消息栏并打开会话。
+ *
+ * 顺序是「先 open 再切栏」：反过来的话聊天区会先渲染一帧空状态再跳内容，
+ * 闪一下不说，切栏后的自动滚到底也会落在空容器上。
+ */
+function openChat(userId: string): void {
+  void chat.open(userId)
+  active.value = 'chat'
+}
+
 onMounted(() => {
   // 事件监听只挂一次（store 内部有标志位）；不 await，监听挂上前的载荷本就没有
   void conn.init()
   void auth.init()
   void friend.init()
+  void chat.init()
 })
 </script>
 
@@ -43,8 +57,8 @@ onMounted(() => {
     <div class="shell-body">
       <template v-if="phase === 'authed'">
         <NavRail :active="active" @navigate="active = $event" />
-        <SessionList v-if="active === 'chat'" />
-        <ContactsView v-else-if="active === 'contacts'" />
+        <SessionList v-if="active === 'chat'" @compose="active = 'contacts'" />
+        <ContactsView v-else-if="active === 'contacts'" @chat="openChat" />
         <aside v-else class="settings-hold">
           <div class="hold-art" aria-hidden="true">
             <svg viewBox="0 0 64 64" width="64" height="64">

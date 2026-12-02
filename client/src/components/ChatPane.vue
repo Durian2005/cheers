@@ -1,18 +1,345 @@
 <script setup lang="ts">
 /**
- * 会话区。M0 只有空状态：不伪造一段对话来"填满"界面。
+ * 会话区：消息气泡、时间分组、发送状态、输入区。
  *
- * 空状态本身就是产品说明的位置——这里顺带把"两端直连、服务端不转发"
- * 讲清楚，第一次打开的人不用翻 README 也知道这个软件特殊在哪。
+ * 三条容易做错的地方，在下面代码里各自有注释：
+ * - **中文输入法组词时按 Enter 不能发**（`compositionstart` / `compositionend`）。
+ *   中文用户在候选词上按 Enter 是选词，误发会让人不敢打字。
+ * - **`delivered` 不是「已读」**。文案写「已送达」，不写「已读」——已读回执是 M4。
+ * - **状态挂在 store 上，不挂组件**。切到别的会话时，那条正在等 ACK 的消息
+ *   仍然要能变成已送达（FR-M8）。
  */
+import { computed, nextTick, ref, watch } from 'vue'
+import { useChatStore } from '../stores/chat'
+import { useFriendStore } from '../stores/friend'
+import type { StoredMessage } from '../api/tauri'
+
+const chat = useChatStore()
+const friend = useFriendStore()
+
+/** 输入框内容。 */
+const draft = ref('')
+/** 上一次发送失败的内联提示（超长、队列满等）。 */
+const notice = ref('')
+/** 中文输入法是否在组词。 */
+const composing = ref(false)
+
+const scroller = ref<HTMLElement | null>(null)
+const inputEl = ref<HTMLTextAreaElement | null>(null)
+
+const MAX_CHARS = 4000
+
+/** 当前会话的对方资料。非好友时退化成 userId。 */
+const peer = computed(() => {
+  const id = chat.activeId
+  if (!id) return null
+
+  const profile = friend.friends.find((item) => item.userId === id)
+  return {
+    userId: id,
+    nickname: profile?.nickname ?? id,
+    avatar: profile?.avatar,
+    online: profile?.online ?? false,
+  }
+})
+
+/** 字符数（按码点数，与后端 `chars().count()` 同口径）。 */
+const draftLength = computed(() => Array.from(draft.value).length)
+
+const tooLong = computed(() => draftLength.value > MAX_CHARS)
+
+const canSend = computed(
+  () => draft.value.trim().length > 0 && !tooLong.value && chat.activeId !== null,
+)
+
+/**
+ * 给消息打上「要不要显示时间」的标记：与上一条间隔超过 5 分钟才显示，
+ * 否则一屏里每行都顶着时间戳，密度太高反而看不清。
+ */
+interface Bubble extends StoredMessage {
+  showTime: boolean
+}
+
+const bubbles = computed<Bubble[]>(() => {
+  const items = chat.activeMessages
+  const result: Bubble[] = []
+
+  for (let i = 0; i < items.length; i += 1) {
+    const current = items[i]
+    const previous = items[i - 1]
+    result.push({
+      ...current,
+      showTime: !previous || current.ts - previous.ts > 5 * 60 * 1000,
+    })
+  }
+
+  return result
+})
+
+function initial(name: string): string {
+  return name.trim().charAt(0).toUpperCase() || '?'
+}
+
+function formatTime(ts: number): string {
+  const date = new Date(ts)
+  const now = new Date()
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+
+  const hhmm = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (sameDay) return hhmm
+
+  return `${date.getMonth() + 1}/${date.getDate()} ${hhmm}`
+}
+
+function pad(value: number): string {
+  return value.toString().padStart(2, '0')
+}
+
+/** 状态文案。`queued` 与 `failed` 说清「接下来会怎样」，而不只是报告一个状态。 */
+function statusText(message: StoredMessage): string {
+  switch (message.status) {
+    case 'queued':
+      return '等待对方上线'
+    case 'failed':
+      return '未送达'
+    case 'sending':
+      return '发送中'
+    default:
+      return ''
+  }
+}
+
+async function scrollToBottom(): Promise<void> {
+  await nextTick()
+  const el = scroller.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+/** 距底部是否够近（用户没在翻历史时，新消息才自动滚）。 */
+function nearBottom(): boolean {
+  const el = scroller.value
+  if (!el) return true
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 120
+}
+
+function onInput(): void {
+  notice.value = ''
+  const el = inputEl.value
+  if (!el) return
+
+  // 自适应高度：先归零再按内容撑开，避免只增不减。
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 132)}px`
+}
+
+function onCompositionStart(): void {
+  composing.value = true
+}
+
+function onCompositionEnd(): void {
+  composing.value = false
+  onInput()
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter') return
+
+  // 组词期间的 Enter 属于输入法，不是发送（中文用户的硬要求）。
+  if (composing.value || event.isComposing) return
+
+  // Ctrl/Cmd+Enter 换行；Shift+Enter 也换行，符合大多数 IM 的手感。
+  if (event.ctrlKey || event.metaKey || event.shiftKey) return
+
+  event.preventDefault()
+  void submit()
+}
+
+async function submit(): Promise<void> {
+  const peerId = chat.activeId
+  if (!peerId || !canSend.value) return
+
+  const content = draft.value
+  draft.value = ''
+  notice.value = ''
+
+  const el = inputEl.value
+  if (el) el.style.height = 'auto'
+
+  await scrollToBottom()
+  const result = await chat.send(peerId, content)
+
+  if (!result.ok && result.message) {
+    // 失败不吞：把后端给的原因写在输入区上方，同时气泡本身也会变「未送达」。
+    notice.value = result.message
+  }
+
+  await scrollToBottom()
+}
+
+async function retry(message: StoredMessage): Promise<void> {
+  await chat.resend(message)
+}
+
+function onLoadMore(): void {
+  if (chat.activeId) void chat.loadMore(chat.activeId)
+}
+
+// 切换会话：滚到底，并把焦点放回输入框（连着聊几条时不用每次点一下）。
+watch(
+  () => chat.activeId,
+  (id) => {
+    if (!id) return
+    void scrollToBottom()
+    void nextTick(() => inputEl.value?.focus())
+  },
+)
+
+// 新消息：只有本来就在底部时才跟着滚，否则会把正在翻历史的用户拽回去。
+watch(
+  () => chat.activeMessages.length,
+  () => {
+    if (nearBottom()) void scrollToBottom()
+  },
+)
 </script>
 
 <template>
-  <section class="chat">
-    <div class="stage">
+  <section class="chat" :class="{ blank: !peer }">
+    <template v-if="peer">
+      <header class="head">
+        <span class="head-avatar" aria-hidden="true">
+          <img v-if="peer.avatar" :src="peer.avatar" alt="" />
+          <template v-else>{{ initial(peer.nickname) }}</template>
+        </span>
+        <span class="head-meta">
+          <span class="head-name">{{ peer.nickname }}</span>
+          <span class="head-state" :class="{ on: peer.online }">
+            {{ peer.online ? '在线' : '离线 · 消息会排队，上线后送达' }}
+          </span>
+        </span>
+      </header>
+
+      <div ref="scroller" class="thread">
+        <button
+          v-if="chat.hasMore[peer.userId]"
+          class="more"
+          type="button"
+          :disabled="chat.loadingHistory"
+          @click="onLoadMore"
+        >
+          {{ chat.loadingHistory ? '加载中…' : '加载更早的消息' }}
+        </button>
+
+        <div v-if="bubbles.length === 0" class="thread-empty">
+          <p>还没有消息</p>
+          <p class="thread-empty-hint">消息在两端直连传输，不经过服务端</p>
+        </div>
+
+        <template v-for="message in bubbles" :key="message.msgId">
+          <p v-if="message.showTime" class="stamp">{{ formatTime(message.ts) }}</p>
+
+          <div class="line" :class="message.direction === 'out' ? 'out' : 'in'">
+            <div class="bubble" :class="{ failed: message.status === 'failed' }">
+              {{ message.content }}
+            </div>
+
+            <span v-if="message.direction === 'out'" class="state">
+              <svg
+                v-if="message.status === 'sending'"
+                class="spin"
+                viewBox="0 0 16 16"
+                width="12"
+                height="12"
+                aria-hidden="true"
+              >
+                <circle
+                  cx="8"
+                  cy="8"
+                  r="5.6"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-dasharray="10 26"
+                  stroke-linecap="round"
+                />
+              </svg>
+
+              <svg
+                v-else-if="message.status === 'delivered' || message.status === 'read'"
+                viewBox="0 0 16 16"
+                width="12"
+                height="12"
+                aria-hidden="true"
+              >
+                <path
+                  d="M3.4 8.4 6.4 11.4 12.6 5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+
+              <button
+                v-if="message.status === 'failed'"
+                class="retry"
+                type="button"
+                title="重新发送"
+                @click="retry(message)"
+              >
+                重发
+              </button>
+
+              <span v-if="statusText(message)" class="state-text">{{ statusText(message) }}</span>
+            </span>
+          </div>
+        </template>
+      </div>
+
+      <footer class="composer">
+        <p v-if="notice" class="notice">{{ notice }}</p>
+
+        <div class="input-wrap">
+          <textarea
+            ref="inputEl"
+            v-model="draft"
+            class="input"
+            rows="1"
+            placeholder="输入消息，Enter 发送，Ctrl+Enter 换行"
+            :maxlength="MAX_CHARS + 200"
+            @input="onInput"
+            @keydown="onKeydown"
+            @compositionstart="onCompositionStart"
+            @compositionend="onCompositionEnd"
+          />
+
+          <button class="send" type="button" :disabled="!canSend" title="发送" @click="submit">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+              <path
+                d="M3 10 17 3.6 12.8 17l-2.6-5.2L3 10Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <p class="counter" :class="{ over: tooLong }">
+          <template v-if="tooLong">已超出 {{ draftLength - MAX_CHARS }} 字，无法发送</template>
+          <template v-else-if="draftLength > MAX_CHARS - 200">{{ draftLength }} / {{ MAX_CHARS }}</template>
+        </p>
+      </footer>
+    </template>
+
+    <div v-else class="stage">
       <div class="art" aria-hidden="true">
         <svg viewBox="0 0 240 120" width="240" height="120">
-          <!-- 两个端节点：左边是自己，右边是好友 -->
           <rect
             x="12"
             y="38"
@@ -34,7 +361,6 @@
             stroke-width="1.4"
           />
 
-          <!-- 直连链路：虚线表示"尚未建立"，实心点表示两端各持一份证书指纹 -->
           <path
             d="M70 60h100"
             stroke="currentColor"
@@ -45,7 +371,6 @@
           <circle cx="70" cy="60" r="2.6" fill="currentColor" />
           <circle cx="170" cy="60" r="2.6" fill="currentColor" />
 
-          <!-- 节点内的示意短线，避免两个空白方框显得像没加载出来 -->
           <path d="M24 54h22M24 64h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.55" />
           <path d="M188 54h22M188 64h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.55" />
         </svg>
@@ -63,11 +388,10 @@
 <style scoped>
 .chat {
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
   min-height: 0;
+  min-width: 0;
   background: var(--bg);
-  /* 极淡的栅格底纹：让大面积深色不显得像渲染失败，同时不干扰前景 */
   background-image:
     radial-gradient(circle at 50% 0%, rgba(79, 124, 255, 0.06), transparent 55%),
     linear-gradient(to right, rgba(255, 255, 255, 0.014) 1px, transparent 1px),
@@ -78,6 +402,13 @@
     32px 32px;
 }
 
+/* 空状态居中。用类而不是 `:has(.head)`：后者依赖较新的选择器，
+   而这里只是换个主轴对齐，没必要为它承担解析失败就整块塌掉的风险。 */
+.chat.blank {
+  align-items: center;
+  justify-content: center;
+}
+
 .stage {
   display: flex;
   flex-direction: column;
@@ -86,6 +417,7 @@
   max-width: 420px;
   padding: 0 var(--sp-6) var(--sp-7);
   text-align: center;
+  margin: auto;
 }
 
 .art {
@@ -104,5 +436,290 @@
   font-size: var(--fs-sm);
   line-height: 1.8;
   color: var(--text-dim);
+}
+
+/* ---------- 会话头部 ---------- */
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex: none;
+  height: 56px;
+  padding: 0 var(--sp-5);
+  border-bottom: 1px solid var(--border);
+  background: rgba(24, 27, 35, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.head-avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: var(--r-sm);
+  background: var(--panel-active);
+  color: var(--text-dim);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  overflow: hidden;
+}
+
+.head-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.head-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.head-name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.head-state {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.head-state.on {
+  color: var(--ok);
+}
+
+/* ---------- 消息流 ---------- */
+
+.thread {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-4) var(--sp-5) var(--sp-2);
+  scroll-behavior: smooth;
+}
+
+.more {
+  display: block;
+  margin: 0 auto var(--sp-3);
+  padding: 0 var(--sp-3);
+  height: 26px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.more:hover:not(:disabled) {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+
+.thread-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  height: 100%;
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+}
+
+.thread-empty-hint {
+  font-size: var(--fs-xs);
+}
+
+.stamp {
+  margin: var(--sp-3) auto var(--sp-2);
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.line {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  max-width: 100%;
+}
+
+.line.in {
+  justify-content: flex-start;
+}
+
+.line.out {
+  justify-content: flex-end;
+}
+
+.bubble {
+  max-width: min(560px, 68%);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-lg);
+  font-size: var(--fs-md);
+  line-height: 1.65;
+  /* 消息里的换行与连续空格必须保留：聊天里「看起来一样但排版不同」是缺陷 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.line.in .bubble {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: var(--r-sm);
+}
+
+.line.out .bubble {
+  background: var(--accent);
+  color: #fff;
+  border-bottom-right-radius: var(--r-sm);
+}
+
+.line.out .bubble.failed {
+  background: var(--danger-soft);
+  color: var(--text);
+  border: 1px solid var(--danger);
+}
+
+.state {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+  padding-bottom: 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.state-text {
+  white-space: nowrap;
+}
+
+.spin {
+  animation: spin 900ms linear infinite;
+  color: var(--text-faint);
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.retry {
+  padding: 0 6px;
+  height: 18px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.retry:hover {
+  background: var(--danger-soft);
+}
+
+/* ---------- 输入区 ---------- */
+
+.composer {
+  flex: none;
+  padding: var(--sp-2) var(--sp-5) var(--sp-3);
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.notice {
+  margin-bottom: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
+.input-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+
+.input-wrap:focus-within {
+  border-color: var(--border-strong);
+}
+
+.input {
+  flex: 1;
+  min-height: 22px;
+  max-height: 132px;
+  padding: 0 var(--sp-1);
+  background: none;
+  border: none;
+  resize: none;
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.65;
+  color: var(--text);
+  overflow-y: auto;
+}
+
+.input::placeholder {
+  color: var(--text-faint);
+}
+
+.send {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--r-sm);
+  color: var(--text-faint);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.send:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+
+.send:not(:disabled):hover {
+  background: var(--accent-hover);
+}
+
+.counter {
+  min-height: 16px;
+  margin-top: var(--sp-1);
+  text-align: right;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.counter.over {
+  color: var(--danger);
 }
 </style>

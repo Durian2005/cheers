@@ -16,26 +16,30 @@
 //! | `friend:added` | `{ friend: { userId, nickname, avatar?, signature?, online } }` | 好友关系建立（双方各一条） |
 //! | `friend:presence` | `{ userId, online }` | 好友上/下线 |
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::RwLock;
 
-use crate::net::ctrl_session::{ConnState, SessionEvent};
+use crate::net::ctrl_session::{ConnState, CtrlSession, SessionEvent};
 use crate::net::p2p::SelfProfile;
-use crate::net::session::MsgEvent;
+use crate::net::session::{MsgEvent, P2pHub};
 
 /// 启动转发任务。会话任务结束（channel 关闭）后转发任务自然退出。
 ///
 /// `profile` 是 P2P 闸门要用的本机身份槽位：登录成功时写入，登出时清空。
-/// 放在这里是因为它是"登录结果"的唯一出口——会话核心不认识 AppState，
+/// 放在这里是因为它是「登录结果」的唯一出口——会话核心不认识 AppState，
 /// 而再引一条 channel 只为传 userId 属于自找复杂。
+///
+/// `session` 与 `hub` 只为一件事存在：好友上线时唤醒离线队列（见 `Presence` 分支）。
 pub fn spawn_forwarder(
     app: AppHandle,
     mut rx: UnboundedReceiver<SessionEvent>,
     profile: Arc<RwLock<Option<SelfProfile>>>,
+    session: Arc<StdMutex<Option<CtrlSession>>>,
+    hub: P2pHub,
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -98,13 +102,24 @@ pub fn spawn_forwarder(
                     app.emit("friend:added", json!({ "friend": friend }))
                 }
 
-                SessionEvent::Presence { user_id, online } => app.emit(
-                    "friend:presence",
-                    json!({
-                        "userId": user_id,
-                        "online": online,
-                    }),
-                ),
+                SessionEvent::Presence { user_id, online } => {
+                    if *online {
+                        wake_offline_queue(
+                            user_id,
+                            Arc::clone(&session),
+                            Arc::clone(&profile),
+                            hub.clone(),
+                        );
+                    }
+
+                    app.emit(
+                        "friend:presence",
+                        json!({
+                            "userId": user_id,
+                            "online": online,
+                        }),
+                    )
+                }
             };
 
             // 单个事件推送失败只影响这一次 UI 刷新，不值得中断转发循环。
@@ -160,6 +175,41 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
             if let Err(err) = result {
                 eprintln!("[peerline] 消息事件推送失败：{err}");
             }
+        }
+    });
+}
+
+/// 好友上线时唤醒离线队列。
+///
+/// 补发只在 `P2pHub::attach` 里触发（那是唯一能确定「连接可用」的时刻），
+/// 而对端上线**不会**让本端自动建连——所以必须有这一步。没有它的话，
+/// 「对方上线后自动送达」就是句空话：界面显示排队中，对方回来了也照旧躺着。
+///
+/// 两个前置判断都是必要的：
+/// - 没有待发消息就不建连（上线是高频事件，别为它留一堆空闲连接）；
+/// - 已经有连接就不重复握手。
+fn wake_offline_queue(
+    user_id: &str,
+    session: Arc<StdMutex<Option<CtrlSession>>>,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
+    hub: P2pHub,
+) {
+    let peer = user_id.to_owned();
+
+    tauri::async_runtime::spawn(async move {
+        if hub.queued_for_peer(&peer).await == 0 {
+            return;
+        }
+
+        if hub.is_online(&peer).await {
+            return;
+        }
+
+        match crate::commands::ensure_link(&session, &profile, &hub, &peer).await {
+            Ok(_) => {}
+            // 失败不重试：对端刚上线时端点可能还没上报完，下一次用户发消息
+            // 会自然再试一次；在这里加重试循环只会把失败放大成风暴。
+            Err(err) => eprintln!("[peerline] 上线唤醒建连失败：peer={peer} {err}"),
         }
     });
 }

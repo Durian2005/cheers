@@ -12,6 +12,13 @@ import { computed, ref } from 'vue'
 import { useFriendStore } from '../stores/friend'
 import AddFriendDialog from './AddFriendDialog.vue'
 
+/**
+ * 点好友开聊。向上抛而不是在这里直接调 chat store：
+ * 「切到消息栏」是 App 的布局决定，组件只表达「想跟这个人聊」。
+ * 不抛事件的话，组件得知道 NavRail 的存在，导航结构一改就要跟着改。
+ */
+const emit = defineEmits<{ chat: [userId: string] }>()
+
 const friend = useFriendStore()
 
 type Panel = 'friends' | 'requests'
@@ -134,6 +141,7 @@ function timeLabel(ts: number): string {
           :class="{ offline: !item.online }"
           role="listitem"
           :title="item.online ? '在线' : '离线'"
+          @click="emit('chat', item.userId)"
         >
           <span class="avatar" aria-hidden="true">{{ initial(item.nickname) }}</span>
           <span class="meta">
@@ -142,6 +150,23 @@ function timeLabel(ts: number): string {
               <span v-if="item.signature" class="sig">{{ item.signature }}</span>
             </span>
           </span>
+          <button
+            class="chat-entry"
+            type="button"
+            :aria-label="`与 ${item.nickname} 聊天`"
+            title="发消息"
+            @click.stop="emit('chat', item.userId)"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path
+                d="M2.6 3.8h10.8a1.2 1.2 0 0 1 1.2 1.2v5a1.2 1.2 0 0 1-1.2 1.2H7.4l-2.9 2.4v-2.4H2.6a1.2 1.2 0 0 1-1.2-1.2v-5a1.2 1.2 0 0 1 1.2-1.2Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
           <span class="presence" :class="{ on: item.online }" aria-hidden="true" />
         </div>
       </div>
@@ -322,11 +347,42 @@ function timeLabel(ts: number): string {
   gap: var(--sp-3);
   padding: var(--sp-2) var(--sp-2);
   border-radius: var(--r-md);
+  cursor: pointer;
   transition: background var(--dur-fast) var(--ease);
 }
 
 .row:hover {
   background: var(--panel-hover);
+}
+
+/*
+ * 发消息按钮：始终占位、默认透明。
+ * 用「不占位到占位」的 hover 展开会在鼠标划过时把整行文字挤歪，
+ * 而这块栏最窄只有 240px，挤一下就很显眼。
+ */
+.chat-entry {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: var(--r-sm);
+  color: var(--text-dim);
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.row:hover .chat-entry,
+.chat-entry:focus-visible {
+  opacity: 1;
+}
+
+.chat-entry:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .row.offline .avatar,

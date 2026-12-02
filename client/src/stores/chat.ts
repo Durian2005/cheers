@@ -1,0 +1,442 @@
+/**
+ * 消息域状态：会话列表、当前会话、消息分页、发送。
+ *
+ * 职责边界：
+ * - 只经 `api/tauri.ts` 访问后端（AGENTS §4），组件不直接 `invoke`；
+ * - 所有消息状态都挂在这里，不挂组件生命周期——切会话时另一条正在发送的消息
+ *   状态必须继续更新（FR-M8），状态放组件里一切走就丢；
+ * - 未读数以后端为准：收到消息时后端已 `$inc` 了摘要里的 `unread`，
+ *   本地只做即时 +1 让红点立刻亮，下次 `loadConversations` 会覆盖成本地库的真值。
+ *
+ * 事件载荷形状见 `client/src-tauri/src/events.rs` 头部清单：
+ * - `msg:new`    `{ peerId, message: StoredMessage }`
+ * - `msg:status` `{ peerId, msgId, status }`
+ */
+
+import { computed, ref } from 'vue'
+import { defineStore } from 'pinia'
+import {
+  conversations,
+  ensureP2pSession,
+  history,
+  markRead,
+  onPeerlineEvent,
+  queuedCount,
+  sendText,
+  type ConversationSummary,
+  type MessageStatus,
+  type StoredMessage,
+} from '../api/tauri'
+
+/** 单页条数。太少要频繁翻页，太多首屏会卡。 */
+const PAGE_SIZE = 50
+
+/** 一次发送的可见结果，界面按它决定气泡旁边显示什么。 */
+export interface SendOutcomeView {
+  ok: boolean
+  code?: string
+  message?: string
+  msgId: string
+  status: MessageStatus
+}
+
+export const useChatStore = defineStore('chat', () => {
+  /** 会话列表（按最后消息时间倒序）。 */
+  const list = ref<ConversationSummary[]>([])
+
+  /** 当前打开的会话（对方 userId）；`null` 表示停在空状态。 */
+  const activeId = ref<string | null>(null)
+
+  /**
+   * 已加载的消息，按 peerId 分组。
+   *
+   * 只放**已完整加载**的会话：没打开过的会话不塞半截数据进来，
+   * 否则「打开会话」时要判断手里这份是完整的还是缺头的。
+   */
+  const messages = ref<Record<string, StoredMessage[]>>({})
+
+  /** 每个会话是否还有更早的消息（用于显示「加载更早」）。 */
+  const hasMore = ref<Record<string, boolean>>({})
+
+  /**
+   * 每个会话的历史是否**完整加载过**。
+   *
+   * 不能用「`messages[peerId]` 存在」来判断：收到的第一条消息会先在本地建起
+   * 一个只有一条的数组，若把它当成"已加载"，打开会话时就不拉历史了——
+   * 结果是聊天区只剩那一条，之前的记录凭空消失。
+   */
+  const loaded = ref<Record<string, boolean>>({})
+
+  /** 正在加载历史 / 正在发送。 */
+  const loadingHistory = ref(false)
+
+  /** 待发条数（FR-M13）。只用于会话列表底部的提示。 */
+  const queued = ref(0)
+
+  const listLoading = ref(false)
+
+  /** 当前会话的消息（升序）。 */
+  const activeMessages = computed<StoredMessage[]>(() => {
+    const id = activeId.value
+    return id ? (messages.value[id] ?? []) : []
+  })
+
+  /** 未读总数：底部导航红点用。 */
+  const unreadTotal = computed(() =>
+    list.value.reduce((sum, item) => sum + Math.max(0, item.unread), 0),
+  )
+
+  /** 会话列表按最后消息时间倒序。后端已排过，这里再排一次是为了本地新增会话即时归位。 */
+  const listSorted = computed<ConversationSummary[]>(() =>
+    [...list.value].sort((a, b) => b.lastMsgAt - a.lastMsgAt),
+  )
+
+  async function loadConversations(): Promise<void> {
+    listLoading.value = true
+    try {
+      const reply = await conversations()
+      if (reply.ok) list.value = mergeSummaries(list.value, reply.items)
+    } finally {
+      listLoading.value = false
+    }
+  }
+
+  /**
+   * 打开会话：设当前会话、清未读、按需加载历史。
+   *
+   * 历史只在第一次打开时拉；之后由 `msg:new` 增量维护，
+   * 每次切换都重拉会让「刚发的消息闪一下再回来」。
+   */
+  async function open(peerId: string): Promise<void> {
+    if (!peerId) return
+    activeId.value = peerId
+
+    // 本地先清零让红点立刻消失，后端清零是异步的（失败也不回滚：
+    // 红点没清掉比打不开会话更烦人，下次进会话会再清一次）。
+    const target = list.value.find((item) => item.peerId === peerId)
+    if (target) target.unread = 0
+    void markRead(peerId)
+
+    if (!loaded.value[peerId]) {
+      await loadHistory(peerId)
+    }
+  }
+
+  /** 关闭当前会话，回到空状态。 */
+  function close(): void {
+    activeId.value = null
+  }
+
+  /** 拉一页历史。`before` 为空时拉最新一页。 */
+  async function loadHistory(peerId: string, before?: number): Promise<void> {
+    loadingHistory.value = true
+    try {
+      const reply = await history(peerId, before, PAGE_SIZE)
+      if (!reply.ok) return
+
+      const items = reply.items
+      // 与本地已有合并：本地可能有「打开前就收到的那几条」，直接覆盖会把它丢掉。
+      // `dedupe` 顺带按时间升序排，所以向上翻页时旧的自动落到前面。
+      const existing = messages.value[peerId] ?? []
+      messages.value = { ...messages.value, [peerId]: dedupe([...items, ...existing]) }
+
+      // 只有首屏（无游标）才算"历史完整加载过"；翻页不会改变这个判断。
+      if (before === undefined) {
+        loaded.value = { ...loaded.value, [peerId]: true }
+      }
+
+      // 不足一页说明到底了。
+      hasMore.value = { ...hasMore.value, [peerId]: items.length === PAGE_SIZE }
+    } finally {
+      loadingHistory.value = false
+    }
+  }
+
+  /** 加载更早的消息（顶部按钮）。 */
+  async function loadMore(peerId: string): Promise<void> {
+    const current = messages.value[peerId]
+    if (!current || current.length === 0) return
+    await loadHistory(peerId, current[0].ts)
+  }
+
+  /**
+   * 发送一条文本。
+   *
+   * 先本地插入（`sending`）再调后端：后端要等对端 `ACK` 才返回，
+   * 不先上屏的话用户按了 Enter 会有最长 10 秒的「什么也没发生」。
+   * `msgId` 由这里生成并传给后端，随后到达的 `msg:status` 才能和气泡对上。
+   */
+  async function send(peerId: string, content: string): Promise<SendOutcomeView> {
+    const text = content.replace(/\r\n/g, '\n')
+    const msgId = newMsgId()
+    const ts = Date.now()
+
+    const optimistic: StoredMessage = {
+      msgId,
+      convId: peerId,
+      direction: 'out',
+      content: text,
+      ts,
+      status: 'sending',
+    }
+
+    pushMessage(peerId, optimistic)
+    touchLocalSummary(peerId, ts, preview(text), 0)
+
+    // 对方不在线时 `ensureP2pSession` 会失败（`offline`），但后端会把它排队，
+    // 所以这两种情况都继续走发送：排队是正常路径，不是错误。
+    const link = await ensureP2pSession(peerId)
+    if (!link.ok && link.code !== 'offline') {
+      applyStatus(peerId, msgId, 'failed')
+      return {
+        ok: false,
+        code: link.code,
+        message: link.message,
+        msgId,
+        status: 'failed',
+      }
+    }
+
+    const reply = await sendText(peerId, text, msgId)
+
+    if (reply.status) applyStatus(peerId, msgId, reply.status)
+
+    const status: MessageStatus = reply.status ?? (reply.ok ? 'delivered' : 'failed')
+    if (status === 'queued') {
+      void refreshQueued()
+    }
+
+    return {
+      ok: reply.ok,
+      code: reply.code,
+      message: reply.message,
+      msgId,
+      status,
+    }
+  }
+
+  /** 重发一条失败的消息（沿用同一个 msgId，去重索引会拦下重复插入）。 */
+  async function resend(message: StoredMessage): Promise<void> {
+    const peerId = message.convId
+    applyStatus(peerId, message.msgId, 'sending')
+
+    const link = await ensureP2pSession(peerId)
+    if (!link.ok && link.code !== 'offline') {
+      applyStatus(peerId, message.msgId, 'failed')
+      return
+    }
+
+    const reply = await sendText(peerId, message.content, message.msgId)
+    if (reply.status) applyStatus(peerId, message.msgId, reply.status)
+  }
+
+  /** 刷新待发条数。 */
+  async function refreshQueued(): Promise<void> {
+    queued.value = await queuedCount()
+  }
+
+  /** 本地插入一条消息（去重后按时间排序）。 */
+  function pushMessage(peerId: string, message: StoredMessage): void {
+    const existing = messages.value[peerId]
+    if (existing === undefined) {
+      // 这个会话还没加载过：有连接却从没打开过，说明是新会话。
+      // 直接以这条起头，打开时 `messages[peerId] !== undefined` 会跳过拉历史——
+      // 所以这里把 `hasMore` 标为 true，允许用户手动往更早翻。
+      messages.value = { ...messages.value, [peerId]: [message] }
+      hasMore.value = { ...hasMore.value, [peerId]: true }
+      return
+    }
+
+    if (existing.some((item) => item.msgId === message.msgId)) return
+
+    // 绝大多数消息是追加；补发历史可能落在中间，插进去再排序以保证顺序正确。
+    const next = [...existing, message].sort((a, b) => a.ts - b.ts)
+    messages.value = { ...messages.value, [peerId]: next }
+  }
+
+  /** 改一条消息的状态。找不到就忽略（例如会话没加载过）。 */
+  function applyStatus(peerId: string, msgId: string, status: MessageStatus): void {
+    const thread = messages.value[peerId]
+    if (!thread) return
+
+    const target = thread.find((item) => item.msgId === msgId)
+    if (!target || target.status === status) return
+
+    target.status = status
+  }
+
+  /**
+   * 本地更新会话摘要。
+   *
+   * 后端也会更新（它是真源），这里只是让列表立刻反映出来——
+   * 等 `loadConversations` 回来再刷新的话，用户会看到「消息在聊天区，
+   * 列表里那条还写着上一条的内容」。
+   */
+  function touchLocalSummary(
+    peerId: string,
+    ts: number,
+    previewText: string,
+    unreadDelta: number,
+  ): void {
+    const index = list.value.findIndex((item) => item.peerId === peerId)
+
+    if (index === -1) {
+      list.value = [
+        ...list.value,
+        { peerId, lastMsgAt: ts, lastPreview: previewText, unread: Math.max(0, unreadDelta) },
+      ]
+      return
+    }
+
+    const target = list.value[index]
+    target.lastMsgAt = Math.max(target.lastMsgAt, ts)
+    target.lastPreview = previewText
+    target.unread = Math.max(0, target.unread + unreadDelta)
+  }
+
+  /** 登出 / 被踢回登录页时清空。换账号不得看到上一个账号的会话（FR-A3）。 */
+  function clear(): void {
+    list.value = []
+    activeId.value = null
+    messages.value = {}
+    hasMore.value = {}
+    loaded.value = {}
+    queued.value = 0
+    loadingHistory.value = false
+    listLoading.value = false
+  }
+
+  /** 注册事件监听。App 启动时调用一次（标志位防热重载重复挂）。 */
+  let wired = false
+  async function init(): Promise<void> {
+    if (wired) return
+    wired = true
+
+    await onPeerlineEvent('auth:login_result', (payload) => {
+      const data = payload as { ok: boolean }
+      if (data.ok) {
+        void loadConversations()
+        void refreshQueued()
+      } else {
+        clear()
+      }
+    })
+
+    // 收到一条消息：落进对应会话，并维护摘要与红点。
+    await onPeerlineEvent('msg:new', (payload) => {
+      const data = payload as { peerId: string; message: StoredMessage }
+      if (!data?.peerId || !data.message) return
+
+      pushMessage(data.peerId, data.message)
+
+      const isActive = activeId.value === data.peerId
+      touchLocalSummary(
+        data.peerId,
+        data.message.ts,
+        preview(data.message.content),
+        isActive ? 0 : 1,
+      )
+
+      // 正在看这个会话：后端已经 +1 了，立刻清掉，否则切走再回来红点会复现。
+      if (isActive) void markRead(data.peerId)
+    })
+
+    // 状态变化：发送中 → 已送达 / 失败；离线补发成功也走这条。
+    await onPeerlineEvent('msg:status', (payload) => {
+      const data = payload as { peerId: string; msgId: string; status: MessageStatus }
+      if (!data?.peerId || !data.msgId) return
+      applyStatus(data.peerId, data.msgId, data.status)
+    })
+  }
+
+  return {
+    list,
+    listSorted,
+    activeId,
+    activeMessages,
+    messages,
+    hasMore,
+    loaded,
+    loadingHistory,
+    listLoading,
+    queued,
+    unreadTotal,
+    init,
+    loadConversations,
+    open,
+    close,
+    loadMore,
+    send,
+    resend,
+    refreshQueued,
+    clear,
+  }
+})
+
+/** 去掉重复 msgId（重传 / 分页边界都可能撞），保持时间升序。 */
+function dedupe(items: StoredMessage[]): StoredMessage[] {
+  const seen = new Set<string>()
+  const result: StoredMessage[] = []
+
+  for (const item of items) {
+    if (seen.has(item.msgId)) continue
+    seen.add(item.msgId)
+    result.push(item)
+  }
+
+  return result.sort((a, b) => a.ts - b.ts)
+}
+
+/**
+ * 把「刚从库里读出来的会话列表」与「本地已有的」合并。
+ *
+ * 不能直接覆盖：登录成功会立刻拉一次列表，而同时可能正有一条消息在路上。
+ * 后端那次读取拿到的可能是**这条消息落库之前**的快照，
+ * 直接覆盖会把刚上屏的消息与未读一起冲掉——现象是「消息在聊天区，列表里没有」，
+ * 而且是概率性的，取决于两次请求谁先到。
+ *
+ * 取舍规则用 `lastMsgAt` 判定新旧：本地更新说明本地已经收到更晚的消息，
+ * 那么这条的预览与未读都以本地为准；否则以库里为准（那是真源）。
+ */
+function mergeSummaries(
+  local: ConversationSummary[],
+  remote: ConversationSummary[],
+): ConversationSummary[] {
+  const byPeer = new Map(remote.map((item) => [item.peerId, item]))
+
+  for (const item of local) {
+    const fromDb = byPeer.get(item.peerId)
+    if (!fromDb || item.lastMsgAt > fromDb.lastMsgAt) {
+      byPeer.set(item.peerId, item)
+    }
+  }
+
+  return [...byPeer.values()].sort((a, b) => b.lastMsgAt - a.lastMsgAt)
+}
+
+/** 摘要文本：压平换行并截断（与后端 `preview_of` 同口径，40 字符）。 */
+function preview(content: string): string {
+  const flat = content.replace(/\s*\n+\s*/g, ' ')
+  return Array.from(flat).slice(0, 40).join('')
+}
+
+/**
+ * 生成消息 id。
+ *
+ * 优先用 `crypto.randomUUID()`（WebView2 支持）；老环境退回手工拼的 v4。
+ * 必须有降级路径：`randomUUID` 在非安全上下文里不存在，而打包后的页面
+ * 协议是 `tauri://`，不同 Tauri 版本对这个的判断并不一致。
+ */
+function newMsgId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}

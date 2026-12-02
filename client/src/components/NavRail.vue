@@ -10,9 +10,11 @@
  * 依赖 store：auth（当前身份与登出动作）、friend（待处理数）。
  */
 import { useAuthStore } from '../stores/auth'
+import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
 
 const auth = useAuthStore()
+const chat = useChatStore()
 const friend = useFriendStore()
 
 type NavKey = 'chat' | 'contacts' | 'settings'
@@ -20,6 +22,22 @@ type NavKey = 'chat' | 'contacts' | 'settings'
 defineProps<{ active: NavKey }>()
 
 const emit = defineEmits<{ navigate: [key: NavKey] }>()
+
+/**
+ * 各栏的角标数。
+ *
+ * 两栏语义不同但视觉一致（同一种「有事找你」）：消息栏是未读消息数，
+ * 联系人栏是待处理申请数。设置栏没有角标。
+ */
+function badgeOf(key: NavKey): number {
+  if (key === 'chat') return chat.unreadTotal
+  if (key === 'contacts') return friend.pendingCount
+  return 0
+}
+
+function badgeLabel(key: NavKey): string {
+  return key === 'chat' ? '未读消息' : '待处理好友申请'
+}
 
 const items: { key: NavKey; label: string }[] = [
   { key: 'chat', label: '消息' },
@@ -84,11 +102,11 @@ function onLogout(): void {
           />
         </svg>
         <span
-          v-if="item.key === 'contacts' && friend.pendingCount > 0"
+          v-if="badgeOf(item.key) > 0"
           class="dot"
-          aria-label="待处理好友申请"
+          :aria-label="badgeLabel(item.key)"
         >
-          {{ friend.pendingCount > 99 ? '99+' : friend.pendingCount }}
+          {{ badgeOf(item.key) > 99 ? '99+' : badgeOf(item.key) }}
         </span>
       </span>
       <span class="label">{{ item.label }}</span>

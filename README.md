@@ -3,7 +3,7 @@
 **桌面端点对点即时通信。消息在客户端之间直连传输，服务端只做信令。**
 
 ![ci](https://github.com/Durian2005/peerline/actions/workflows/ci.yml/badge.svg)
-![status](https://img.shields.io/badge/status-M2%20complete-brightgreen)
+![status](https://img.shields.io/badge/status-M3%20complete-brightgreen)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2B-lightgrey)
 ![stack](https://img.shields.io/badge/Rust-Tauri%20v2-orange)
 ![frontend](https://img.shields.io/badge/Vue-3%20%2B%20Vite-42b883)
@@ -11,18 +11,23 @@
 ![db](https://img.shields.io/badge/MongoDB-8.x-4ea94b)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-> 当前状态：**M0 骨架、M1 账号、M2 好友均已闭环**。
+> 当前状态：**M0 骨架、M1 账号、M2 好友、M3 消息均已闭环**。
 >
 > 已经能用的：注册 / 登录（口令客户端 PBKDF2 派生后传输、服务端二次哈希）、控制通道常驻与断线自动重连、
 > 用户搜索（精确优先）、好友申请与同意/拒绝、好友列表、在线状态实时推送（上下线 ≤1s 生效）、
-> 待处理红点。界面为 Tauri 原生窗口，三栏布局、深浅色 token 化。
+> 待处理红点；**单聊文本**：两端 P2P 直连、送达回执、会话列表与未读数、本地历史、
+> 离线排队与上线自动补发。界面为 Tauri 原生窗口，三栏布局、深浅色 token 化。
 >
-> 还没开始的：**P2P 直连聊天（M3）**、文件传输与设置页（M4）。所以现在「服务端不经手消息」
-> 这条设计目标**尚未进入可演示状态**——它要靠 M3 的直连通道兑现，本 README 不会提前写成已完成。
+> **「服务端不经手消息」这条设计目标现在真的成立了**：消息只在两端之间传输，
+> 服务端只负责账号、好友关系与端点发现（含 P2P 身份反查）。可以用抓包或服务端日志验证——
+> 服务端日志里没有消息正文。
+>
+> 还没开始的：文件传输与设置页（M4）、安装包与完整验收文档（M5）。
 >
 > CI 覆盖协议层、客户端、服务端与前端四条构建链，全部在 Windows 上跑（服务端依赖 Schannel、
-> 客户端依赖 WebView2，换平台跑绿没有意义）。好友域的界面级验收可用
-> `node scripts/e2e-m2-friends.mjs` 复跑（起三个真实客户端进程，23 条断言）。
+> 客户端依赖 WebView2，换平台跑绿没有意义）。界面级验收脚本各起三个真实客户端进程：
+> `node scripts/e2e-m2-friends.mjs`（好友域，23 条断言）、
+> `node scripts/e2e-m3-chat.mjs`（消息域，37 条断言）。
 
 ---
 
@@ -50,7 +55,7 @@ PeerLine 把服务端降级为**信令节点**——它只回答两个问题：
 
 ## 能力范围
 
-已完成（M0–M2）：
+已完成（M0–M3）：
 
 - [x] 账号注册与登录（PBKDF2 加盐，明文口令不出本机；服务端只存二次哈希）
 - [x] 控制通道常驻、心跳判活、断线自动重连并重新登录
@@ -59,12 +64,17 @@ PeerLine 把服务端降级为**信令节点**——它只回答两个问题：
 - [x] 待处理申请列表、同意 / 拒绝、导航栏红点
 - [x] 好友列表与在线状态实时推送（上线 / 下线 / 异常掉线）
 - [x] 全链路 TLS（控制通道，自签证书 + 指纹校验，拒绝降级明文）
+- [x] **P2P 直连**：双向 mTLS + 控制通道身份反查（指纹归属对不上就断开），双端同时发起自动去重
+- [x] **单聊文本**：送达回执（ACK）、发送状态四态（发送中 / 已送达 / 排队 / 未送达可重发）
+- [x] **同时与多个好友聊天**（每对好友一条独立连接，内容互不串台）
+- [x] **本地落库**：历史分页、会话列表、未读数、重启后仍在
+- [x] **离线队列**：对方不在线时排队（上限 500），对方上线后按序自动补发
 
 未开始（按里程碑排期）：
 
-- [ ] P2P 直连、单聊文本、送达回执、多会话并发、本地落库（M3）
 - [ ] 文件与图片传输（64 KiB 分块 + SHA-256）、设置页、界面精修（M4）
-- [ ] 闪照（阅后即焚）、消息历史与未读数（M4）
+- [ ] 闪照（阅后即焚）、已读回执（M4）
+- [ ] 安装包与验收文档（M5）
 - [ ] 群聊、云同步 —— 不在当前范围（见[已知限制](#已知限制)）
 
 ## 技术栈
@@ -107,10 +117,11 @@ peerline/
 
 ## 快速开始
 
-> 现在能跑的：注册 → 登录 → 搜人 → 加好友 → 对方同意 → 双方列表同步 → 上下线变灰。
-> P2P 聊天与文件传输还没做（M3/M4）。
+> 现在能跑的：注册 → 登录 → 搜人 → 加好友 → 对方同意 → 双方列表同步 → **互发消息**
+> （对方离线时排队，上线自动送达）→ 关掉客户端再开，历史还在。文件传输与设置页还没做（M4）。
 > 自动化测试：`cargo test -p peerline-protocol`、`cargo test -p peerline-client`、`dotnet test server.Tests`；
-> 好友域的界面级验收：`node scripts/e2e-m2-friends.mjs`（需先 `cd client && npx tauri build --debug --no-bundle`）。
+> 界面级验收：`node scripts/e2e-m2-friends.mjs`（好友域）与 `node scripts/e2e-m3-chat.mjs`（消息域，
+> 需先 `cd client && npx tauri build --debug --no-bundle`）。
 > 前置工具：除 MongoDB Server 外还要装 **mongosh**（官方 zip 解压即可，Server 安装包不含它）。
 
 预期步骤（不会变）：
@@ -145,7 +156,7 @@ cd client && npm install && npm run tauri dev
 | M0 | 骨架、协议层（Rust + C#）、契约样本、两端 TLS、建库脚本、桌面空窗 | **完成** |
 | M1 | 注册 / 登录 / 会话 token / 断线重连 | **完成** |
 | M2 | 好友体系与在线状态 | **完成** |
-| M3 | P2P 直连、文本收发、多会话并发、本地落库 | 未开始 |
+| M3 | P2P 直连、文本收发、多会话并发、本地落库 | **完成** |
 | M4 | 文件传输、设置页、界面精修 | 未开始 |
 | M5 | 测试用例、打包、文档 | 未开始 |
 

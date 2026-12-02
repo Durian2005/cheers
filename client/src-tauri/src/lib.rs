@@ -18,7 +18,8 @@ pub mod trust;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 信任存储路径在启动时算一次：之后所有探测都写同一个文件。
-    let trust_path = trust::TrustStore::default_path();
+    // 路径按 `PEERLINE_PROFILE` 分档案，同机多实例不会互相覆盖（见 config.rs）。
+    let trust_path = config::trust_path();
 
     tauri::Builder::default()
         .manage(commands::AppState::new(trust_path))

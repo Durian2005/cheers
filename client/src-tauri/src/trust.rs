@@ -99,19 +99,6 @@ impl TrustStore {
         Ok(Self { path, hosts })
     }
 
-    /// 默认路径：`%LOCALAPPDATA%\PeerLineData\client\known_hosts.json`。
-    ///
-    /// 与证书目录（`…\PeerLineData\certs`）分开：身份与信任是两件事，
-    /// 换证书不应该顺带把信任记录一起删掉，反之亦然。
-    pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("PeerLineData")
-            .join("client")
-            .join(TRUST_FILE_NAME)
-    }
-
     /// 已记录的指纹。
     pub fn expected(&self, host: &str) -> Option<&str> {
         self.hosts.get(host).map(|entry| entry.fingerprint.as_str())

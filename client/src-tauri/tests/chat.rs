@@ -230,7 +230,7 @@ async fn 双端收发_文本送达且各自落库() {
 
     let outcome = alice
         .hub
-        .send_text("bob", "你好，第一条消息")
+        .send_text("bob", "你好，第一条消息", None)
         .await
         .expect("发送失败");
 
@@ -300,7 +300,11 @@ async fn 对方离线_入队且上线后按序补发() {
 
     // 1. 还没有连接：三条消息全部入队。
     for text in ["第一条", "第二条", "第三条"] {
-        let outcome = alice.hub.send_text("bob", text).await.expect("入队失败");
+        let outcome = alice
+            .hub
+            .send_text("bob", text, None)
+            .await
+            .expect("入队失败");
         assert!(
             matches!(
                 outcome,
@@ -384,7 +388,7 @@ async fn 超长消息被拒且不落库() {
 
     let too_long = "字".repeat(MAX_TEXT_CHARS + 1);
 
-    match alice.hub.send_text("bob", &too_long).await {
+    match alice.hub.send_text("bob", &too_long, None).await {
         Err(SendError::TooLong { len, max }) => {
             assert_eq!(len, MAX_TEXT_CHARS + 1);
             assert_eq!(max, MAX_TEXT_CHARS);
@@ -398,7 +402,7 @@ async fn 超长消息被拒且不落库() {
 
     // 恰好 4000 字应当通过校验（只是没连接，所以入队）。
     let exact = "字".repeat(MAX_TEXT_CHARS);
-    assert!(alice.hub.send_text("bob", &exact).await.is_ok());
+    assert!(alice.hub.send_text("bob", &exact, None).await.is_ok());
 }
 
 #[tokio::test]

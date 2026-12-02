@@ -142,22 +142,33 @@ cd client && npm run tauri build              # -> bundle/nsis/*.exe
 ```
 
 **同机多实例**：两个实例会抢同一个 WebView2 用户数据目录（表现为第二个实例起不来或抢浏览器进程）。
-已实测有效的做法是**用 WebView2 的环境变量隔离**，不需要改 Rust：
+已实测有效的做法是**用环境变量隔离**，不需要改 Rust：
 
 ```bash
-# 实例 A（默认目录）
+# 实例 A
 WEBVIEW2_USER_DATA_FOLDER=/tmp/wv-a \
 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333 \
+PEERLINE_PROFILE=a \
   ./target/debug/peerline-client.exe
 
-# 实例 B：换目录 + 换调试端口
+# 实例 B：三样都要换（数据目录、调试端口、档案名）
 WEBVIEW2_USER_DATA_FOLDER=/tmp/wv-b \
 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9334 \
+PEERLINE_PROFILE=b \
   ./target/debug/peerline-client.exe
 ```
 
-`scripts/e2e-m2-friends.mjs` 就是用这套方式起 A/B/C 三个实例做界面级断言（M2 验收即由它产出）。
-本地库名分离（`im_client_b`）随 M3 本地落库一起做，现在还没有本地库，无需参数。
+**`PEERLINE_PROFILE` 不能省**。它同时决定三处（见 `client/src-tauri/src/config.rs`）：
+
+| 决定的 | 不分开的后果 |
+|---|---|
+| 本地库名 `im_client_<profile>` | 两个账号的会话/历史混在一个库里，互相看见对方的聊天 |
+| 身份目录 `PeerLineData/certs-<profile>` | **两个实例共用同一张自签证书**，服务端的 `指纹 → 账号` 索引互相覆盖，表现为「好友明明在线却连不上」，日志里是 `identity_mismatch` |
+| 信任存储 `PeerLineData/client-<profile>` | 并发写同一个 `known_hosts.json`，先写的被后写的覆盖 |
+
+第二行是最容易被忽略的：它不是"数据混在一起"这种看得见的问题，而是身份校验直接失效。
+`scripts/e2e-m3-chat.mjs` 起三实例跑聊天验收，用的就是这套隔离。
+
 **注意**：`tauri.conf.json` 里 `devUrl` 固定 5173，两个 `tauri dev` 会抢端口 —— 多实例请用
 `npx tauri build --debug --no-bundle` 出来的 exe，不要用 `dev`。
 

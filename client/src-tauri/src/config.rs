@@ -49,6 +49,45 @@ fn sanitize(profile: &str) -> String {
         .collect()
 }
 
+/// 当前档案名（清洗后）；未设置时为 `None`。
+fn profile() -> Option<String> {
+    std::env::var("PEERLINE_PROFILE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| sanitize(&value))
+}
+
+/// `%LOCALAPPDATA%\PeerLineData`。环境变量缺失时退回临时目录（与协议 crate 同口径）。
+fn data_root() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("PeerLineData")
+}
+
+/// 本机身份（自签证书 + 私钥）所在目录。
+///
+/// **必须按档案分开**。默认路径下多个实例共用同一张证书，而服务端的
+/// `fingerprint → userId` 反向索引是「一张证书对应一个人」——三个实例同证书时，
+/// 后登录的会把前一个的归属覆盖掉，表现为「好友明明在线却连不上」，
+/// 日志里是 `identity_mismatch`，看着像身份校验坏了，其实是共用证书。
+pub fn identity_dir() -> std::path::PathBuf {
+    match profile() {
+        Some(tag) => data_root().join(format!("certs-{tag}")),
+        None => data_root().join("certs"),
+    }
+}
+
+/// 信任存储（服务端指纹）路径，同样按档案分开：并发写同一个文件会互相覆盖。
+pub fn trust_path() -> std::path::PathBuf {
+    match profile() {
+        Some(tag) => data_root().join(format!("client-{tag}")),
+        None => data_root().join("client"),
+    }
+    // 文件名与 `TrustStore` 共用同一个常量，避免两处字面量各自漂移。
+    .join(crate::trust::TRUST_FILE_NAME)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -233,3 +233,132 @@ export async function friendList(): Promise<ListReply<FriendItem>> {
   if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行', items: [] }
   return invoke<ListReply<FriendItem>>('friend_list')
 }
+
+// ---------------------------------------------------------------------------
+// 消息域（T3.8）。类型与 Rust 侧 `StoredMessage` / `ConversationSummary` /
+// `*Reply` 一一对应（`#[serde(rename_all = "camelCase")]`，字段名不得手改）。
+// ---------------------------------------------------------------------------
+
+/**
+ * 消息状态。
+ *
+ * `delivered` 的含义是「对端 `ACK` 确认收到」，**不是**「已读」——
+ * 已读回执是 `read`，M4 才落地。界面上把两者混成一句话，会让用户以为
+ * 对方看过消息，而实际上可能只是程序收下了。
+ */
+export type MessageStatus = 'queued' | 'sending' | 'delivered' | 'failed' | 'read'
+
+/** 一条本地消息。 */
+export interface StoredMessage {
+  /** 幂等键（UUID v4）。发送时由本端生成，重发沿用同一个。 */
+  msgId: string
+  /** 会话标识：对方 userId。 */
+  convId: string
+  /** `out` 自己发的 / `in` 收到的。 */
+  direction: 'out' | 'in'
+  content: string
+  /** 毫秒时间戳。 */
+  ts: number
+  status: MessageStatus
+}
+
+/** 会话列表一行（服务端不参与，来自本地库）。 */
+export interface ConversationSummary {
+  peerId: string
+  /** 最后一条消息时间（毫秒）；从未有过为 0。 */
+  lastMsgAt: number
+  lastPreview: string
+  unread: number
+}
+
+/** 发送结果。三种 `status` 对应界面上三句不同的话。 */
+export interface SendResult {
+  ok: boolean
+  /** `queued` / `not_delivered` / `too_long` / `queue_full` / `storage` / … */
+  code?: string
+  message?: string
+  msgId?: string
+  status?: MessageStatus
+}
+
+export interface HistoryReply {
+  ok: boolean
+  code?: string
+  message?: string
+  items: StoredMessage[]
+}
+
+export interface ConversationsReply {
+  ok: boolean
+  code?: string
+  items: ConversationSummary[]
+}
+
+/** P2P 建连结果。`role` 说明这条连接是本端发起还是接下的。 */
+export interface P2pReply {
+  ok: boolean
+  code?: string
+  message?: string
+  role?: 'initiator' | 'acceptor'
+}
+
+/**
+ * 发送一条文本（FR-M2）。
+ *
+ * `msgId` 由**调用方**生成并传下去：本地气泡先用同一个 id 上屏，
+ * 随后到达的 `msg:status` 事件才能与这条气泡对上。让后端自己生成 id
+ * 的话，事件到达时前端手里没有那个 id，状态就永远停在 `sending`。
+ *
+ * 返回前会等对端 `ACK`（最长 10 秒），所以调用方不要依赖它做「立刻上屏」。
+ */
+export async function sendText(
+  friendId: string,
+  content: string,
+  msgId: string,
+): Promise<SendResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
+  return invoke<SendResult>('send_text', { friendId, content, msgId })
+}
+
+/**
+ * 拉历史消息（FR-M7）。`before` 是向上翻页游标（毫秒时间戳，严格小于）。
+ * 返回按时间**升序**，界面从上往下画即可。
+ */
+export async function history(
+  friendId: string,
+  before?: number,
+  limit?: number,
+): Promise<HistoryReply> {
+  if (!inTauri()) return { ok: false, message: '当前不在桌面外壳内运行', items: [] }
+  return invoke<HistoryReply>('history', { friendId, before, limit })
+}
+
+/** 会话列表（按最后消息时间倒序，排序在 Rust 侧已做）。 */
+export async function conversations(): Promise<ConversationsReply> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', items: [] }
+  return invoke<ConversationsReply>('conversations')
+}
+
+/** 进入会话时清未读。失败不阻断界面——红点没清掉比打不开会话好。 */
+export async function markRead(friendId: string): Promise<void> {
+  if (!inTauri()) return
+  await invoke('mark_read', { friendId })
+}
+
+/** 当前待发条数（FR-M13）。界面用它显示「等待对方上线（N 条）」。 */
+export async function queuedCount(): Promise<number> {
+  if (!inTauri()) return 0
+  return invoke<number>('queued_count')
+}
+
+/**
+ * 确保到某位好友的 P2P 连接已建立（T3.4）。
+ *
+ * 幂等：已有连接时直接返回。失败码是分类的——`offline`（对方不在线）、
+ * `tls_fingerprint_mismatch`（证书变了，安全事件）、`identity_mismatch`
+ * 各说各的话，界面不能把它们统一成「发送失败」。
+ */
+export async function ensureP2pSession(friendId: string): Promise<P2pReply> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
+  return invoke<P2pReply>('p2p_ensure_session', { friendId })
+}

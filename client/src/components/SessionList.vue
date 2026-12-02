@@ -2,17 +2,106 @@
 /**
  * 会话列表栏。
  *
- * M0 阶段没有登录与好友数据，所以这里展示真实空状态，而不是塞假会话：
- * 占位数据一旦混进来，后面很难分辨哪些是界面骨架、哪些是没接上的功能。
- * 搜索框先禁用并标注来源，等 T0.8 之后再接真实过滤。
+ * 只读 chat store 的派生数据，昵称/头像/在线状态从 friend store 补齐——
+ * 本地库只存 `peerId`（会话主体是「人」，不是「关系」的快照），
+ * 昵称改了要立刻跟着变，把昵称冗余进消息记录会让改名后历史里出现两个名字。
+ *
+ * 红点语义与联系人栏不同：这里表示**未读消息**，那里表示**待处理申请**。
+ * 视觉刻意一致（同一套角标），因为对用户来说是同一种「有事找你」。
  */
+import { computed, ref } from 'vue'
+import { useChatStore } from '../stores/chat'
+import { useFriendStore } from '../stores/friend'
+
+const emit = defineEmits<{ compose: [] }>()
+
+const chat = useChatStore()
+const friend = useFriendStore()
+
+/** 搜索框内容：前端过滤，不打网络请求（会话数量级很小，本地过滤够用）。 */
+const keyword = ref('')
+
+/** 会话 + 对方资料拼成一行。 */
+interface Row {
+  peerId: string
+  nickname: string
+  avatar?: string
+  online: boolean
+  preview: string
+  lastMsgAt: number
+  unread: number
+}
+
+const rows = computed<Row[]>(() => {
+  const byId = new Map(friend.friends.map((item) => [item.userId, item]))
+  const query = keyword.value.trim().toLowerCase()
+
+  return chat.listSorted
+    .map((item) => {
+      const profile = byId.get(item.peerId)
+      return {
+        peerId: item.peerId,
+        // 非好友（例如关系被解除、或对方注销）拿不到资料：
+        // 显示 userId 而不是「未知用户」——后者会让人以为是自己这边出了问题。
+        nickname: profile?.nickname ?? item.peerId,
+        avatar: profile?.avatar,
+        online: profile?.online ?? false,
+        preview: item.lastPreview,
+        lastMsgAt: item.lastMsgAt,
+        unread: item.unread,
+      }
+    })
+    .filter((row) => query.length === 0 || row.nickname.toLowerCase().includes(query))
+})
+
+function initial(name: string): string {
+  return name.trim().charAt(0).toUpperCase() || '?'
+}
+
+/**
+ * 时间格式：今天只显示时分，昨天写「昨天」，今年写月/日，跨年带年份。
+ *
+ * 不引日期库：只有这一个地方用，四个分支就够了，
+ * 而多一个依赖会让打包体积和 CI 时间都涨。
+ */
+function formatTime(ts: number): string {
+  if (!ts) return ''
+
+  const date = new Date(ts)
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+
+  if (ts >= startOfToday) {
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  }
+
+  if (ts >= startOfToday - 86_400_000) {
+    return '昨天'
+  }
+
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}/${date.getDate()}`
+  }
+
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
+}
+
+function pad(value: number): string {
+  return value.toString().padStart(2, '0')
+}
 </script>
 
 <template>
   <aside class="sessions">
     <div class="head">
       <h2>消息</h2>
-      <button class="compose" type="button" aria-label="发起会话" title="发起会话（M2 起可用）" disabled>
+      <button
+        class="compose"
+        type="button"
+        aria-label="发起会话"
+        title="发起会话（从联系人里选）"
+        @click="emit('compose')"
+      >
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
           <path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
         </svg>
@@ -24,10 +113,49 @@
         <circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3" />
         <path d="M10.2 10.2 13.4 13.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
       </svg>
-      <input type="text" placeholder="搜索会话" disabled />
+      <input v-model="keyword" type="text" placeholder="搜索会话" />
     </label>
 
-    <div class="empty">
+    <div v-if="rows.length > 0" class="list" role="list">
+      <button
+        v-for="row in rows"
+        :key="row.peerId"
+        class="row"
+        :class="{ active: chat.activeId === row.peerId }"
+        type="button"
+        role="listitem"
+        :data-peer="row.peerId"
+        @click="chat.open(row.peerId)"
+      >
+        <span class="avatar" aria-hidden="true">
+          <img v-if="row.avatar" :src="row.avatar" alt="" />
+          <template v-else>{{ initial(row.nickname) }}</template>
+          <span v-if="row.online" class="dot" />
+        </span>
+
+        <span class="meta">
+          <span class="line">
+            <span class="name">{{ row.nickname }}</span>
+            <span class="time">{{ formatTime(row.lastMsgAt) }}</span>
+          </span>
+          <span class="line">
+            <span class="preview">{{ row.preview }}</span>
+            <span v-if="row.unread > 0" class="badge">{{ row.unread > 99 ? '99+' : row.unread }}</span>
+          </span>
+        </span>
+      </button>
+
+      <p v-if="chat.queued > 0" class="queue-hint">
+        {{ chat.queued }} 条消息等待对方上线后送达
+      </p>
+    </div>
+
+    <div v-else-if="keyword.trim().length > 0" class="empty">
+      <p class="empty-title">没有匹配的会话</p>
+      <p class="empty-hint">换个关键词试试</p>
+    </div>
+
+    <div v-else class="empty">
       <div class="empty-art" aria-hidden="true">
         <svg viewBox="0 0 64 64" width="64" height="64">
           <rect
@@ -52,7 +180,8 @@
         </svg>
       </div>
       <p class="empty-title">还没有会话</p>
-      <p class="empty-hint">登录并添加好友后，对话会出现在这里</p>
+      <p class="empty-hint">去联系人里选一位好友开始聊天</p>
+      <button class="empty-action" type="button" @click="emit('compose')">选择好友</button>
     </div>
   </aside>
 </template>
@@ -91,7 +220,7 @@
     color var(--dur-fast) var(--ease);
 }
 
-.compose:not(:disabled):hover {
+.compose:hover {
   background: var(--panel-hover);
   color: var(--text);
 }
@@ -103,6 +232,7 @@
   margin: 0 var(--sp-3) var(--sp-2);
   padding: 0 var(--sp-3);
   height: 32px;
+  flex: none;
   border-radius: var(--r-sm);
   background: var(--bg-elevated);
   border: 1px solid var(--border);
@@ -123,6 +253,141 @@
 
 .search:focus-within {
   border-color: var(--border-strong);
+}
+
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 var(--sp-2) var(--sp-3);
+}
+
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.row:hover {
+  background: var(--panel-hover);
+}
+
+.row.active {
+  background: var(--panel-active);
+}
+
+/* 选中态左侧竖条：只靠背景色区分时，深色主题下很难一眼看出选中了哪一条 */
+.row.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  width: 2px;
+  height: 26px;
+  border-radius: var(--r-full);
+  background: var(--accent);
+}
+
+.avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: var(--r-sm);
+  background: var(--panel-active);
+  color: var(--text-dim);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  overflow: hidden;
+}
+
+.avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* 在线点压在头像右下角，不额外占一行——列表行高要稳定 */
+.avatar .dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--r-full);
+  background: var(--ok);
+  border: 2px solid var(--panel);
+}
+
+.meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.name {
+  flex: 1;
+  font-size: var(--fs-md);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.time {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.preview {
+  flex: 1;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--r-full);
+  background: var(--danger);
+  color: #fff;
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-hint {
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
 }
 
 .empty {
@@ -153,5 +418,25 @@
   font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--text-faint);
+}
+
+.empty-action {
+  margin-top: var(--sp-2);
+  padding: var(--sp-1) var(--sp-4);
+  height: 28px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+.empty-action:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
 }
 </style>
