@@ -33,6 +33,9 @@ internal sealed class Session : IDisposable
     private readonly IPresenceNotifier _presence;
     private readonly EndpointDirectory _directory;
 
+    /// <summary>身份反查配额，每会话一份（全局闸门会让一个人刷爆后挡住所有人）。</summary>
+    private readonly IdentifyRateLimiter _identifyLimiter = new();
+
     /// <summary>本会话的关闭信号。与进程级取消令牌取并集，任一触发都停止读循环。</summary>
     private readonly CancellationTokenSource _close = new();
 
@@ -364,6 +367,23 @@ internal sealed class Session : IDisposable
 
                 var result = await PeerQueryHandler
                     .HandleAsync(_friendStore, _directory, query, viewerId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(result, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
+            case PeerIdentifyReq identify:
+            {
+                var viewerId = UserId;
+                if (viewerId is null)
+                {
+                    break;
+                }
+
+                var result = await PeerIdentifyHandler
+                    .HandleAsync(
+                        _friendStore, _directory, identify, viewerId, _identifyLimiter, cancellationToken)
                     .ConfigureAwait(false);
 
                 await SendAsync(result, cancellationToken).ConfigureAwait(false);
