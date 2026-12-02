@@ -13,7 +13,10 @@
 | [docs/data-model.md](docs/data-model.md) | 动数据库、加字段、写查询前 |
 | [docs/decisions.md](docs/decisions.md) | 想推翻既有方案前，先看当初为什么这么定 |
 | [docs/prd.md](docs/prd.md) | 功能范围、优先级、验收标准（产品视角） |
-| [docs/tasks/M0.md](docs/tasks/M0.md) | **开工第一件事**：M0 的 10 张任务卡，按序执行 |
+| [docs/tasks/M0.md](docs/tasks/M0.md) | M0 的 10 张任务卡（已完成，作为格式样板） |
+| [docs/tasks/M1.md](docs/tasks/M1.md) | M1 账号体系（已完成） |
+| [docs/tasks/M2.md](docs/tasks/M2.md) | M2 好友域（已完成，含界面实测留档） |
+| **[docs/tasks/M3.md](docs/tasks/M3.md)** | **当前阶段**：T3.0–T3.9，按序执行 |
 | 本文 | 开发顺序、编码规范、验收标准、禁止事项 |
 
 ---
@@ -125,7 +128,7 @@ peerline/
 
 铁律：**先打通端到端最小闭环，再扩功能**。不要先写 UI 再补网络。
 
-任务卡：M0 已拆细，见 [docs/tasks/M0.md](docs/tasks/M0.md)（T0.1–T0.10）。后续阶段在上一阶段完成后拆分。
+任务卡：M0/M1/M2 已拆完并完成，当前阶段见 [docs/tasks/M3.md](docs/tasks/M3.md)（T3.0–T3.9）。后续阶段在上一阶段完成后拆分。
 
 提交：每个能跑的状态 commit 一次，`feat|fix|docs(模块): 说明`。
 
