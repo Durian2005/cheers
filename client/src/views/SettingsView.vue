@@ -278,6 +278,12 @@ onMounted(async () => {
         <p>{{ activeGroup.hint }}</p>
       </header>
 
+      <!-- 库不可用/读取失败这类整体性问题：四个分组都受影响，所以挂在面板顶部，
+           而不是塞进某一组的局部错误位（那会让人以为只有那一项坏了）。 -->
+      <p v-if="settings.storageProblem" class="banner-warn" role="status">
+        {{ settings.storageProblem }}
+      </p>
+
       <div class="panel-body">
         <!-- ---------- 个人资料 ---------- -->
         <template v-if="tab === 'profile'">
@@ -603,6 +609,17 @@ onMounted(async () => {
   margin-top: 2px;
   font-size: var(--fs-sm);
   color: var(--text-faint);
+}
+
+.banner-warn {
+  flex: none;
+  margin: var(--sp-3) var(--sp-6) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
 }
 
 .panel-body {
