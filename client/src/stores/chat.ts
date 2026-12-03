@@ -29,6 +29,8 @@ import {
   type StoredMessage,
 } from '../api/tauri'
 import { useFileStore } from './file'
+import { useSettingsStore } from './settings'
+import { playNotify } from '../audio'
 
 /** 单页条数。太少要频繁翻页，太多首屏会卡。 */
 const PAGE_SIZE = 50
@@ -338,6 +340,12 @@ export const useChatStore = defineStore('chat', () => {
         previewOfMessage(data.message),
         isActive ? 0 : 1,
       )
+
+      // 只在**收到**消息时响：自己发出去的消息响一声会让人以为发失败了。
+      // 开关关掉时连合成都跳过（见 audio.ts 的约定），所以在调用前判断。
+      if (data.message.direction === 'in' && useSettingsStore().soundOn()) {
+        playNotify()
+      }
 
       // 正在看这个会话：后端已经 +1 了，立刻清掉，否则切走再回来红点会复现。
       if (isActive) void markRead(data.peerId)

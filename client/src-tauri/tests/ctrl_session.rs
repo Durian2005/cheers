@@ -22,8 +22,8 @@ use peerline_client_lib::trust::{TrustDecision, TrustStore};
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
 use peerline_protocol::msg::{
-    ControlMsg, Empty, FriendReq, FriendSearch, FriendSearchResult, LoginErr, LoginOk,
-    PeerIdentify, PeerIdentifyReq, Presence, Relation, SearchItem,
+    ControlMsg, Empty, FriendProfile, FriendReq, FriendSearch, FriendSearchResult, LoginErr,
+    LoginOk, PeerIdentify, PeerIdentifyReq, Presence, Relation, SearchItem,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -187,6 +187,7 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                                     token: "t".repeat(64),
                                     nickname: "测试甲".to_owned(),
                                     avatar: None,
+                                    signature: None,
                                 }),
                                 TY_LOGIN_OK,
                             )
@@ -682,6 +683,43 @@ async fn 服务端推送_转成会话事件() {
     };
     assert_eq!(nickname, "丙");
     assert_eq!(message, "加个好友");
+}
+
+/// 好友改资料（`FRIEND_PROFILE(66)`）必须转成事件：T4.6 的"对方列表 1s 内变"
+/// 完全依赖这条链路，漏掉映射的症状是"好友改了昵称，我这边一直是旧的"。
+#[tokio::test]
+async fn 好友资料变更_转成会话事件() {
+    let (_dir, _gate, _session, events) = login_with_scripts("friend-profile-push", |opts| {
+        opts.queue_push(ControlMsg::FriendProfile(FriendProfile {
+            user_id: "u_7".to_owned(),
+            nickname: "改名了".to_owned(),
+            avatar: Some("a5".to_owned()),
+            signature: Some("新签名".to_owned()),
+        }));
+    })
+    .await;
+
+    let event = wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::FriendProfile { user_id, .. } if user_id == "u_7"),
+        "FriendProfile 事件",
+        10,
+    )
+    .await;
+
+    let SessionEvent::FriendProfile {
+        nickname,
+        avatar,
+        signature,
+        ..
+    } = event
+    else {
+        panic!("事件类型不符");
+    };
+
+    assert_eq!(nickname, "改名了");
+    assert_eq!(avatar.as_deref(), Some("a5"));
+    assert_eq!(signature.as_deref(), Some("新签名"));
 }
 
 /// 应答一直不来时调用方超时拿到 Timeout；服务端随后掐断连接的话，

@@ -187,10 +187,10 @@ onUnmounted(() => {
 /* 关闭键用系统惯例的红底：这是唯一一处允许破坏配色一致性的地方 */
 .ctrl-close:hover {
   background: var(--danger);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .ctrl-close:active {
-  background: #c93b40;
+  background: var(--danger-active);
 }
 </style>

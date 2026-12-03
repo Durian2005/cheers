@@ -71,11 +71,18 @@ public sealed record Login(
 }
 
 /// <summary>登录成功。<c>token</c> 用于后续所有控制帧的归属校验。</summary>
+/// <remarks>
+/// <c>signature</c> 随登录一并下发（T4.6）：设置页要把签名回显成当前值，
+/// 否则用户看不到自己写过什么，一保存就把签名覆盖成空串。
+/// 加在这条帧而不是新开 <c>PROFILE_GET</c>：登录是本机唯一已知"我是谁"的时刻，
+/// 为一格回显加一帧不划算。缺省为 <c>null</c>（未设置）。
+/// </remarks>
 public sealed record LoginOk(
     [property: JsonPropertyName("userId")] string UserId,
     [property: JsonPropertyName("token")] string Token,
     [property: JsonPropertyName("nickname")] string Nickname,
-    [property: JsonPropertyName("avatar")] string? Avatar = null) : IMessage
+    [property: JsonPropertyName("avatar")] string? Avatar = null,
+    [property: JsonPropertyName("signature")] string? Signature = null) : IMessage
 {
     /// <inheritdoc/>
     [JsonIgnore]

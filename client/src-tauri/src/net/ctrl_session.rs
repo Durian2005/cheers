@@ -96,6 +96,9 @@ pub enum SessionEvent {
         user_id: String,
         nickname: String,
         avatar: Option<String>,
+        /// 个性签名。设置页要用它回显当前值（否则用户看不到自己写过什么，
+        /// 一保存就把签名覆盖成空串）。
+        signature: Option<String>,
     },
     /// 服务端拒绝了凭据（1001 等）。终态：停止自动重连。
     LoginRejected { code: u16, message: String },
@@ -116,6 +119,16 @@ pub enum SessionEvent {
     FriendAdded { friend: FriendItem },
     /// 某个好友上/下线。只会收到好友的，陌生人的上下线不广播。
     Presence { user_id: String, online: bool },
+    /// 好友改了资料（`FRIEND_PROFILE(66)`）。
+    ///
+    /// 只推给**在线好友**（决策 D11）：离线好友下次 `FRIEND_LIST` 自然拿到新值，
+    /// 不额外存"待推送"——那就是第二个离线队列。
+    FriendProfile {
+        user_id: String,
+        nickname: String,
+        avatar: Option<String>,
+        signature: Option<String>,
+    },
 }
 
 /// 用户在界面上的控制命令。
@@ -153,6 +166,11 @@ pub enum Expect {
     ///
     /// P2P 发起方用它拿对端 ip / port / 指纹（协议 §7.1）。
     PeerQuery,
+    /// 发出 [`ControlMsg::ProfileUpdate`]，等 `ProfileUpdated`。
+    ///
+    /// 资料更新是**带应答**的：成功才更新本地身份，失败必须让用户看到原因
+    /// （比如昵称被服务端判为超长），不能"点了保存就当作改了"。
+    ProfileUpdate,
 }
 
 impl Expect {
@@ -167,6 +185,7 @@ impl Expect {
                 | (Expect::List, ControlMsg::FriendListResp(_))
                 | (Expect::Identify, ControlMsg::PeerIdentify(_))
                 | (Expect::PeerQuery, ControlMsg::PeerEndpoint(_))
+                | (Expect::ProfileUpdate, ControlMsg::ProfileUpdated(_))
         )
     }
 }
@@ -446,6 +465,7 @@ async fn run(
                 user_id,
                 nickname,
                 avatar,
+                signature,
             } => {
                 let _ = events.send(SessionEvent::State(ConnState::Connected));
                 let _ = events.send(SessionEvent::Rtt(rtt_ms));
@@ -453,6 +473,7 @@ async fn run(
                     user_id,
                     nickname,
                     avatar,
+                    signature,
                 });
 
                 // 先报端点再进 serve：反查是"别人连我"的路径，端点没上报时
@@ -522,6 +543,7 @@ enum Attempt {
         user_id: String,
         nickname: String,
         avatar: Option<String>,
+        signature: Option<String>,
     },
     TlsMismatch {
         expected: Option<String>,
@@ -600,6 +622,7 @@ async fn connect_and_login(addr: &str, trust_path: &PathBuf, credentials: &Crede
                             user_id: ok.user_id,
                             nickname: ok.nickname,
                             avatar: ok.avatar,
+                            signature: ok.signature,
                         };
                     }
                     Ok(Some(ControlMsg::LoginErr(err))) => {
@@ -776,6 +799,12 @@ fn push_to_event(msg: &ControlMsg) -> Option<SessionEvent> {
         ControlMsg::Presence(p) => Some(SessionEvent::Presence {
             user_id: p.user_id.clone(),
             online: p.online,
+        }),
+        ControlMsg::FriendProfile(p) => Some(SessionEvent::FriendProfile {
+            user_id: p.user_id.clone(),
+            nickname: p.nickname.clone(),
+            avatar: p.avatar.clone(),
+            signature: p.signature.clone(),
         }),
         _ => None,
     }

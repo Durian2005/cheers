@@ -19,15 +19,18 @@ import { useAuthStore } from './stores/auth'
 import { useFriendStore } from './stores/friend'
 import { useChatStore } from './stores/chat'
 import ContactsView from './components/ContactsView.vue'
+import SettingsView from './views/SettingsView.vue'
 import { useConnectionStore } from './stores/connection'
+import { useSettingsStore } from './stores/settings'
 
 const auth = useAuthStore()
 const conn = useConnectionStore()
 const friend = useFriendStore()
 const chat = useChatStore()
+const settingsStore = useSettingsStore()
 const { phase } = storeToRefs(auth)
 
-/** 中间栏当前显示哪一栏（NavRail 上报）。设置在 M4 落地前只显示占位。 */
+/** 中间栏当前显示哪一栏（NavRail 上报）。设置是独立视图，铺满右两栏。 */
 const active = ref<NavKey>('chat')
 type NavKey = 'chat' | 'contacts' | 'settings'
 
@@ -43,11 +46,14 @@ function openChat(userId: string): void {
 }
 
 onMounted(() => {
-  // 事件监听只挂一次（store 内部有标志位）；不 await，监听挂上前的载荷本就没有
+  // 事件监听只挂一次（store 内部有标志位）；不 await，监听挂上前的载荷本就没有。
+  // settings 也在这里初始化：它靠 `auth:login_result` 触发加载，
+  // 与 auth 的监听注册顺序无关（两条独立监听，各自收同一条事件）。
   void conn.init()
   void auth.init()
   void friend.init()
   void chat.init()
+  void settingsStore.init()
 })
 </script>
 
@@ -57,19 +63,16 @@ onMounted(() => {
     <div class="shell-body">
       <template v-if="phase === 'authed'">
         <NavRail :active="active" @navigate="active = $event" />
-        <SessionList v-if="active === 'chat'" @compose="active = 'contacts'" />
-        <ContactsView v-else-if="active === 'contacts'" @chat="openChat" />
-        <aside v-else class="settings-hold">
-          <div class="hold-art" aria-hidden="true">
-            <svg viewBox="0 0 64 64" width="64" height="64">
-              <circle cx="32" cy="32" r="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="4 4" />
-              <path d="M32 12v6M32 46v6M12 32h6M46 32h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-            </svg>
-          </div>
-          <p class="hold-title">设置</p>
-          <p class="hold-hint">外观与消息偏好将在后续版本开放</p>
-        </aside>
-        <ChatPane />
+
+        <!-- 设置是独立视图：三栏布局下抽屉会挤压聊天区，而改字号时恰恰要看聊天区效果，
+             用整页 + 返回按钮（改完回去看）比挤在一列里合理。 -->
+        <SettingsView v-if="active === 'settings'" @back="active = 'chat'" />
+
+        <template v-else>
+          <SessionList v-if="active === 'chat'" @compose="active = 'contacts'" />
+          <ContactsView v-else @chat="openChat" />
+          <ChatPane />
+        </template>
       </template>
       <AuthView v-else class="auth-spread" />
     </div>
@@ -98,35 +101,6 @@ onMounted(() => {
 /* 登录页独占整行 */
 .auth-spread {
   grid-column: 1 / -1;
-}
-
-.settings-hold {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-1);
-  background: var(--panel);
-  border-right: 1px solid var(--border);
-  color: var(--text-faint);
-  text-align: center;
-  padding: 0 var(--sp-5);
-}
-
-.hold-art {
-  opacity: 0.75;
-  margin-bottom: var(--sp-2);
-}
-
-.hold-title {
-  font-size: var(--fs-md);
-  font-weight: 500;
-  color: var(--text-dim);
-}
-
-.hold-hint {
-  font-size: var(--fs-sm);
-  line-height: 1.6;
 }
 
 /* 窄窗口先把会话列表收窄，保住聊天区的最小可读宽度 */

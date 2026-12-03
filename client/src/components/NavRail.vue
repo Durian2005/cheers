@@ -213,7 +213,7 @@ function onLogout(): void {
   place-items: center;
   border-radius: var(--r-full);
   background: var(--danger);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 10px;
   font-weight: 600;
   line-height: 1;

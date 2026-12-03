@@ -500,3 +500,120 @@ export interface FileStatePayload {
   state: FileState
   reason?: string
 }
+
+// ---------------------------------------------------------------------------
+// 设置与资料（T4.5 / T4.6）。类型与 Rust 侧 `Settings` / `SettingsReply` /
+// `ProfileUpdateReply` 一一对应。
+// ---------------------------------------------------------------------------
+
+export type ThemeName = 'dark' | 'light'
+/** 聊天区背景：纯色 / 细网格 / 柔和渐变。 */
+export type Wallpaper = 'plain' | 'grid' | 'tint'
+/** 发送键。取值大小写敏感——Rust 侧按这两个字符串校验。 */
+export type SendKey = 'Enter' | 'Ctrl+Enter'
+
+/**
+ * 本机设置。
+ *
+ * **没有可选字段**：缺省值只在 Rust 侧定义（决策 D10），拿到的一定是完整五项。
+ * 前端不要写 `settings.theme ?? 'dark'` 这种兜底，那等于造了第二份默认值。
+ */
+export interface Settings {
+  theme: ThemeName
+  /** 12–20，基准 13 = 1.0 倍。 */
+  fontSize: number
+  wallpaper: Wallpaper
+  soundOn: boolean
+  sendKey: SendKey
+}
+
+/** 部分更新：只带要改的项。 */
+export interface SettingsPatch {
+  theme?: ThemeName
+  fontSize?: number
+  wallpaper?: Wallpaper
+  soundOn?: boolean
+  sendKey?: SendKey
+}
+
+/** 设置读写的统一返回。失败时 `settings` 是库里的现值，用于回滚界面。 */
+export interface SettingsReply {
+  ok: boolean
+  /** `not_logged_in` / `storage_unavailable` / `storage_error` / `invalid_value` / `empty_patch`。 */
+  code?: string
+  /** `invalid_value` 时指出哪一项（`fontSize` 等）。 */
+  field?: string
+  message?: string
+  settings: Settings
+}
+
+/** 落库后的完整资料（`PROFILE_UPDATED.user`）。 */
+export interface ProfileUser {
+  nickname: string
+  avatar?: string
+  signature?: string
+}
+
+/** 资料更新的返回。 */
+export interface ProfileUpdateResult {
+  ok: boolean
+  /** 本地校验：`invalid_nickname` / `invalid_signature` / `invalid_avatar` / `empty_patch`；服务端拒绝：`"1007"` 等。 */
+  code?: string
+  message?: string
+  user?: ProfileUser
+}
+
+/** 读本机设置。 */
+export async function settingsGet(): Promise<SettingsReply> {
+  // 浏览器预览（无 Tauri）时给一份与 Rust 缺省一致的值。这是**唯一**允许在前端
+  // 出现默认值的地方：没有壳就没有库，此时连"谁登录了"都不存在。
+  if (!inTauri()) {
+    return {
+      ok: false,
+      code: 'not_in_tauri',
+      settings: { theme: 'dark', fontSize: 13, wallpaper: 'plain', soundOn: true, sendKey: 'Enter' },
+    }
+  }
+  return invoke<SettingsReply>('settings_get')
+}
+
+/**
+ * 写设置。改动即写库，没有"保存"按钮。
+ * 返回 `ok:false` 时 `settings` 是库里的当前值，调用方用它回滚界面。
+ */
+export async function settingsSet(patch: SettingsPatch): Promise<SettingsReply> {
+  if (!inTauri()) {
+    return {
+      ok: false,
+      code: 'not_in_tauri',
+      settings: { theme: 'dark', fontSize: 13, wallpaper: 'plain', soundOn: true, sendKey: 'Enter' },
+    }
+  }
+  return invoke<SettingsReply>('settings_set', { patch })
+}
+
+/**
+ * 改个人资料（FR-S1）。三项都可选，`undefined` 表示不动。
+ * 重名、超长等由服务端判定，界面只负责把 `message` 内联显示出来。
+ */
+export async function profileUpdate(patch: {
+  nickname?: string
+  signature?: string
+  avatar?: string
+}): Promise<ProfileUpdateResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
+  return invoke<ProfileUpdateResult>('profile_update', patch)
+}
+
+/** 本机证书指纹（小写 hex）。关于页展示与复制用，前端不自己算。 */
+export async function identityFingerprint(): Promise<string | null> {
+  if (!inTauri()) return null
+  return invoke<string | null>('identity_fingerprint')
+}
+
+/** 应用版本号（取 `tauri.conf.json` 的 version，不写死在前端）。 */
+export async function appVersion(): Promise<string | null> {
+  if (!inTauri()) return null
+  const { getVersion } = await import('@tauri-apps/api/app')
+  return getVersion()
+}

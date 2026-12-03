@@ -12,6 +12,7 @@
 
 pub mod files;
 pub mod local;
+pub mod settings;
 
 use std::time::Duration;
 
@@ -27,6 +28,9 @@ pub const COLL_CONVERSATIONS: &str = "conversations";
 
 /// 文件传输索引集合（data-model §3.4）。
 pub const COLL_FILE_CACHE: &str = "file_cache";
+
+/// 本机设置集合（data-model §3.3）。
+pub const COLL_SETTINGS: &str = "settings";
 
 /// 本地库错误。
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +92,11 @@ impl LocalStore {
     /// 文件传输索引集合。
     pub fn file_cache(&self) -> Collection<mongodb::bson::Document> {
         self.db.collection(COLL_FILE_CACHE)
+    }
+
+    /// 本机设置集合。
+    pub fn settings(&self) -> Collection<mongodb::bson::Document> {
+        self.db.collection(COLL_SETTINGS)
     }
 
     /// 删除整个本地库。
@@ -159,6 +168,22 @@ impl LocalStore {
                         IndexOptions::builder()
                             .unique(true)
                             .name(Some("uniq_owner_file".to_owned()))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+
+        // settings：一人一份。唯一索引不只是性能，它保证"改设置"永远是 update 而不是
+        // 并发插入出两份，然后读的时候随机拿到其中一份（换账号后主题忽深忽浅）。
+        self.settings()
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "ownerId": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .name(Some("uniq_owner_settings".to_owned()))
                             .build(),
                     )
                     .build(),

@@ -102,7 +102,8 @@ input {
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3a4152;
+  /* 走 token：浅色主题下裸色值会留下一条深灰滑块，看着像渲染 bug */
+  background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 

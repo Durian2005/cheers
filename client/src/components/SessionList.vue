@@ -12,6 +12,7 @@
 import { computed, ref } from 'vue'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
+import AvatarBadge from './AvatarBadge.vue'
 
 const emit = defineEmits<{ compose: [] }>()
 
@@ -53,10 +54,6 @@ const rows = computed<Row[]>(() => {
     })
     .filter((row) => query.length === 0 || row.nickname.toLowerCase().includes(query))
 })
-
-function initial(name: string): string {
-  return name.trim().charAt(0).toUpperCase() || '?'
-}
 
 /**
  * 时间格式：今天只显示时分，昨天写「昨天」，今年写月/日，跨年带年份。
@@ -128,8 +125,7 @@ function pad(value: number): string {
         @click="chat.open(row.peerId)"
       >
         <span class="avatar" aria-hidden="true">
-          <img v-if="row.avatar" :src="row.avatar" alt="" />
-          <template v-else>{{ initial(row.nickname) }}</template>
+          <AvatarBadge :avatar="row.avatar" :name="row.nickname" :size="36" />
           <span v-if="row.online" class="dot" />
         </span>
 
@@ -293,25 +289,13 @@ function pad(value: number): string {
   background: var(--accent);
 }
 
+/* 头像是统一组件，这层只保留定位（在线点挂在它右下角）与尺寸 */
 .avatar {
   position: relative;
-  display: grid;
-  place-items: center;
+  display: block;
   width: 36px;
   height: 36px;
   flex: none;
-  border-radius: var(--r-sm);
-  background: var(--panel-active);
-  color: var(--text-dim);
-  font-size: var(--fs-md);
-  font-weight: 600;
-  overflow: hidden;
-}
-
-.avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
 }
 
 /* 在线点压在头像右下角，不额外占一行——列表行高要稳定 */
@@ -373,7 +357,7 @@ function pad(value: number): string {
   padding: 0 5px;
   border-radius: var(--r-full);
   background: var(--danger);
-  color: #fff;
+  color: var(--on-accent);
   font-size: var(--fs-xs);
   line-height: 16px;
   text-align: center;

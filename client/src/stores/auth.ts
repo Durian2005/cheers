@@ -35,6 +35,8 @@ export const useAuthStore = defineStore('auth', () => {
   const userId = ref<string | null>(null)
   const nickname = ref<string | null>(null)
   const avatar = ref<string | null>(null)
+  /** 个性签名（`LOGIN_OK` 下发，T4.6）。设置页用它回显当前值。 */
+  const signature = ref<string | null>(null)
 
   /** 登录页预填（FR-A5 记住用户名；密码永不记住）。 */
   const lastUsername = ref<string | null>(null)
@@ -57,6 +59,26 @@ export const useAuthStore = defineStore('auth', () => {
     userId.value = null
     nickname.value = null
     avatar.value = null
+    signature.value = null
+  }
+
+  /**
+   * 资料保存成功后更新本地身份（T4.6）。
+   *
+   * 用 `PROFILE_UPDATED.user` 直接覆盖，**不再拉一次** `FRIEND_LIST`：
+   * 服务端回的是落库后的完整值，重新拉列表既慢又可能拿到推送前的旧快照。
+   * 好友侧由服务端推 `FRIEND_PROFILE(66)` 更新。
+   */
+  function applyProfile(profile: {
+    nickname: string
+    avatar?: string | null
+    signature?: string | null
+  }): void {
+    nickname.value = profile.nickname
+    // `null` 是"清空了"，与"没传"（undefined）不同：服务端返回的是完整资料，
+    // 用 `??` 兜底会把"用户主动清空头像"变成"保持原样"。
+    avatar.value = profile.avatar ?? null
+    signature.value = profile.signature ?? null
   }
 
   /**
@@ -75,6 +97,7 @@ export const useAuthStore = defineStore('auth', () => {
         userId?: string
         nickname?: string
         avatar?: string
+        signature?: string
         code?: number
         message?: string
       }
@@ -88,6 +111,7 @@ export const useAuthStore = defineStore('auth', () => {
         userId.value = data.userId ?? null
         nickname.value = data.nickname ?? null
         avatar.value = data.avatar ?? null
+        signature.value = data.signature ?? null
         return
       }
 
@@ -171,6 +195,7 @@ export const useAuthStore = defineStore('auth', () => {
     userId,
     nickname,
     avatar,
+    signature,
     lastUsername,
     loginPending,
     loginError,
@@ -180,5 +205,6 @@ export const useAuthStore = defineStore('auth', () => {
     login,
     register,
     logout,
+    applyProfile,
   }
 })

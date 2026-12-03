@@ -1150,3 +1150,327 @@ pub async fn read_image_preview(path: String) -> Result<ImagePreviewReply, Strin
         }),
     }
 }
+
+// ---------------------------------------------------------------------------
+// 账号资料与设置（T4.5 / T4.6）。
+// 与前面的命令同一套口径：`ok` + 稳定 `code` + 面向用户的 `message`，
+// 界面按码选文案，不解析错误字符串。
+// ---------------------------------------------------------------------------
+
+/// 设置读写的统一返回。
+///
+/// **总是带回一份完整设置**：失败时是当前库里的值（或库不可用时的缺省值），
+/// 前端据此回滚界面，不必自己保存"改动前是什么"。
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsReply {
+    /// 是否成功（读失败 / 写失败都是 `false`）。
+    pub ok: bool,
+
+    /// 稳定错误码：`not_logged_in` / `storage_unavailable` / `storage_error` /
+    /// `invalid_value` / `empty_patch`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// `invalid_value` 时指出是哪一项（线上字段名，如 `fontSize`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<&'static str>,
+
+    /// 面向用户的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+
+    /// 完整设置。前端拿到就应用，不自己补默认值（决策 D10）。
+    pub settings: crate::store::settings::Settings,
+}
+
+impl SettingsReply {
+    /// 成功：带回落库后的完整值。
+    fn ok(settings: crate::store::settings::Settings) -> Self {
+        Self {
+            ok: true,
+            code: None,
+            field: None,
+            message: None,
+            settings,
+        }
+    }
+
+    /// 失败：带回可用的值 + 结构化原因。
+    fn fail(
+        code: &'static str,
+        message: impl Into<String>,
+        settings: crate::store::settings::Settings,
+    ) -> Self {
+        Self {
+            ok: false,
+            code: Some(code),
+            field: None,
+            message: Some(message.into()),
+            settings,
+        }
+    }
+}
+
+/// 读本机设置（T4.5）。登录后由 `stores/settings.ts` 调一次。
+///
+/// 未登录时返回缺省值并带 `not_logged_in`：界面此时还在登录页，
+/// 但主题与字号必须已经能应用（默认深色 13px 就是缺省值本身）。
+#[tauri::command]
+pub async fn settings_get(state: State<'_, AppState>) -> Result<SettingsReply, String> {
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(SettingsReply::fail(
+            "not_logged_in",
+            "尚未登录，显示默认设置",
+            crate::store::settings::Settings::default(),
+        ));
+    };
+
+    let Some(store) = state.local_store().await else {
+        return Ok(SettingsReply::fail(
+            "storage_unavailable",
+            "本地库不可用，设置无法保存",
+            crate::store::settings::Settings::default(),
+        ));
+    };
+
+    match store.load_settings(&owner).await {
+        Ok(settings) => Ok(SettingsReply::ok(settings)),
+        Err(err) => {
+            eprintln!("[peerline] 设置读取失败：{err}");
+            Ok(SettingsReply::fail(
+                "storage_error",
+                "设置读取失败，暂时使用默认值",
+                crate::store::settings::Settings::default(),
+            ))
+        }
+    }
+}
+
+/// 写设置（T4.5）。改动即写，没有"保存"按钮。
+///
+/// 顺序是**先校验、再写库、最后广播**：
+/// - 校验放在写库前，非法值不落盘（否则下次启动界面会崩在字号计算上）；
+/// - 写库成功才发 `settings:changed`，多窗口才不会"一个窗口改了、另一个显示改了但库里没改"。
+#[tauri::command]
+pub async fn settings_set(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    patch: crate::store::settings::SettingsPatch,
+) -> Result<SettingsReply, String> {
+    use tauri::Emitter as _;
+
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(SettingsReply::fail(
+            "not_logged_in",
+            "尚未登录，无法修改设置",
+            crate::store::settings::Settings::default(),
+        ));
+    };
+
+    let Some(store) = state.local_store().await else {
+        return Ok(SettingsReply::fail(
+            "storage_unavailable",
+            "本地库不可用，设置无法保存",
+            crate::store::settings::Settings::default(),
+        ));
+    };
+
+    if patch.is_empty() {
+        // 空补丁是调用方的 bug（界面在"无改动"时应禁用控件），
+        // 但不必报成错误：读一次当前值原样返回，界面自然复位。
+        let current = store
+            .load_settings(&owner)
+            .await
+            .unwrap_or_else(|_| crate::store::settings::Settings::default());
+        return Ok(SettingsReply::fail(
+            "empty_patch",
+            "没有需要修改的项",
+            current,
+        ));
+    }
+
+    // 基准值取库里的当前值：部分更新必须叠加在真实状态上，
+    // 而不是叠加在前端以为的状态上（那是并发覆盖的经典来源）。
+    let base = match store.load_settings(&owner).await {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("[peerline] 设置基准值读取失败：{err}");
+            crate::store::settings::Settings::default()
+        }
+    };
+
+    let next = match patch.apply_to(&base) {
+        Ok(next) => next,
+        Err(err) => {
+            return Ok(SettingsReply {
+                ok: false,
+                code: Some("invalid_value"),
+                field: Some(err.field),
+                message: Some(err.message.to_owned()),
+                settings: base,
+            });
+        }
+    };
+
+    if let Err(err) = store.save_settings(&owner, &next).await {
+        eprintln!("[peerline] 设置写入失败：{err}");
+        return Ok(SettingsReply::fail("storage_error", "设置保存失败", base));
+    }
+
+    // 广播给所有窗口（含发起方）。发起方也走同一条路径应用，
+    // 这样"本窗口改的"和"另一个窗口改的"在界面上是同一条代码路径，不会分叉。
+    if let Err(err) = app.emit("settings:changed", serde_json::json!({ "settings": next })) {
+        eprintln!("[peerline] 设置变更广播失败：{err}");
+    }
+
+    Ok(SettingsReply::ok(next))
+}
+
+/// 资料更新命令的返回。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileUpdateReply {
+    /// 服务端是否接受（本地校验不通过时也是 `false`）。
+    pub ok: bool,
+
+    /// 失败原因：本地校验是 `invalid_nickname` / `invalid_signature` / `invalid_avatar` /
+    /// `empty_patch` / `not_logged_in`；服务端拒绝时是对应的协议错误码字符串（`"1007"` 等）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+
+    /// 面向用户的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+
+    /// 落库后的完整资料（`PROFILE_UPDATED.user`）。成功时必有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<peerline_protocol::msg::ProfileUser>,
+}
+
+impl ProfileUpdateReply {
+    fn fail(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.into()),
+            message: Some(message.into()),
+            user: None,
+        }
+    }
+}
+
+/// 内置头像 id：`a1`…`a12`（PRD D7：本期不做自定义头像上传）。
+const AVATAR_IDS: [&str; 12] = [
+    "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12",
+];
+
+/// 改个人资料（T4.6，FR-S1）。
+///
+/// 三项都可选（`None` = 不动），但**三项全空直接本地拒绝**：服务端会回 `1007`，
+/// 在本地拦下能省一次往返，也让界面拿到统一的 `empty_patch` 语义。
+///
+/// 本地校验口径与协议 §3.3 一致：昵称 1–24 字符（按码点，不按字节）、
+/// 签名 ≤ 60 字符、头像只能是内置 id。字符数按 `chars().count()` 数——
+/// 用 `len()` 会把"张三"算成 6 个字符，用户看到「已超出」却只打了两个字。
+#[tauri::command]
+pub async fn profile_update(
+    state: State<'_, AppState>,
+    nickname: Option<String>,
+    signature: Option<String>,
+    avatar: Option<String>,
+) -> Result<ProfileUpdateReply, String> {
+    use peerline_protocol::msg::{ProfileUpdate, ProfileUpdated};
+
+    let nickname = nickname.map(|value| value.trim().to_owned());
+    let signature = signature.map(|value| value.trim().to_owned());
+    let avatar = avatar.map(|value| value.trim().to_owned());
+
+    if nickname.is_none() && signature.is_none() && avatar.is_none() {
+        return Ok(ProfileUpdateReply::fail(
+            "empty_patch",
+            "没有需要修改的资料",
+        ));
+    }
+
+    if let Some(value) = &nickname {
+        let chars = value.chars().count();
+        if !(1..=24).contains(&chars) {
+            return Ok(ProfileUpdateReply::fail(
+                "invalid_nickname",
+                "昵称需为 1–24 个字符",
+            ));
+        }
+    }
+
+    if let Some(value) = &signature {
+        if value.chars().count() > 60 {
+            return Ok(ProfileUpdateReply::fail(
+                "invalid_signature",
+                "签名不能超过 60 个字符",
+            ));
+        }
+    }
+
+    if let Some(value) = &avatar {
+        if !AVATAR_IDS.contains(&value.as_str()) {
+            return Ok(ProfileUpdateReply::fail("invalid_avatar", "请选择内置头像"));
+        }
+    }
+
+    let session = match session_handle(&state) {
+        Ok(session) => session,
+        Err(message) => return Ok(ProfileUpdateReply::fail("not_logged_in", message)),
+    };
+
+    let request = ControlMsg::ProfileUpdate(ProfileUpdate {
+        nickname,
+        signature,
+        avatar,
+    });
+
+    match session.request(request, Expect::ProfileUpdate).await {
+        Ok(ControlMsg::ProfileUpdated(ProfileUpdated {
+            ok,
+            code,
+            message,
+            user,
+        })) => {
+            if !ok {
+                return Ok(ProfileUpdateReply {
+                    ok: false,
+                    code: code.map(|value| value.to_string()),
+                    message: message.or_else(|| Some("资料未能保存".to_owned())),
+                    user: None,
+                });
+            }
+
+            Ok(ProfileUpdateReply {
+                ok: true,
+                code: None,
+                message: None,
+                user,
+            })
+        }
+        Ok(_) => Ok(ProfileUpdateReply::fail("protocol", "服务端应答类型不符")),
+        Err(err) => Ok(ProfileUpdateReply::fail(
+            "network",
+            request_error_message(err),
+        )),
+    }
+}
+
+/// 本机证书指纹（FR-E5，关于页展示）。
+///
+/// 从身份目录读（`load_or_create` 在缺证书时会现场生成一张，与登录路径同一套逻辑），
+/// 而不是问 P2P 监听器：设置页在登录后也可能先于监听器就绪被打开，
+/// 而"关于页没有指纹"会让用户以为程序坏了。
+#[tauri::command]
+pub async fn identity_fingerprint() -> Result<String, String> {
+    let dir = crate::config::identity_dir();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        Identity::load_or_create(&dir)
+            .map(|identity| identity.fingerprint().to_owned())
+            .map_err(|err| format!("读取本机证书失败：{err}"))
+    })
+    .await
+    .map_err(|err| format!("读取本机证书失败：{err}"))?
+}

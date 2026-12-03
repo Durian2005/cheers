@@ -12,11 +12,14 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
+import { useSettingsStore } from '../stores/settings'
 import { pickFile, sendFile, type StoredMessage } from '../api/tauri'
 import FileCard from './FileCard.vue'
+import AvatarBadge from './AvatarBadge.vue'
 
 const chat = useChatStore()
 const friend = useFriendStore()
+const settings = useSettingsStore()
 
 /** 输入框内容。 */
 const draft = ref('')
@@ -47,6 +50,13 @@ const peer = computed(() => {
 /** 字符数（按码点数，与后端 `chars().count()` 同口径）。 */
 const draftLength = computed(() => Array.from(draft.value).length)
 
+/** 占位文案跟随发送键设置：写死一句话会在切到 Ctrl+Enter 后变成错误提示。 */
+const placeholder = computed(() =>
+  settings.sendKey() === 'Ctrl+Enter'
+    ? '输入消息，Ctrl+Enter 发送，Enter 换行'
+    : '输入消息，Enter 发送，Ctrl+Enter 换行',
+)
+
 const tooLong = computed(() => draftLength.value > MAX_CHARS)
 
 const canSend = computed(
@@ -76,10 +86,6 @@ const bubbles = computed<Bubble[]>(() => {
 
   return result
 })
-
-function initial(name: string): string {
-  return name.trim().charAt(0).toUpperCase() || '?'
-}
 
 function formatTime(ts: number): string {
   const date = new Date(ts)
@@ -149,9 +155,19 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Enter') return
 
   // 组词期间的 Enter 属于输入法，不是发送（中文用户的硬要求）。
+  // 这条判断**与发送键设置无关**：切设置不能把 M3 验收过的行为弄丢。
   if (composing.value || event.isComposing) return
 
-  // Ctrl/Cmd+Enter 换行；Shift+Enter 也换行，符合大多数 IM 的手感。
+  if (settings.sendKey() === 'Ctrl+Enter') {
+    // Ctrl/Cmd+Enter 发送；单独的 Enter 与 Shift+Enter 都交给输入框换行。
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault()
+      void submit()
+    }
+    return
+  }
+
+  // 默认档：Enter 发送，Ctrl/Cmd/Shift+Enter 换行，符合大多数 IM 的手感。
   if (event.ctrlKey || event.metaKey || event.shiftKey) return
 
   event.preventDefault()
@@ -251,8 +267,7 @@ watch(
     <template v-if="peer">
       <header class="head">
         <span class="head-avatar" aria-hidden="true">
-          <img v-if="peer.avatar" :src="peer.avatar" alt="" />
-          <template v-else>{{ initial(peer.nickname) }}</template>
+          <AvatarBadge :avatar="peer.avatar" :name="peer.nickname" :size="32" />
         </span>
         <span class="head-meta">
           <span class="head-name">{{ peer.nickname }}</span>
@@ -375,7 +390,7 @@ watch(
             v-model="draft"
             class="input"
             rows="1"
-            placeholder="输入消息，Enter 发送，Ctrl+Enter 换行"
+            :placeholder="placeholder"
             :maxlength="MAX_CHARS + 200"
             @input="onInput"
             @keydown="onKeydown"
@@ -457,15 +472,11 @@ watch(
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  background: var(--bg);
-  background-image:
-    radial-gradient(circle at 50% 0%, rgba(79, 124, 255, 0.06), transparent 55%),
-    linear-gradient(to right, rgba(255, 255, 255, 0.014) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.014) 1px, transparent 1px);
-  background-size:
-    100% 100%,
-    32px 32px,
-    32px 32px;
+  /* 聊天区背景由设置驱动（T4.5）：变量在 tokens.css 里按 `data-wallpaper` 切换，
+     组件不再写死渐变与网格 —— 写死的话"换背景"就得改这里。 */
+  background-color: var(--chat-bg);
+  background-image: var(--chat-bg-image);
+  background-size: var(--chat-bg-size);
 }
 
 /* 空状态居中。用类而不是 `:has(.head)`：后者依赖较新的选择器，
@@ -514,28 +525,16 @@ watch(
   height: 56px;
   padding: 0 var(--sp-5);
   border-bottom: 1px solid var(--border);
-  background: rgba(24, 27, 35, 0.72);
+  background: var(--glass);
   backdrop-filter: blur(8px);
 }
 
+/* 头像统一由 AvatarBadge 渲染；这层只保留尺寸 */
 .head-avatar {
-  display: grid;
-  place-items: center;
+  display: block;
   width: 32px;
   height: 32px;
   flex: none;
-  border-radius: var(--r-sm);
-  background: var(--panel-active);
-  color: var(--text-dim);
-  font-size: var(--fs-md);
-  font-weight: 600;
-  overflow: hidden;
-}
-
-.head-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
 }
 
 .head-meta {
@@ -652,7 +651,7 @@ watch(
 
 .line.out .bubble {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border-bottom-right-radius: var(--r-sm);
 }
 
@@ -795,7 +794,7 @@ watch(
 
 .send:not(:disabled) {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .send:not(:disabled):hover {

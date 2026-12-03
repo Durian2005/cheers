@@ -456,7 +456,7 @@ function onSubmit(): void {
 
 .banner.ok {
   color: var(--ok);
-  background: rgba(53, 192, 127, 0.14);
+  background: var(--ok-soft);
 }
 
 .form {
@@ -528,7 +528,7 @@ function onSubmit(): void {
   height: 40px;
   border-radius: var(--r-md);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: var(--fs-md);
   font-weight: 500;
   letter-spacing: 0.04em;

@@ -11,6 +11,7 @@
 import { computed, ref } from 'vue'
 import { useFriendStore } from '../stores/friend'
 import AddFriendDialog from './AddFriendDialog.vue'
+import AvatarBadge from './AvatarBadge.vue'
 
 /**
  * 点好友开聊。向上抛而不是在这里直接调 chat store：
@@ -27,10 +28,6 @@ const showAdd = ref(false)
 
 /** 正在处理中的申请（同意/拒绝期间按钮转圈禁用，防双击重复提交）。 */
 const busy = ref(new Set<string>())
-
-function initial(nickname: string): string {
-  return nickname.length > 0 ? nickname.slice(0, 1) : '?'
-}
 
 const requestsSorted = computed(() =>
   [...friend.pending].sort((a, b) => b.ts - a.ts),
@@ -143,7 +140,9 @@ function timeLabel(ts: number): string {
           :title="item.online ? '在线' : '离线'"
           @click="emit('chat', item.userId)"
         >
-          <span class="avatar" aria-hidden="true">{{ initial(item.nickname) }}</span>
+          <span class="avatar" aria-hidden="true">
+            <AvatarBadge :avatar="item.avatar" :name="item.nickname" :size="36" shape="circle" />
+          </span>
           <span class="meta">
             <span class="name">
               {{ item.nickname }}
@@ -195,7 +194,9 @@ function timeLabel(ts: number): string {
     <template v-else>
       <div v-if="requestsSorted.length > 0" class="list">
         <div v-for="req in requestsSorted" :key="req.fromUserId" class="request">
-          <span class="avatar" aria-hidden="true">{{ initial(req.nickname) }}</span>
+          <span class="avatar" aria-hidden="true">
+            <AvatarBadge :avatar="req.avatar" :name="req.nickname" :size="36" shape="circle" />
+          </span>
           <span class="meta">
             <span class="name">{{ req.nickname }}</span>
             <span class="msg">{{ req.message || '请求加为好友' }}</span>
@@ -324,7 +325,7 @@ function timeLabel(ts: number): string {
   place-items: center;
   border-radius: var(--r-full);
   background: var(--danger);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 11px;
   font-weight: 600;
 }
@@ -390,16 +391,11 @@ function timeLabel(ts: number): string {
   opacity: 0.45;
 }
 
+/* 头像是统一组件；这一层只负责尺寸与离线置灰（`opacity` 要作用在外层） */
 .avatar {
-  display: grid;
-  place-items: center;
+  display: block;
   width: 36px;
   height: 36px;
-  border-radius: var(--r-full);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: var(--fs-md);
-  font-weight: 600;
   flex: none;
 }
 
@@ -497,7 +493,7 @@ function timeLabel(ts: number): string {
 
 .btn.primary {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .btn.primary:not(:disabled):hover {

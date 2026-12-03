@@ -63,7 +63,7 @@ internal static class LoginHandler
         }
 
         await store.TouchLastLoginAsync(user.Username, DateTime.UtcNow, cancellationToken).ConfigureAwait(false);
-        return new LoginOk(user.UserId, issuer.Issue(user.UserId), user.Nickname, user.Avatar);
+        return new LoginOk(user.UserId, issuer.Issue(user.UserId), user.Nickname, user.Avatar, user.Signature);
     }
 
     /// <summary>

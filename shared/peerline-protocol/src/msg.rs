@@ -96,6 +96,12 @@ pub struct LoginOk {
     pub nickname: String,
     #[serde(default)]
     pub avatar: Option<String>,
+    /// 个性签名（T4.6 起随登录下发）。
+    ///
+    /// 加在这里而不是新开一帧 `PROFILE_GET`：登录是本机唯一已知"我是谁"的时刻，
+    /// 而设置页要把签名回显出来才知道当前值。缺省表示未设置，老服务端不下发也不会解错。
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 /// 登录失败。`code` 见 `docs/protocol.md` §5。
@@ -652,6 +658,7 @@ mod tests {
                 token: "t".into(),
                 nickname: "一号".into(),
                 avatar: None,
+                signature: None,
             }),
             ControlMsg::LoginErr(LoginErr {
                 code: 1001,

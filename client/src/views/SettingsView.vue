@@ -1,0 +1,1024 @@
+<script setup lang="ts">
+/**
+ * 设置页（T4.6）：个人资料 / 外观 / 消息 / 关于。
+ *
+ * 四个分组的边界：
+ * - **个人资料**走服务端（`PROFILE_UPDATE` 70/71），影响好友看到的样子；
+ * - **外观与消息**只存本地 `settings` 集合（决策 D10），只影响这台机器；
+ * - **关于**是只读信息，其中证书指纹来自 Rust（`identity_fingerprint`），前端不自己算。
+ *
+ * 交互约定：
+ * - 外观与消息**改动即生效、即写库**，没有保存按钮；
+ * - 个人资料有保存按钮，因为一次提交三项、且要等服务端校验；
+ * - 三种反馈都必须有：进行中（按钮 loading）、失败（内联红字）、成功（1.5s 淡出）。
+ *   缺任何一种，用户就分不清"点了没反应"和"保存成功了"。
+ *
+ * 依赖 store：auth（当前资料与回写）、settings（外观与消息偏好）。
+ */
+import { computed, onMounted, ref, watch } from 'vue'
+import { appVersion, identityFingerprint, profileUpdate } from '../api/tauri'
+import { playNotify } from '../audio'
+import { useAuthStore } from '../stores/auth'
+import { BASE_FONT_SIZE, useSettingsStore } from '../stores/settings'
+import AvatarBadge from '../components/AvatarBadge.vue'
+
+const emit = defineEmits<{ back: [] }>()
+
+const auth = useAuthStore()
+const settings = useSettingsStore()
+
+type TabKey = 'profile' | 'appearance' | 'message' | 'about'
+
+const tab = ref<TabKey>('profile')
+
+const groups: { key: TabKey; label: string; hint: string }[] = [
+  { key: 'profile', label: '个人资料', hint: '昵称、签名与头像，好友能看到' },
+  { key: 'appearance', label: '外观', hint: '主题、字号与聊天背景' },
+  { key: 'message', label: '消息', hint: '提示音与发送键' },
+  { key: 'about', label: '关于', hint: '版本、架构与本机证书' },
+]
+
+const activeGroup = computed(() => groups.find((item) => item.key === tab.value) ?? groups[0])
+
+// ---------------------------------------------------------------------------
+// 个人资料
+// ---------------------------------------------------------------------------
+
+/** 12 款内置头像 id（PRD D7：本期不做自定义头像上传）。 */
+const AVATAR_IDS = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', 'a11', 'a12']
+
+const nickname = ref(auth.nickname ?? '')
+const signature = ref(auth.signature ?? '')
+const avatar = ref(auth.avatar ?? '')
+
+const savingProfile = ref(false)
+/** 保存失败的内联提示。 */
+const profileError = ref('')
+/** 保存成功的短暂提示（1.5s 后淡出）。 */
+const savedFlash = ref(false)
+let flashTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 按码点计数，与 Rust 侧 `chars().count()` 同口径（`len` 会把一个汉字算成 3）。 */
+function charCount(value: string): number {
+  return Array.from(value).length
+}
+
+const nicknameLength = computed(() => charCount(nickname.value.trim()))
+const signatureLength = computed(() => charCount(signature.value.trim()))
+
+const nicknameInvalid = computed(
+  () => nicknameLength.value < 1 || nicknameLength.value > 24,
+)
+const signatureInvalid = computed(() => signatureLength.value > 60)
+
+/** 与当前身份相比是否有改动。无改动时保存按钮禁用（避免空 `PROFILE_UPDATE` 换回 1007）。 */
+const profileDirty = computed(
+  () =>
+    nickname.value.trim() !== (auth.nickname ?? '') ||
+    signature.value.trim() !== (auth.signature ?? '') ||
+    avatar.value !== (auth.avatar ?? ''),
+)
+
+const canSaveProfile = computed(
+  () => profileDirty.value && !savingProfile.value && !nicknameInvalid.value && !signatureInvalid.value,
+)
+
+async function saveProfile(): Promise<void> {
+  if (!canSaveProfile.value) return
+
+  profileError.value = ''
+  savingProfile.value = true
+
+  // 只发改动字段：服务端把缺省理解为"不动"，全量提交会把"我刚改的昵称"
+  // 和"打开页面时的旧签名"一起写回去。
+  const patch: { nickname?: string; signature?: string; avatar?: string } = {}
+  const nextNickname = nickname.value.trim()
+  const nextSignature = signature.value.trim()
+
+  if (nextNickname !== (auth.nickname ?? '')) patch.nickname = nextNickname
+  if (nextSignature !== (auth.signature ?? '')) patch.signature = nextSignature
+  if (avatar.value !== (auth.avatar ?? '')) patch.avatar = avatar.value
+
+  try {
+    const result = await profileUpdate(patch)
+
+    if (!result.ok) {
+      // 服务端拒绝与本地校验失败共用一处提示：用户只需要知道"没保存成功、为什么"。
+      profileError.value = result.message ?? '资料未能保存，请稍后重试'
+      return
+    }
+
+    // 用服务端回传的落库值覆盖本地身份；没带回 `user` 时用刚提交的值兜底。
+    auth.applyProfile(
+      result.user ?? {
+        nickname: nextNickname,
+        avatar: avatar.value || null,
+        signature: nextSignature || null,
+      },
+    )
+
+    savedFlash.value = true
+    if (flashTimer) clearTimeout(flashTimer)
+    flashTimer = setTimeout(() => {
+      savedFlash.value = false
+    }, 1500)
+  } finally {
+    savingProfile.value = false
+  }
+}
+
+// 身份被外部更新（例如重连后登录成功）时同步输入框，避免"显示的旧值把新值覆盖回去"。
+watch(
+  () => [auth.nickname, auth.signature, auth.avatar] as const,
+  ([nextNickname, nextSignature, nextAvatar]) => {
+    if (savingProfile.value) return
+    nickname.value = nextNickname ?? ''
+    signature.value = nextSignature ?? ''
+    avatar.value = nextAvatar ?? ''
+    profileError.value = ''
+  },
+)
+
+// ---------------------------------------------------------------------------
+// 外观 / 消息（本地设置）
+// ---------------------------------------------------------------------------
+
+/** 设置写入失败的内联提示。 */
+const settingsError = ref('')
+
+async function applyTheme(theme: 'dark' | 'light'): Promise<void> {
+  settingsError.value = ''
+  const result = await settings.update({ theme })
+  if (!result.ok) settingsError.value = result.message ?? '设置保存失败'
+}
+
+async function applyWallpaper(wallpaper: 'plain' | 'grid' | 'tint'): Promise<void> {
+  settingsError.value = ''
+  const result = await settings.update({ wallpaper })
+  if (!result.ok) settingsError.value = result.message ?? '设置保存失败'
+}
+
+/**
+ * 字号用 `change` 而不是 `input` 落库：拖滑条时 `input` 每像素触发一次，
+ * 会把写库和 DOM 重排都拉满；`change` 只在松手时写一次，拖动过程仍由本地即时预览。
+ */
+async function commitFontSize(event: Event): Promise<void> {
+  const value = Number((event.target as HTMLInputElement).value)
+  settingsError.value = ''
+  const result = await settings.update({ fontSize: value })
+  if (!result.ok) settingsError.value = result.message ?? '设置保存失败'
+}
+
+/** 当前字号（未加载时用 Rust 侧同源的基准值 13，与 CSS 缺省一致）。 */
+const fontSize = computed(() => settings.current?.fontSize ?? BASE_FONT_SIZE)
+
+/** 拖动中的预览：只改 CSS 变量，不写库。 */
+function previewFontSize(event: Event): void {
+  const value = Number((event.target as HTMLInputElement).value)
+  document.documentElement.style.setProperty('--fs-scale', String(value / BASE_FONT_SIZE))
+}
+
+async function toggleSound(): Promise<void> {
+  const next = !(settings.current?.soundOn ?? true)
+  settingsError.value = ''
+  const result = await settings.update({ soundOn: next })
+  if (!result.ok) {
+    settingsError.value = result.message ?? '设置保存失败'
+    return
+  }
+  // 打开时立刻响一次：让用户当场听到"开的是什么声音"，不用等别人发消息。
+  if (next) playNotify()
+}
+
+async function applySendKey(sendKey: 'Enter' | 'Ctrl+Enter'): Promise<void> {
+  settingsError.value = ''
+  const result = await settings.update({ sendKey })
+  if (!result.ok) settingsError.value = result.message ?? '设置保存失败'
+}
+
+// ---------------------------------------------------------------------------
+// 关于
+// ---------------------------------------------------------------------------
+
+const version = ref('')
+const fingerprint = ref<string | null>(null)
+const fingerprintCopied = ref(false)
+
+/** 指纹分组显示（`AB:CD:…`）：64 位连在一起没法人工核对。 */
+const fingerprintGrouped = computed(() => {
+  if (!fingerprint.value) return ''
+  return (fingerprint.value.toUpperCase().match(/.{1,2}/g) ?? []).join(':')
+})
+
+/** 日志里对的是前 8 位，人工核对要完整值——两处都给。 */
+const fingerprintShort = computed(() => fingerprint.value?.slice(0, 8) ?? '')
+
+async function copyFingerprint(): Promise<void> {
+  if (!fingerprint.value) return
+  try {
+    await navigator.clipboard.writeText(fingerprint.value)
+  } catch {
+    // WebView 里剪贴板 API 可能因权限被拒：退回到隐藏 textarea + execCommand，
+    // 这比"复制按钮点了没反应"诚实。
+    const area = document.createElement('textarea')
+    area.value = fingerprint.value
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    document.execCommand('copy')
+    document.body.removeChild(area)
+  }
+
+  fingerprintCopied.value = true
+  setTimeout(() => {
+    fingerprintCopied.value = false
+  }, 1500)
+}
+
+onMounted(async () => {
+  version.value = (await appVersion()) ?? '开发模式'
+  fingerprint.value = await identityFingerprint()
+})
+</script>
+
+<template>
+  <section class="settings">
+    <aside class="side" aria-label="设置分组">
+      <button class="side-back" type="button" @click="emit('back')">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path
+            d="M9.8 3.4 5.2 8l4.6 4.6"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        返回
+      </button>
+
+      <button
+        v-for="group in groups"
+        :key="group.key"
+        class="side-item"
+        type="button"
+        :class="{ active: tab === group.key }"
+        :aria-current="tab === group.key ? 'page' : undefined"
+        @click="tab = group.key"
+      >
+        {{ group.label }}
+      </button>
+    </aside>
+
+    <div class="panel">
+      <header class="panel-head">
+        <h2>{{ activeGroup.label }}</h2>
+        <p>{{ activeGroup.hint }}</p>
+      </header>
+
+      <div class="panel-body">
+        <!-- ---------- 个人资料 ---------- -->
+        <template v-if="tab === 'profile'">
+          <div class="block">
+            <p class="label">头像</p>
+            <div class="avatar-grid">
+              <button
+                v-for="id in AVATAR_IDS"
+                :key="id"
+                class="avatar-pick"
+                type="button"
+                :class="{ picked: avatar === id }"
+                :title="`头像 ${id}`"
+                @click="avatar = id"
+              >
+                <AvatarBadge :avatar="id" :name="nickname || '?'" :size="38" />
+              </button>
+            </div>
+            <p class="hint">12 款内置头像。自定义头像上传不在本期范围。</p>
+          </div>
+
+          <div class="block">
+            <label class="label" for="profile-nickname">昵称</label>
+            <input
+              id="profile-nickname"
+              v-model="nickname"
+              class="field"
+              type="text"
+              maxlength="48"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <p class="hint" :class="{ bad: nicknameInvalid }">
+              <template v-if="nicknameInvalid">昵称需为 1–24 个字符</template>
+              <template v-else>{{ nicknameLength }} / 24</template>
+            </p>
+          </div>
+
+          <div class="block">
+            <label class="label" for="profile-signature">签名</label>
+            <textarea
+              id="profile-signature"
+              v-model="signature"
+              class="field field-area"
+              rows="3"
+              maxlength="120"
+              placeholder="一句话介绍自己（可留空）"
+            />
+            <p class="hint" :class="{ bad: signatureInvalid }">
+              {{ signatureLength }} / 60
+            </p>
+          </div>
+
+          <div class="actions">
+            <button
+              class="btn primary"
+              type="button"
+              :disabled="!canSaveProfile"
+              @click="saveProfile"
+            >
+              {{ savingProfile ? '保存中…' : '保存资料' }}
+            </button>
+
+            <span v-if="savedFlash" class="flash">已保存</span>
+            <span v-if="profileError" class="error">{{ profileError }}</span>
+            <span v-else-if="!profileDirty && !savedFlash" class="muted">没有改动</span>
+          </div>
+        </template>
+
+        <!-- ---------- 外观 ---------- -->
+        <template v-else-if="tab === 'appearance'">
+          <div class="block">
+            <p class="label">主题</p>
+            <div class="choice-row">
+              <button
+                class="choice theme-choice dark"
+                type="button"
+                :class="{ picked: settings.theme === 'dark' }"
+                @click="applyTheme('dark')"
+              >
+                <span class="swatch" aria-hidden="true">
+                  <span class="swatch-bar" />
+                  <span class="swatch-bar short" />
+                </span>
+                深色
+              </button>
+
+              <button
+                class="choice theme-choice light"
+                type="button"
+                :class="{ picked: settings.theme === 'light' }"
+                @click="applyTheme('light')"
+              >
+                <span class="swatch" aria-hidden="true">
+                  <span class="swatch-bar" />
+                  <span class="swatch-bar short" />
+                </span>
+                浅色
+              </button>
+            </div>
+            <p class="hint">切换即时生效，不需要保存。</p>
+          </div>
+
+          <div class="block">
+            <div class="label-row">
+              <label class="label" for="font-size">字号</label>
+              <span class="value">{{ fontSize }} px</span>
+            </div>
+            <input
+              id="font-size"
+              class="slider"
+              type="range"
+              min="12"
+              max="20"
+              step="1"
+              :value="fontSize"
+              @input="previewFontSize"
+              @change="commitFontSize"
+            />
+            <p class="preview-text">
+              消息的气泡、列表与输入区都跟着这一档缩放；12 到 20 之间，13 是默认值。
+            </p>
+          </div>
+
+          <div class="block">
+            <p class="label">聊天背景</p>
+            <div class="choice-row">
+              <button
+                v-for="option in (['plain', 'grid', 'tint'] as const)"
+                :key="option"
+                class="choice wallpaper-choice"
+                type="button"
+                :class="[option, { picked: settings.current?.wallpaper === option }]"
+                @click="applyWallpaper(option)"
+              >
+                {{ option === 'plain' ? '纯色' : option === 'grid' ? '细网格' : '柔和渐变' }}
+              </button>
+            </div>
+            <p class="hint">只作用在聊天区，不影响侧栏与列表的对比度。</p>
+          </div>
+
+          <p v-if="settingsError" class="error block-error">{{ settingsError }}</p>
+        </template>
+
+        <!-- ---------- 消息 ---------- -->
+        <template v-else-if="tab === 'message'">
+          <div class="block">
+            <div class="label-row">
+              <span class="label">新消息提示音</span>
+              <button
+                class="switch"
+                type="button"
+                role="switch"
+                :aria-checked="settings.current?.soundOn ?? true"
+                :class="{ on: settings.current?.soundOn ?? true }"
+                @click="toggleSound"
+              >
+                <span class="knob" />
+              </button>
+            </div>
+            <p class="hint">
+              收到消息时播放一段约 120 ms 的双音。关闭后不合成、不占用音频设备。
+            </p>
+          </div>
+
+          <div class="block">
+            <p class="label">发送键</p>
+            <div class="choice-row">
+              <button
+                class="choice key-choice"
+                type="button"
+                :class="{ picked: (settings.current?.sendKey ?? 'Enter') === 'Enter' }"
+                @click="applySendKey('Enter')"
+              >
+                <span class="key">Enter</span> 发送
+              </button>
+              <button
+                class="choice key-choice"
+                type="button"
+                :class="{ picked: settings.current?.sendKey === 'Ctrl+Enter' }"
+                @click="applySendKey('Ctrl+Enter')"
+              >
+                <span class="key">Ctrl + Enter</span> 发送
+              </button>
+            </div>
+            <p class="hint">中文输入法组词时按 Enter 始终是选词，不会被当成发送。</p>
+          </div>
+
+          <p v-if="settingsError" class="error block-error">{{ settingsError }}</p>
+        </template>
+
+        <!-- ---------- 关于 ---------- -->
+        <template v-else>
+          <div class="block">
+            <div class="about-head">
+              <span class="about-mark" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="18" height="18">
+                  <path
+                    d="M4.4 6.1 8 3.5l3.6 2.6v5L8 13.7 4.4 11.1z"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.25"
+                    stroke-linejoin="round"
+                  />
+                  <circle cx="8" cy="8" r="1.4" fill="currentColor" />
+                </svg>
+              </span>
+              <div>
+                <p class="about-name">PeerLine</p>
+                <p class="hint">版本 {{ version || '读取中…' }}</p>
+              </div>
+            </div>
+            <p class="body-text">
+              消息与文件在客户端之间直连传输，服务端只做账号、好友与端点发现——
+              聊天正文不经过服务端，也不落服务端数据库。
+            </p>
+          </div>
+
+          <div class="block">
+            <div class="label-row">
+              <span class="label">本机证书指纹</span>
+              <span v-if="fingerprintShort" class="value mono">{{ fingerprintShort }}</span>
+            </div>
+            <p v-if="fingerprintGrouped" class="fingerprint mono selectable">{{ fingerprintGrouped }}</p>
+            <p v-else class="hint">读取中…</p>
+            <div class="actions">
+              <button class="btn" type="button" :disabled="!fingerprint" @click="copyFingerprint">
+                {{ fingerprintCopied ? '已复制' : '复制完整指纹' }}
+              </button>
+              <span class="muted">与服务端日志里的指纹逐位比对；前 8 位用于快速核对。</span>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.settings {
+  grid-column: 2 / -1;
+  display: grid;
+  grid-template-columns: 168px 1fr;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg);
+}
+
+/* ---------- 左侧分组 ---------- */
+
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--sp-3) var(--sp-2);
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+}
+
+.side-back {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 30px;
+  margin-bottom: var(--sp-2);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-sm);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.side-back:hover {
+  color: var(--text);
+  background: var(--panel-hover);
+}
+
+.side-item {
+  height: 34px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-sm);
+  text-align: left;
+  font-size: var(--fs-md);
+  color: var(--text-dim);
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.side-item:hover {
+  color: var(--text);
+  background: var(--panel-hover);
+}
+
+.side-item.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* ---------- 右侧面板 ---------- */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.panel-head {
+  flex: none;
+  padding: var(--sp-4) var(--sp-6) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-head h2 {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+
+.panel-head p {
+  margin-top: 2px;
+  font-size: var(--fs-sm);
+  color: var(--text-faint);
+}
+
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-4) var(--sp-6) var(--sp-7);
+  max-width: 620px;
+}
+
+.block {
+  padding: var(--sp-3) 0 var(--sp-4);
+  border-bottom: 1px solid var(--border);
+}
+
+.block:last-of-type {
+  border-bottom: none;
+}
+
+.label {
+  display: block;
+  margin-bottom: var(--sp-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+
+.label-row .label {
+  margin-bottom: 0;
+}
+
+.value {
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+}
+
+.hint {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  line-height: 1.6;
+}
+
+.hint.bad {
+  color: var(--danger);
+}
+
+.body-text {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-sm);
+  line-height: 1.8;
+  color: var(--text-dim);
+}
+
+/* ---------- 表单控件 ---------- */
+
+.field {
+  width: 100%;
+  height: 34px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--fs-md);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+
+.field:focus {
+  border-color: var(--border-strong);
+}
+
+.field-area {
+  height: auto;
+  padding: var(--sp-2) var(--sp-3);
+  line-height: 1.6;
+  resize: vertical;
+  min-height: 68px;
+  font-family: inherit;
+}
+
+.field::placeholder {
+  color: var(--text-faint);
+}
+
+.slider {
+  width: 100%;
+  height: 20px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.preview-text {
+  margin-top: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: var(--fs-md);
+  line-height: 1.7;
+  color: var(--text);
+}
+
+/* ---------- 头像选择 ---------- */
+
+.avatar-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 46px);
+  gap: var(--sp-2);
+}
+
+.avatar-pick {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.avatar-pick:hover {
+  background: var(--panel-hover);
+}
+
+.avatar-pick.picked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* ---------- 选项卡 ---------- */
+
+.choice-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-1);
+  min-width: 116px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.choice:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.choice.picked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+/* 主题预览块：用固定色而不是 token —— 它要展示的就是"那个主题长什么样"，
+   跟着当前主题变的话，选浅色时两块会变成一样。 */
+.swatch {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  justify-content: center;
+  width: 100%;
+  height: 44px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--swatch-dark-border);
+}
+
+.theme-choice.dark .swatch {
+  background: var(--swatch-dark-bg);
+}
+
+.theme-choice.light .swatch {
+  background: var(--swatch-light-bg);
+  border-color: var(--swatch-light-border);
+}
+
+.swatch-bar {
+  height: 6px;
+  width: 62%;
+  border-radius: 99px;
+  background: var(--swatch-accent);
+}
+
+.swatch-bar.short {
+  width: 38%;
+  background: var(--swatch-dim);
+}
+
+.theme-choice.light .swatch-bar.short {
+  background: var(--swatch-light-dim);
+}
+
+/* 背景预览：色块直接用最终效果的近似（内联渐变，不依赖当前界面背景） */
+.wallpaper-choice::before {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+
+.wallpaper-choice.plain::before {
+  background: var(--bg);
+}
+
+.wallpaper-choice.grid::before {
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 10px 10px;
+}
+
+.wallpaper-choice.tint::before {
+  background:
+    radial-gradient(120px 60px at 20% 0%, var(--accent-soft), transparent 70%),
+    radial-gradient(120px 60px at 90% 100%, var(--accent-soft), transparent 72%),
+    var(--bg);
+}
+
+.key-choice {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.key {
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  font-size: var(--fs-xs);
+  color: var(--text);
+  font-family: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+}
+
+/* ---------- 开关 ---------- */
+
+.switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  flex: none;
+  border-radius: var(--r-full);
+  background: var(--panel-active);
+  border: 1px solid var(--border);
+  transition: background var(--dur-base) var(--ease);
+}
+
+.switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-full);
+  background: var(--text-dim);
+  transition:
+    transform var(--dur-base) var(--ease),
+    background var(--dur-base) var(--ease);
+}
+
+.switch.on .knob {
+  transform: translateX(18px);
+  background: var(--on-accent);
+}
+
+/* ---------- 动作区 ---------- */
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+  flex-wrap: wrap;
+}
+
+.btn {
+  height: 32px;
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--panel-hover);
+}
+
+.btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.muted {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+.error {
+  font-size: var(--fs-xs);
+  color: var(--danger);
+  line-height: 1.6;
+}
+
+.block-error {
+  margin-top: var(--sp-2);
+}
+
+.flash {
+  font-size: var(--fs-xs);
+  color: var(--ok);
+  animation: flash-in var(--dur-base) var(--ease);
+}
+
+@keyframes flash-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- 关于 ---------- */
+
+.about-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+
+.about-mark {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.about-name {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+
+.fingerprint {
+  margin-top: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  line-height: 1.9;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
+/* 窄窗口：左栏收窄，头像网格降到 4 列 */
+@media (max-width: 980px) {
+  .settings {
+    grid-template-columns: 140px 1fr;
+  }
+
+  .avatar-grid {
+    grid-template-columns: repeat(4, 46px);
+  }
+}
+</style>

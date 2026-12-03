@@ -9,12 +9,14 @@
 //! |---|---|---|
 //! | `conn:state` | `offline / connecting / connected / reconnecting` | 每次状态变化 |
 //! | `conn:rtt` | `{ rttMs }` | 每次登录往返完成 |
-//! | `auth:login_result` | `{ ok, userId?, nickname?, avatar?, code?, message? }` | 登录成功或被拒 |
+//! | `auth:login_result` | `{ ok, userId?, nickname?, avatar?, signature?, code?, message? }` | 登录成功或被拒 |
 //! | `auth:tls_mismatch` | `{ expected?, actual? }` | 指纹不符（终态） |
 //! | `auth:trust_broken` | `{ message }` | 信任存储损坏（终态） |
 //! | `friend:req` | `{ fromUserId, nickname, message }` | 收到好友申请（在线推送） |
 //! | `friend:added` | `{ friend: { userId, nickname, avatar?, signature?, online } }` | 好友关系建立（双方各一条） |
 //! | `friend:presence` | `{ userId, online }` | 好友上/下线 |
+//! | `friend:profile` | `{ userId, nickname, avatar?, signature? }` | 好友改了资料（只推在线好友） |
+//! | `settings:changed` | `{ settings }` | 设置写入成功（多窗口同步，`commands::settings_set` 发） |
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -52,6 +54,7 @@ pub fn spawn_forwarder(
                     user_id,
                     nickname,
                     avatar,
+                    signature,
                 } => {
                     // 先写身份再发事件：前端收到 `auth:login_result` 后可能立刻发起
                     // P2P 连接（比如打开上次的会话），此刻闸门必须已经能声明身份。
@@ -67,6 +70,7 @@ pub fn spawn_forwarder(
                             "userId": user_id,
                             "nickname": nickname,
                             "avatar": avatar,
+                            "signature": signature,
                         }),
                     )
                 }
@@ -120,6 +124,23 @@ pub fn spawn_forwarder(
                         }),
                     )
                 }
+
+                // 好友改资料：只影响好友列表与聊天头，不需要重新拉列表
+                // （服务端推的是改后的完整值，够用了）。
+                SessionEvent::FriendProfile {
+                    user_id,
+                    nickname,
+                    avatar,
+                    signature,
+                } => app.emit(
+                    "friend:profile",
+                    json!({
+                        "userId": user_id,
+                        "nickname": nickname,
+                        "avatar": avatar,
+                        "signature": signature,
+                    }),
+                ),
             };
 
             // 单个事件推送失败只影响这一次 UI 刷新，不值得中断转发循环。

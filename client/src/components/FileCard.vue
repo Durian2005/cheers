@@ -351,7 +351,7 @@ function humanRate(bytesPerSecond: number): string {
 
 .btn.primary:hover:not(:disabled) {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .track {

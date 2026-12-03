@@ -173,6 +173,23 @@ export const useFriendStore = defineStore('friend', () => {
       const target = friends.value.find((item) => item.userId === data.userId)
       if (target) target.online = data.online
     })
+
+    // 好友改资料（FR-A4）→ 就地更新，不重新拉列表。
+    // 服务端推的就是改后的完整值，重拉一次既慢又可能拿到推送前的旧快照。
+    await onPeerlineEvent('friend:profile', (payload) => {
+      const data = payload as {
+        userId: string
+        nickname: string
+        avatar?: string | null
+        signature?: string | null
+      }
+      const target = friends.value.find((item) => item.userId === data.userId)
+      if (!target) return
+
+      target.nickname = data.nickname
+      target.avatar = data.avatar ?? undefined
+      target.signature = data.signature ?? undefined
+    })
   }
 
   return {

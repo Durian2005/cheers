@@ -4,7 +4,14 @@
  * 组件里禁止出现裸色值、裸圆角、裸间距：改主题只改这里。
  * 与 docs/tasks/M0.md T0.7 的最小集一一对应，新增/改值要同步任务卡，
  * 否则「设计 token 驱动」这句话就不成立。
+ *
+ * 主题切换（T4.5）：**不改任何组件**，只在 `:root[data-theme="light"]` 里
+ * 覆盖层次 / 文本 / 阴影。切主题 = 换 `<html data-theme>` 一个属性。
+ *
+ * 字号（T4.5）：五档字号统一乘 `--fs-scale`，由 JS 按设置注入（13px = 1.0）。
+ * 不给组件加 `font-size` 覆盖——那是把"字号设置"变成"逐组件调样式"，必然漏。
  */
+
 :root {
   /* 底色与层次：从最深到最浅，界面层次只靠这五级拉开 */
   --bg: #12141a;
@@ -24,10 +31,33 @@
   --accent: #4f7cff;
   --accent-hover: #6a90ff;
   --accent-soft: rgba(79, 124, 255, 0.14);
+  /* 主色底上的文字：深色主色与浅色主色都够暗，白字两种主题下都成立 */
+  --on-accent: #ffffff;
   --danger: #e5484d;
   --danger-soft: rgba(229, 72, 77, 0.16);
+  /* 危险动作按下态（标题栏关闭键），深浅主题同值：红色加深一点在两种底上都更清楚 */
+  --danger-active: #c93b40;
   --ok: #35c07f;
+  --ok-soft: rgba(53, 192, 127, 0.14);
   --warn: #e0a33e;
+
+  /* 内置头像图案的前景色：12 款底色都是中明度，白色在每一款上都成立 */
+  --avatar-fg: #ffffff;
+
+  /* 浮层：弹窗遮罩与半透明头部 */
+  --overlay: rgba(10, 12, 16, 0.55);
+  --glass: rgba(24, 27, 35, 0.72);
+  --scrollbar-thumb-hover: #3a4152;
+
+  /* 本机证书与内置头像之外，只有设置页的主题预览块用固定色：
+     它要展示的就是"那个主题长什么样"，跟着当前主题变就失去意义了。 */
+  --swatch-dark-bg: #12141a;
+  --swatch-light-bg: #f4f6fa;
+  --swatch-dark-border: rgba(255, 255, 255, 0.08);
+  --swatch-light-border: rgba(20, 26, 40, 0.08);
+  --swatch-accent: #4f7cff;
+  --swatch-dim: #8b90a0;
+  --swatch-light-dim: #cbd2de;
 
   /* 圆角：10–14px，胶囊用 full */
   --r-sm: 10px;
@@ -44,12 +74,13 @@
   --sp-6: 32px;
   --sp-7: 48px;
 
-  /* 字号 */
-  --fs-xs: 11px;
-  --fs-sm: 12px;
-  --fs-md: 13px;
-  --fs-lg: 15px;
-  --fs-xl: 20px;
+  /* 字号：全部乘 --fs-scale，13px 档 = 1.0 倍（由 settings store 注入） */
+  --fs-scale: 1;
+  --fs-xs: calc(11px * var(--fs-scale));
+  --fs-sm: calc(12px * var(--fs-scale));
+  --fs-md: calc(13px * var(--fs-scale));
+  --fs-lg: calc(15px * var(--fs-scale));
+  --fs-xl: calc(20px * var(--fs-scale));
 
   /* 动效：120–200ms，节奏只在这里调 */
   --ease: cubic-bezier(0.2, 0, 0.2, 1);
@@ -64,4 +95,56 @@
 
   /* 阴影只给浮层用，平面区域靠边框分层 */
   --shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.32);
+
+  /* 聊天区背景（T4.5 三种内置，切 `<html data-wallpaper>` 即换）。
+     只作用在聊天区，不影响侧栏对比度。 */
+  --chat-bg: var(--bg);
+  --chat-bg-image: none;
+  --chat-bg-size: auto;
+  /* 网格线：深色下是极淡白线，浅色下是极淡黑线（同一个变量两种值） */
+  --grid-line: rgba(255, 255, 255, 0.014);
+}
+
+/**
+ * 浅色主题：只覆盖层次、文本、阴影与几处深浅相关的辅助色。
+ * 主色（`--accent` 系）与语义色不动 —— 它们是品牌与状态色，
+ * 换主题时跟着变会让「同一条消息在深浅模式下红得不一样」。
+ */
+:root[data-theme='light'] {
+  --bg: #f4f6fa;
+  --bg-elevated: #ffffff;
+  --panel: #ffffff;
+  --panel-hover: #f0f3f9;
+  --panel-active: #e7ebf3;
+  --border: #e2e6ee;
+  --border-strong: #cbd2de;
+
+  --text: #1b1f27;
+  --text-dim: #5d6474;
+  --text-faint: #8b90a0;
+
+  --overlay: rgba(23, 28, 38, 0.28);
+  --glass: rgba(255, 255, 255, 0.78);
+  --scrollbar-thumb-hover: #b6bdcb;
+
+  --shadow-panel: 0 8px 24px rgba(20, 26, 40, 0.12);
+
+  --grid-line: rgba(20, 26, 40, 0.05);
+}
+
+/* 细网格：只画线，不加光晕（光晕在浅色下会变成一块脏印） */
+:root[data-wallpaper='grid'] {
+  --chat-bg-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  --chat-bg-size: 32px 32px;
+}
+
+/* 柔和渐变：两团极淡主色光，面积靠 radial 的圆心与半径控制，
+   不做整屏线性渐变（AGENTS §5 禁止大面积蓝紫渐变） */
+:root[data-wallpaper='tint'] {
+  --chat-bg-image:
+    radial-gradient(900px 460px at 18% -8%, var(--accent-soft), transparent 70%),
+    radial-gradient(700px 380px at 92% 108%, var(--accent-soft), transparent 72%);
+  --chat-bg-size: 100% 100%;
 }

@@ -61,7 +61,7 @@ loop:
 | type | 方向 | 名称 | payload |
 |---|---|---|---|
 | 1 | C→S | `LOGIN` | `{username, passwordHash}` |
-| 2 | S→C | `LOGIN_OK` | `{userId, token, nickname, avatar}` |
+| 2 | S→C | `LOGIN_OK` | `{userId, token, nickname, avatar, signature}` |
 | 3 | S→C | `LOGIN_ERR` | `{code, message}` |
 | 4 | C→S | `REGISTER` | `{username, passwordHash, nickname}` |
 | 5 | S→C | `REGISTER_RESULT` | `{ok, code, message}` |
@@ -145,6 +145,10 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
   否则好友连接抖动会让"改自己的昵称"失败。
 - 只推给**在线好友**；离线好友靠下次 `FRIEND_LIST` 拿新值。不为离线用户存"待推送"，
   那等于又造一个离线队列（与 ADR-009 的服务端不代存口径冲突）。
+- `LOGIN_OK` 自 T4.6 起带 `signature`（缺省 `null`）。原因很具体：设置页要把签名回显成
+  当前值，否则用户看不到自己写过什么，一保存就把签名覆盖成空串。加在这条帧而不是新开
+  `PROFILE_GET`，因为登录是本机唯一已知"我是谁"的时刻，为一格回显加一帧不划算。
+  老客户端不读这个字段、老服务端不下发它，两侧都按"未设置"处理。
 
 ## 4. P2P 通道（客户端 ↔ 客户端，type 20–49）
 

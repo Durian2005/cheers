@@ -11,6 +11,7 @@
  */
 import { ref } from 'vue'
 import { useFriendStore, type SearchEntry } from '../stores/friend'
+import AvatarBadge from './AvatarBadge.vue'
 
 const emit = defineEmits<{ close: []; openRequests: [] }>()
 
@@ -134,7 +135,7 @@ function close(): void {
           class="result"
         >
           <span class="avatar" aria-hidden="true">
-            {{ entry.nickname.length > 0 ? entry.nickname.slice(0, 1) : '?' }}
+            <AvatarBadge :avatar="entry.avatar" :name="entry.nickname" :size="34" shape="circle" />
           </span>
           <span class="meta">
             <span class="name">{{ entry.nickname }}</span>
@@ -176,7 +177,7 @@ function close(): void {
   z-index: 50;
   display: grid;
   place-items: center;
-  background: rgba(10, 12, 16, 0.55);
+  background: var(--overlay);
   /* 无边框窗口下 backdrop-filter 有性能毛刺，纯半透明遮罩就够 */
 }
 
@@ -189,7 +190,7 @@ function close(): void {
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-panel);
   animation: dialog-in var(--dur-base) var(--ease);
 }
 
@@ -295,15 +296,9 @@ function close(): void {
 }
 
 .avatar {
-  display: grid;
-  place-items: center;
+  display: block;
   width: 34px;
   height: 34px;
-  border-radius: var(--r-full);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: var(--fs-md);
-  font-weight: 600;
   flex: none;
 }
 
@@ -364,7 +359,7 @@ function close(): void {
 
 .btn.primary {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .btn.primary:not(:disabled):hover {
