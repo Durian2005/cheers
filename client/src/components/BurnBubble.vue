@@ -241,6 +241,7 @@ onUnmounted(() => {
       failed,
       revealing,
       interactive: !burned && !failed && !sentPlaceholder && !inert,
+      awaiting: awaitingAccept,
     }"
     @pointerdown="handleDown"
     @pointermove="onPointerMove"
@@ -288,8 +289,9 @@ onUnmounted(() => {
     <template v-else>
       <!-- 图片闪照要先接收：此刻文件还没过来，"长按查看"是句空话 -->
       <template v-if="awaitingAccept">
-        <span class="image-veil">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+        <!-- 不套 `.image-veil`：那是个自带底色的占位块，套在虚线气泡里会变成"框里套框" -->
+        <span class="offer-line">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
             <rect x="3" y="5" width="18" height="14" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.3" />
             <circle cx="8.6" cy="10" r="1.5" fill="currentColor" />
             <path d="M4.4 17.2 9.6 12l3.2 3.2 2.6-2.4 4.2 4.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
@@ -344,6 +346,15 @@ onUnmounted(() => {
   -webkit-user-select: none;
 }
 
+/* 待表态：和"未查看"同一套虚线边框，但**不**给 grab 光标 ——
+   这里能点的是下面的按钮，气泡本身拖不动，给了抓手就等于骗用户去试试。 */
+.burn.awaiting {
+  border: 1px dashed var(--border-strong);
+  background: var(--panel);
+  /* 文案 + 两个按钮同一行放得下，气泡才不会挤成细长条 */
+  min-width: 188px;
+}
+
 /* 未查看的视觉：主色虚线边框，一眼看出"这里点得动但还没点" */
 .burn.interactive {
   border: 1px dashed var(--border-strong);
@@ -388,6 +399,15 @@ onUnmounted(() => {
   color: var(--text-faint);
   line-height: 1.4;
   overflow: hidden;
+}
+
+.offer-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-dim);
+  /* 一句话不该在"闪照"两个字中间换行：气泡可以变宽，字不能被拆 */
+  white-space: nowrap;
 }
 
 .actions {
