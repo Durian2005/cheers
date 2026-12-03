@@ -22,12 +22,14 @@ import ContactsView from './components/ContactsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import { useConnectionStore } from './stores/connection'
 import { useSettingsStore } from './stores/settings'
+import { useBurnStore } from './stores/burn'
 
 const auth = useAuthStore()
 const conn = useConnectionStore()
 const friend = useFriendStore()
 const chat = useChatStore()
 const settingsStore = useSettingsStore()
+const burnStore = useBurnStore()
 const { phase } = storeToRefs(auth)
 
 /** 中间栏当前显示哪一栏（NavRail 上报）。设置是独立视图，铺满右两栏。 */
@@ -54,6 +56,8 @@ onMounted(() => {
   void friend.init()
   void chat.init()
   void settingsStore.init()
+  // 闪照：监听焚毁广播 + 登录后清理 24h 未查看的。
+  void burnStore.init()
 })
 </script>
 

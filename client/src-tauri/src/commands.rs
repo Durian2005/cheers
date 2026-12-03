@@ -572,13 +572,18 @@ pub async fn send_text(
     friend_id: String,
     content: String,
     msg_id: Option<String>,
+    burn: Option<bool>,
 ) -> Result<SendReply, String> {
     let friend_id = friend_id.trim().to_owned();
     if friend_id.is_empty() {
         return Ok(SendReply::failure("invalid_target", "目标用户不能为空"));
     }
 
-    match state.hub.send_text(&friend_id, &content, msg_id).await {
+    match state
+        .hub
+        .send_text(&friend_id, &content, msg_id, burn.unwrap_or(false))
+        .await
+    {
         Ok(outcome) => Ok(SendReply::from_outcome(outcome)),
         Err(err) => Ok(SendReply::from_error(err)),
     }
@@ -653,6 +658,10 @@ impl SendReply {
                 format!("离线待发已满（上限 {max} 条），请等待对方上线"),
             ),
             SendError::Storage(detail) => ("storage", format!("本地库不可用：{detail}")),
+            // 闪照不能排队：界面据此把开关禁掉并提示"需要对方在线"。
+            SendError::BurnRequiresOnline => {
+                ("burn_requires_online", "闪照需要对方在线".to_owned())
+            }
         };
 
         Self {
@@ -866,6 +875,7 @@ pub async fn send_file(
     state: State<'_, AppState>,
     friend_id: String,
     path: String,
+    burn: Option<bool>,
 ) -> Result<FileSendReply, String> {
     let friend_id = friend_id.trim().to_owned();
     if friend_id.is_empty() {
@@ -880,7 +890,11 @@ pub async fn send_file(
         });
     }
 
-    match state.hub.send_file(&friend_id, path.trim()).await {
+    match state
+        .hub
+        .send_file(&friend_id, path.trim(), burn.unwrap_or(false))
+        .await
+    {
         Ok(start) => Ok(FileSendReply {
             ok: true,
             code: None,
@@ -1455,6 +1469,544 @@ pub async fn profile_update(
             request_error_message(err),
         )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 闪照（T4.7–T4.9）
+// ---------------------------------------------------------------------------
+
+/// 揭开一条文字闪照的结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct RevealTextReply {
+    /// 是否拿到了明文。
+    pub ok: bool,
+
+    /// 稳定错误码：`not_burn` / `burned` / `missing_key` / `decrypt_failed` /
+    /// `not_logged_in` / `storage`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// 面向用户的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+
+    /// 明文。**只经由这个返回值进入前端**，不落库、不进事件。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+
+    /// 倒计时秒数（发送方算好下发的值）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reveal_sec: Option<u8>,
+}
+
+/// 揭开一条文字闪照（FR-B3）。
+///
+/// 明文只走返回值，**不进数据库、不进事件流**：事件会被前端日志、devtools 看到，
+/// 而闪照的承诺是"看一次就没了"。
+///
+/// 已焚毁的返回 `code:"burned"` 而不是错误——界面据此显示"消息已销毁"，
+/// 与"解密失败"（`decrypt_failed`）是两种完全不同的呈现。
+#[tauri::command]
+pub async fn reveal_burn_text(
+    state: State<'_, AppState>,
+    msg_id: String,
+) -> Result<RevealTextReply, String> {
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(RevealTextReply::fail("not_logged_in", "尚未登录"));
+    };
+    let Some(store) = state.local_store().await else {
+        return Ok(RevealTextReply::fail("storage", "本地库不可用"));
+    };
+
+    let payload = match store.burn_payload(&owner, msg_id.trim()).await {
+        Ok(Some(payload)) => payload,
+        Ok(None) => return Ok(RevealTextReply::fail("not_burn", "这条消息不是闪照")),
+        Err(err) => {
+            eprintln!("[peerline] 读取闪照失败：{err}");
+            return Ok(RevealTextReply::fail("storage", "读取闪照失败"));
+        }
+    };
+
+    if payload.burned_at.is_some() {
+        return Ok(RevealTextReply::fail("burned", "消息已销毁"));
+    }
+
+    let Some(enc) = payload.enc else {
+        // 焚毁流程把 enc 清掉了但 burnedAt 没写上：库本身坏了，按解密失败处理。
+        return Ok(RevealTextReply::fail("missing_key", "闪照已损坏"));
+    };
+
+    let Some(cipher) = enc.cipher.as_ref() else {
+        // 图片闪照走 `reveal_burn_image`；这里拿到的是没有密文的记录。
+        return Ok(RevealTextReply::fail("not_burn", "这条消息不是文字闪照"));
+    };
+
+    let key = crate::crypto::from_base64(&enc.key);
+    let iv = crate::crypto::from_base64(&enc.iv);
+    let cipher = crate::crypto::from_base64(cipher);
+
+    let (Ok(key), Ok(iv), Ok(cipher)) = (key, iv, cipher) else {
+        return Ok(RevealTextReply::fail("decrypt_failed", "闪照已损坏"));
+    };
+
+    match crate::crypto::open_chunk(&key, &iv, 0, &cipher) {
+        Ok(plain) => {
+            let Ok(text) = String::from_utf8(plain) else {
+                return Ok(RevealTextReply::fail("decrypt_failed", "闪照已损坏"));
+            };
+
+            Ok(RevealTextReply {
+                ok: true,
+                code: None,
+                message: None,
+                content: Some(text),
+                // 老数据可能没存；给一个保守的默认值，而不是让界面自己猜。
+                reveal_sec: Some(payload.reveal_sec.unwrap_or(5)),
+            })
+        }
+        Err(err) => {
+            // tag 不对 / key 不匹配 / 密文被改：都不重试（重试也是坏的）。
+            eprintln!("[peerline] 闪照解密失败（{}）：{err}", payload.msg_id);
+            Ok(RevealTextReply::fail("decrypt_failed", "闪照已损坏"))
+        }
+    }
+}
+
+impl RevealTextReply {
+    /// 失败应答。
+    fn fail(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code),
+            message: Some(message.into()),
+            content: None,
+            reveal_sec: None,
+        }
+    }
+}
+
+/// 揭开一张图片闪照（FR-B5）：密文读进内存 → 逐块解密 → base64 data URL。
+///
+/// 全程不落明文、不写临时文件、不进日志（protocol §8.1）。
+/// 返回 data URL 而不是资产协议路径：后者会把"这台机器上的任意路径"变成
+/// WebView 可请求的资源，而闪照路径恰恰是最不该被随手引用的。
+///
+/// 松手/倒计时结束由前端调 [`burn_message`] 焚毁；这里只负责"看一眼"。
+#[tauri::command]
+pub async fn reveal_burn_image(
+    state: State<'_, AppState>,
+    msg_id: String,
+) -> Result<ImagePreviewReply, String> {
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("not_logged_in"),
+            data_url: None,
+            size: None,
+        });
+    };
+    let Some(store) = state.local_store().await else {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("storage"),
+            data_url: None,
+            size: None,
+        });
+    };
+
+    let payload = match store.burn_payload(&owner, msg_id.trim()).await {
+        Ok(Some(payload)) => payload,
+        Ok(None) => {
+            return Ok(ImagePreviewReply {
+                ok: false,
+                code: Some("not_burn"),
+                data_url: None,
+                size: None,
+            });
+        }
+        Err(err) => {
+            eprintln!("[peerline] 读取图片闪照失败：{err}");
+            return Ok(ImagePreviewReply {
+                ok: false,
+                code: Some("storage"),
+                data_url: None,
+                size: None,
+            });
+        }
+    };
+
+    if payload.burned_at.is_some() {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("burned"),
+            data_url: None,
+            size: None,
+        });
+    }
+
+    let (Some(enc), Some(path)) = (payload.enc, payload.local_path.clone()) else {
+        // 传输还没完成（没有 localPath）或材料已被清：都不是"能看"的状态。
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("not_ready"),
+            data_url: None,
+            size: None,
+        });
+    };
+
+    let (Ok(key), Ok(iv)) = (
+        crate::crypto::from_base64(&enc.key),
+        crate::crypto::from_base64(&enc.iv),
+    ) else {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("decrypt_failed"),
+            data_url: None,
+            size: None,
+        });
+    };
+
+    // 上限防 OOM：解密后要整体进内存再转 base64（base64 还会再涨 1/3）。
+    // 12 MB 的密文对应约 12 MB 明文，足够覆盖"图片闪照"的实际用法。
+    const MAX_BURN_IMAGE: usize = 12 * 1024 * 1024;
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Ok(ImagePreviewReply {
+                ok: false,
+                code: Some("not_found"),
+                data_url: None,
+                size: None,
+            });
+        }
+    };
+    if meta.len() as usize > MAX_BURN_IMAGE {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("too_large"),
+            data_url: None,
+            size: Some(meta.len()),
+        });
+    }
+
+    let cipher = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Ok(ImagePreviewReply {
+                ok: false,
+                code: Some("io_error"),
+                data_url: None,
+                size: Some(meta.len()),
+            });
+        }
+    };
+
+    // 逐块解密：密文块 = 明文块 + 16 字节 tag，序号就是 FILE_CHUNK 的 seq。
+    let mut plain = Vec::with_capacity(cipher.len());
+    let mut seq: u32 = 0;
+    let mut offset = 0usize;
+    while offset < cipher.len() {
+        let end =
+            (offset + crate::net::file::CHUNK_SIZE + crate::crypto::TAG_LEN).min(cipher.len());
+        match crate::crypto::open_chunk(&key, &iv, seq, &cipher[offset..end]) {
+            Ok(block) => plain.extend_from_slice(&block),
+            Err(err) => {
+                // 密文损坏：不重试，界面显示"闪照已损坏"。
+                eprintln!("[peerline] 图片闪照解密失败（{msg_id} seq={seq}）：{err}");
+                return Ok(ImagePreviewReply {
+                    ok: false,
+                    code: Some("decrypt_failed"),
+                    data_url: None,
+                    size: Some(meta.len()),
+                });
+            }
+        }
+        offset = end;
+        seq += 1;
+    }
+
+    let Some(mime) = payload.name.as_deref().and_then(|name| image_mime(name)) else {
+        return Ok(ImagePreviewReply {
+            ok: false,
+            code: Some("not_found"),
+            data_url: None,
+            size: Some(plain.len() as u64),
+        });
+    };
+
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&plain);
+    Ok(ImagePreviewReply {
+        ok: true,
+        code: None,
+        data_url: Some(format!("data:{mime};base64,{encoded}")),
+        size: Some(plain.len() as u64),
+    })
+}
+
+/// 按文件名推断图片 mime。非图片返回 `None`。
+fn image_mime(name: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// 焚毁一条闪照的结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct BurnReply {
+    /// 库里的状态是否已经变成"已焚毁"。
+    pub ok: bool,
+
+    /// `cleanup_failed` 表示库改了但磁盘密文没删掉——界面要如实提示，
+    /// 不能显示成"已彻底删除"（protocol §8.4）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// 面向用户的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// 焚毁一条闪照（FR-B4）：置 `burnedAt` → 删磁盘密文 → 清残留字段。
+///
+/// 三步顺序不能换：先改库保证"已销毁"立刻对所有入口生效（刷新、重开窗口都看不到），
+/// 再删文件；删失败就把 `enc`/`localPath` 留着，下次启动重试。
+#[tauri::command]
+pub async fn burn_message(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    msg_id: String,
+) -> Result<BurnReply, String> {
+    use tauri::Emitter as _;
+
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(BurnReply {
+            ok: false,
+            code: Some("not_logged_in"),
+            message: Some("尚未登录".to_owned()),
+        });
+    };
+    let Some(store) = state.local_store().await else {
+        return Ok(BurnReply {
+            ok: false,
+            code: Some("storage"),
+            message: Some("本地库不可用，闪照未能彻底删除".to_owned()),
+        });
+    };
+
+    let msg_id = msg_id.trim().to_owned();
+
+    let cleanup = match store.burn_message(&owner, &msg_id).await {
+        Ok(cleanup) => cleanup,
+        Err(err) => {
+            eprintln!("[peerline] 闪照焚毁写库失败（{msg_id}）：{err}");
+            return Ok(BurnReply {
+                ok: false,
+                code: Some("storage"),
+                message: Some("闪照未能彻底删除，请稍后重试".to_owned()),
+            });
+        }
+    };
+
+    // `None` = 已经烧过（重复调用）：状态已正确，不需要再删一次文件。
+    let Some(cleanup) = cleanup else {
+        return Ok(BurnReply {
+            ok: true,
+            code: None,
+            message: None,
+        });
+    };
+
+    let mut file_error = None;
+    if let Some(path) = cleanup.local_path.as_deref() {
+        if let Err(err) = remove_burn_file(path).await {
+            eprintln!("[peerline] 闪照密文删除失败（{path}）：{err}");
+            file_error = Some(err);
+        }
+    }
+
+    if file_error.is_none() {
+        // 文件删掉了（或本来就没有），残留字段可以清了。
+        if let Err(err) = store.clear_burn_residue(&owner, &msg_id).await {
+            eprintln!("[peerline] 闪照残留字段清理失败（{msg_id}）：{err}");
+        }
+    }
+
+    // 通知界面：气泡从"揭开中"切到"已销毁"。用事件而不是只靠命令返回，
+    // 这样另一个窗口/另一个会话视图里的同一条也会同步。
+    let _ = app.emit(
+        "burn:burned",
+        serde_json::json!({
+            "msgId": msg_id,
+            "cleaned": file_error.is_none(),
+        }),
+    );
+
+    if let Some(err) = file_error {
+        return Ok(BurnReply {
+            ok: true,
+            code: Some("cleanup_failed"),
+            message: Some(format!("闪照已标记销毁，但磁盘密文未能删除：{err}")),
+        });
+    }
+
+    Ok(BurnReply {
+        ok: true,
+        code: None,
+        message: None,
+    })
+}
+
+/// 24 小时未查看的闪照 + 上次没清干净的残留：登录后跑一次。
+#[tauri::command]
+pub async fn purge_expired_burns(state: State<'_, AppState>) -> Result<PurgeReply, String> {
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(PurgeReply::empty("not_logged_in"));
+    };
+    let Some(store) = state.local_store().await else {
+        return Ok(PurgeReply::empty("storage"));
+    };
+
+    // 24 小时：闪照的承诺是"最多留一天"，与 FR-B7 一致。
+    let cutoff = now_millis() - 24 * 60 * 60 * 1000;
+    let mut purged = 0u64;
+    let mut cleaned = 0u64;
+    let mut failed = 0u64;
+
+    // 分页：一次全表 find 在有历史数据的库上会把启动拖到十几秒。
+    loop {
+        let batch = match store.expired_burns(&owner, cutoff, 100).await {
+            Ok(batch) => batch,
+            Err(err) => {
+                eprintln!("[peerline] 闪照过期扫描失败：{err}");
+                break;
+            }
+        };
+
+        if batch.is_empty() {
+            break;
+        }
+
+        let count = batch.len();
+        for item in batch {
+            // 先焚毁（幂等），再删文件。删不掉就留给下一次启动。
+            match store.burn_message(&owner, &item.msg_id).await {
+                Ok(Some(_)) => purged += 1,
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("[peerline] 过期闪照焚毁失败（{}）：{err}", item.msg_id);
+                    failed += 1;
+                }
+            }
+
+            if let Some(path) = item.local_path.as_deref() {
+                if remove_burn_file(path).await.is_err() {
+                    failed += 1;
+                }
+            }
+        }
+
+        // 这一批清完还查得到同样的记录，说明库没写进去：跳出，避免死循环。
+        if count < 100 {
+            break;
+        }
+    }
+
+    // 上次删文件失败的：这里重试。
+    if let Ok(residue) = store.pending_burn_cleanup(&owner, 100).await {
+        for item in residue {
+            let mut ok = true;
+            if let Some(path) = item.local_path.as_deref() {
+                if remove_burn_file(path).await.is_err() {
+                    ok = false;
+                }
+            }
+            if ok {
+                let _ = store.clear_burn_residue(&owner, &item.msg_id).await;
+                cleaned += 1;
+            } else {
+                failed += 1;
+            }
+        }
+    }
+
+    Ok(PurgeReply {
+        ok: true,
+        code: None,
+        purged,
+        cleaned,
+        failed,
+    })
+}
+
+/// 过期闪照清理的结果。字段用于日志与"关于/状态栏"这类可观测位置。
+#[derive(Debug, Clone, Serialize)]
+pub struct PurgeReply {
+    /// 是否成功跑完（部分失败仍算跑完，失败数在 `failed`）。
+    pub ok: bool,
+
+    /// `not_logged_in` / `storage`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+
+    /// 本次焚毁了几条过期闪照。
+    pub purged: u64,
+
+    /// 本次清掉了几条上次残留的密文。
+    pub cleaned: u64,
+
+    /// 清理失败的条数（下次启动会再试）。
+    pub failed: u64,
+}
+
+impl PurgeReply {
+    fn empty(code: &'static str) -> Self {
+        Self {
+            ok: false,
+            code: Some(code),
+            purged: 0,
+            cleaned: 0,
+            failed: 0,
+        }
+    }
+}
+
+/// 删一个密文文件。重试 3 次（杀毒/索引服务会短暂占用），`NotFound` 视为成功。
+async fn remove_burn_file(path: &str) -> Result<(), String> {
+    use std::io::ErrorKind;
+
+    for attempt in 0..3 {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < 2 => {
+                // 占用通常是瞬时的（索引/杀毒扫描）；留一行日志便于排查"为什么重试了"。
+                eprintln!("[peerline] 密文删除失败，重试（{path}）：{err}");
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    Err("重试后仍无法删除".to_owned())
+}
+
+/// 当前毫秒时间戳。
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// 本机证书指纹（FR-E5，关于页展示）。

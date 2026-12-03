@@ -170,22 +170,31 @@ export const useChatStore = defineStore('chat', () => {
    * 不先上屏的话用户按了 Enter 会有最长 10 秒的「什么也没发生」。
    * `msgId` 由这里生成并传给后端，随后到达的 `msg:status` 才能和气泡对上。
    */
-  async function send(peerId: string, content: string): Promise<SendOutcomeView> {
+  async function send(
+    peerId: string,
+    content: string,
+    burn = false,
+  ): Promise<SendOutcomeView> {
     const text = content.replace(/\r\n/g, '\n')
     const msgId = newMsgId()
     const ts = Date.now()
 
+    // 闪照：本地气泡也不放原文（发出即焚）——它只显示"已发送（不可查看）"，
+    // 而明文已经在 `sendText` 的参数里交给后端发出去了。
     const optimistic: StoredMessage = {
       msgId,
       convId: peerId,
       direction: 'out',
-      content: text,
+      content: burn ? '' : text,
       ts,
       status: 'sending',
+      ...(burn
+        ? { burnMeta: { burnedAt: undefined, revealSec: undefined, enc: undefined } }
+        : {}),
     }
 
     pushMessage(peerId, optimistic)
-    touchLocalSummary(peerId, ts, preview(text), 0)
+    touchLocalSummary(peerId, ts, burn ? '[闪照]' : preview(text), 0)
 
     // 对方不在线时 `ensureP2pSession` 会失败（`offline`），但后端会把它排队，
     // 所以这两种情况都继续走发送：排队是正常路径，不是错误。
@@ -201,7 +210,7 @@ export const useChatStore = defineStore('chat', () => {
       }
     }
 
-    const reply = await sendText(peerId, text, msgId)
+    const reply = await sendText(peerId, text, msgId, burn)
 
     if (reply.status) applyStatus(peerId, msgId, reply.status)
 
@@ -221,6 +230,10 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 重发一条失败的消息（沿用同一个 msgId，去重索引会拦下重复插入）。 */
   async function resend(message: StoredMessage): Promise<void> {
+    // 闪照没有原文可重发（发出即焚）。界面上也不该出现这个按钮，
+    // 这里再挡一次是因为"重发"是可被别处调用的公开方法。
+    if (message.burnMeta) return
+
     const peerId = message.convId
     applyStatus(peerId, message.msgId, 'sending')
 
@@ -360,6 +373,24 @@ export const useChatStore = defineStore('chat', () => {
 
     // 文件域事件（T4.4）：终态写回本地消息的 fileMeta，卡片就会跟着变。
     await useFileStore().bindEvents(patchMessage)
+
+    // 闪照焚毁（T4.7–T4.9）：后端已经把库里改成"只剩占位"，
+    // 本地气泡也要立刻切到"已销毁"，并把解密材料清掉——
+    // 留着 `enc` 会让界面在下次刷新时又显示成"可揭开"。
+    await onPeerlineEvent('burn:burned', (payload) => {
+      const data = payload as { msgId?: string } | null
+      if (!data?.msgId) return
+      patchMessage(data.msgId, (message) => {
+        if (!message.burnMeta) return
+        message.burnMeta = {
+          ...message.burnMeta,
+          burnedAt: message.burnMeta.burnedAt ?? Date.now(),
+          enc: undefined,
+        }
+        message.content = ''
+        message.status = 'burned'
+      })
+    })
   }
 
   /** 按 msgId 在所有会话里找到消息并就地修改（file:state 终态的落点）。 */
@@ -373,8 +404,12 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  /** 会话列表摘要：文本取正文，文件/图片用前缀形态（FR-M1、FR-FL8）。 */
+  /** 会话列表摘要：闪照写 `[闪照]`，文本取正文，文件/图片用前缀形态（FR-M1、FR-FL8、FR-B10）。 */
   function previewOfMessage(message: StoredMessage): string {
+    // 闪照摘要不能带任何内容线索（正文、文件名都不行）——摘要会被展示在
+    // 锁屏预览、列表里，而这正是闪照要防的位置。
+    if (message.burnMeta) return '[闪照]'
+
     if (message.msgType === 'file' || message.msgType === 'image') {
       const prefix = message.msgType === 'image' ? '[图片]' : '[文件]'
       return `${prefix} ${message.fileMeta?.name ?? ''}`.trim()
@@ -385,7 +420,15 @@ export const useChatStore = defineStore('chat', () => {
   /** 本地先上屏一条文件卡片（发送受理成功后，进度由事件驱动）。 */
   function appendLocalFile(
     peerId: string,
-    card: { msgId: string; ts: number; name: string; size: number; fileId: number; msgType: MessageKind },
+    card: {
+      msgId: string
+      ts: number
+      name: string
+      size: number
+      fileId: number
+      msgType: MessageKind
+      burn?: boolean
+    },
   ): void {
     const items = messages.value[peerId] ?? (messages.value[peerId] = [])
     items.push({
@@ -396,6 +439,7 @@ export const useChatStore = defineStore('chat', () => {
       ts: card.ts,
       status: 'sending',
       msgType: card.msgType,
+      ...(card.burn ? { burnMeta: {} } : {}),
       fileMeta: {
         name: card.name,
         size: card.size,
@@ -407,16 +451,31 @@ export const useChatStore = defineStore('chat', () => {
       },
     })
 
-    touchLocalSummary(peerId, card.ts, previewOfMessage({
-      msgId: card.msgId,
-      convId: peerId,
-      direction: 'out',
-      content: '',
-      ts: card.ts,
-      status: 'sending',
-      msgType: card.msgType,
-      fileMeta: { name: card.name, size: card.size, sha256: '', chunkSize: 65536, fileId: card.fileId, state: 'offered', transferred: 0 },
-    }), 0)
+    touchLocalSummary(
+      peerId,
+      card.ts,
+      card.burn
+        ? '[闪照]'
+        : previewOfMessage({
+            msgId: card.msgId,
+            convId: peerId,
+            direction: 'out',
+            content: '',
+            ts: card.ts,
+            status: 'sending',
+            msgType: card.msgType,
+            fileMeta: {
+              name: card.name,
+              size: card.size,
+              sha256: '',
+              chunkSize: 65536,
+              fileId: card.fileId,
+              state: 'offered',
+              transferred: 0,
+            },
+          }),
+      0,
+    )
   }
 
   return {

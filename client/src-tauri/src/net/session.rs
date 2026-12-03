@@ -40,12 +40,13 @@ use peerline_protocol::msg::{
 };
 
 use super::p2p::{P2pInbound, P2pSession, P2pWriter, SelfProfile};
+use crate::crypto;
 use crate::net::file::{
     digest_hex, is_image_name, new_file_id, sanitize_file_name, sha256_of_file, CHUNK_SIZE,
     EVENT_MIN_INTERVAL, EVENT_MIN_STEP, MAX_FILE_SIZE, OFFER_TIMEOUT,
 };
 use crate::store::files::FileCacheRecord;
-use crate::store::local::{FileMeta, MessageStatus, StoredMessage};
+use crate::store::local::{BurnMeta, EncBlob, FileMeta, MessageStatus, StoredMessage};
 use crate::store::LocalStore;
 
 /// 单条文本上限（FR-M2）。超长在客户端就拒，不产生网络请求。
@@ -59,6 +60,12 @@ pub const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 队列里一次取多少条补发。取太多会让"中途断线"时已标记的状态过于乐观。
 const FLUSH_BATCH: i64 = 50;
+
+/// 会话列表里闪照的摘要。不含正文、不含文件名（FR-B10）。
+pub const BURN_PREVIEW: &str = "[闪照]";
+
+/// 闪照算法标识（写进 `enc.alg`，方便以后换算法时能识别旧数据）。
+const BURN_ALG: &str = "A256GCM";
 
 /// 会话层对外事件。`events.rs` 负责翻成 `域:动作` 的 Tauri 事件。
 #[derive(Debug, Clone)]
@@ -165,6 +172,10 @@ pub enum SendError {
     /// 本地库写入失败。**不降级为"直接发"**：先落库再发是硬顺序。
     #[error("本地库写入失败：{0}")]
     Storage(String),
+
+    /// 闪照要求对方在线（FR-B11）：发出即焚，没有原文可供补发。
+    #[error("闪照需要对方在线")]
+    BurnRequiresOnline,
 }
 
 /// 文件传输的键：`(对端 userId, fileId)`。
@@ -238,6 +249,18 @@ struct IncomingOffer {
     name: String,
     size: u64,
     sha256: String,
+    /// 闪照图片的解密材料；普通文件为 `None`。
+    burn: Option<BurnCipher>,
+}
+
+/// 一份闪照的原始 key / iv（32 + 8 字节）。
+///
+/// 不用 `Vec<u8>` 是为了让"长度不对"在构造处就被拒绝——每次用到 key 的地方
+/// 再校验一遍长度，迟早有一处忘了。
+#[derive(Debug, Clone, Copy)]
+struct BurnCipher {
+    key: [u8; crypto::KEY_LEN],
+    iv: [u8; crypto::IV_LEN],
 }
 
 /// 接收中的文件上下文。块按序写入 `.part`，哈希随写随算。
@@ -265,6 +288,8 @@ struct RecvContext {
     name: String,
     size: u64,
     expected_sha: String,
+    /// 闪照图片：逐块解密后再算哈希、写密文；普通文件为 `None`。
+    burn: Option<BurnCipher>,
 }
 
 impl RecvContext {
@@ -529,16 +554,62 @@ impl P2pHub {
                     return;
                 };
 
+                let burn = text.burn == Some(true);
+
+                // 已焚毁的重投：只回 ACK。这一步必须在 `insert_message` 去重之前——
+                // 去重只能拦住"已存在"，而这里的记录存在但已被清空，
+                // 走正常路径会把一条空的闪照重新上屏（"已销毁的消息复活"）。
+                if burn {
+                    match store.is_burned(&owner, &text.msg_id).await {
+                        Ok(true) => {
+                            let ack = P2pMsg::Ack(Ack {
+                                msg_id: text.msg_id,
+                                ts: now_millis(),
+                            });
+                            let _ = writer.lock().await.send(&ack).await;
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            // 查不出来就不 ACK：宁可让对方重试一次，
+                            // 也不能在不确定是否已焚毁时把明文重新落库。
+                            eprintln!("[peerline] 闪照焚毁状态查询失败（{peer_id}）：{err}");
+                            return;
+                        }
+                    }
+                }
+
+                // 闪照：落库时**就地加密**，明文一刻都不进库（protocol §8.2）。
+                // 失败按"没收下"处理（不 ACK），而不是退化成明文存库。
+                let burn_meta = if burn {
+                    match encrypt_incoming_text(&text.content, text.reveal_sec) {
+                        Ok(meta) => Some(meta),
+                        Err(err) => {
+                            eprintln!("[peerline] 闪照加密失败，拒绝 ACK（{peer_id}）：{err}");
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 let stored = StoredMessage {
                     msg_id: text.msg_id.clone(),
                     conv_id: peer_id.to_owned(),
                     direction: "in".to_owned(),
-                    content: text.content.clone(),
+                    // 闪照的 content 必须为空：遮罩按 `enc.len` 铺块，
+                    // DOM 与库里都不该出现原文。
+                    content: if burn {
+                        String::new()
+                    } else {
+                        text.content.clone()
+                    },
                     ts: text.ts,
                     status: MessageStatus::Delivered.as_str().to_owned(),
 
                     msg_type: "text".to_owned(),
                     file_meta: None,
+                    burn_meta,
                 };
 
                 match store.insert_message(&owner, &stored).await {
@@ -550,7 +621,11 @@ impl P2pHub {
                         );
                     }
                     Ok(true) => {
-                        let preview = preview_of(&text.content);
+                        let preview = if burn {
+                            BURN_PREVIEW.to_owned()
+                        } else {
+                            preview_of(&text.content)
+                        };
                         let _ = store
                             .touch_conversation(&owner, peer_id, text.ts, &preview, 1)
                             .await;
@@ -634,11 +709,16 @@ impl P2pHub {
     ///
     /// 在线：落库 `sending` → 发帧 → 等 `ACK`（10 秒）→ `delivered` / `failed`。
     /// 离线：落库 `queued`，等对方上线由 [`Self::flush_queue`] 补发。
+    ///
+    /// `burn=true` 时是本端**发出即焚**：原文从不落库（`content` 存空），
+    /// `ACK` 到就把状态推到 `burned`（D9：发送方只留占位）。
+    /// 闪照**不允许离线发送**——补发的前提是原文还在，而原文在发出那一刻就没了。
     pub async fn send_text(
         &self,
         peer_id: &str,
         content: &str,
         msg_id: Option<String>,
+        burn: bool,
     ) -> Result<SendOutcome, SendError> {
         let owner = self.owner_id().await.ok_or(SendError::NotLoggedIn)?;
 
@@ -662,9 +742,17 @@ impl P2pHub {
         // 后端自己生成的话，事件到达时前端没有那个 id，气泡会永远停在 `sending`。
         let msg_id = msg_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let ts = now_millis();
+        // 揭开时长在**发送侧**算一次下发（protocol §8.2）：接收方重算会出现
+        // "两端倒计时不一样"这种没法归因的差异。
+        let reveal_sec = burn.then(|| crate::crypto::reveal_sec_for(len));
         let link = self.links.lock().await.get(peer_id).cloned();
 
         let Some(link) = link else {
+            // 闪照不进离线队列（FR-B11）：队列里躺一条"已焚毁原文"是逻辑矛盾，
+            // 而补发发出的内容早就不存在了。直接给界面一个明确的拒绝。
+            if burn {
+                return Err(SendError::BurnRequiresOnline);
+            }
             // 离线：入队。上限在入队**前**检查，不是入队后回滚。
             return self.enqueue(&owner, peer_id, &content, ts, msg_id).await;
         };
@@ -675,12 +763,19 @@ impl P2pHub {
             msg_id: msg_id.clone(),
             conv_id: peer_id.to_owned(),
             direction: "out".to_owned(),
-            content: content.clone(),
+            // 发出即焚：本端也不留原文（D9）。气泡只显示"已发送（不可查看）"。
+            content: if burn { String::new() } else { content.clone() },
             ts,
             status: MessageStatus::Sending.as_str().to_owned(),
 
             msg_type: "text".to_owned(),
             file_meta: None,
+            // 发送方没有密文可存：它只需要"这是一条闪照 + 多久后焚毁"。
+            burn_meta: burn.then_some(BurnMeta {
+                burned_at: None,
+                reveal_sec,
+                enc: None,
+            }),
         };
 
         if let Some(store) = self.store().await {
@@ -688,7 +783,11 @@ impl P2pHub {
                 .insert_message(&owner, &stored)
                 .await
                 .map_err(|err| SendError::Storage(err.to_string()))?;
-            let preview = preview_of(&content);
+            let preview = if burn {
+                BURN_PREVIEW.to_owned()
+            } else {
+                preview_of(&content)
+            };
             let _ = store
                 .touch_conversation(&owner, peer_id, ts, &preview, 0)
                 .await;
@@ -699,17 +798,18 @@ impl P2pHub {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.pending.lock().await.insert(msg_id.clone(), reply_tx);
 
+        // 帧里仍是明文：链路已 TLS（protocol §8.2）。加密只发生在**接收方落库**这一步。
         let frame = P2pMsg::Text(Text {
             msg_id: msg_id.clone(),
             ts,
             content: content.clone(),
-            burn: None,
-            reveal_sec: None,
+            burn: burn.then_some(true),
+            reveal_sec,
         });
 
         if link.writer.lock().await.send(&frame).await.is_err() {
             self.pending.lock().await.remove(&msg_id);
-            self.settle(&owner, peer_id, &msg_id, MessageStatus::Failed)
+            self.settle_text(&owner, peer_id, &msg_id, MessageStatus::Failed, burn)
                 .await;
             return Ok(SendOutcome::Failed {
                 msg_id,
@@ -719,14 +819,16 @@ impl P2pHub {
 
         match timeout(ACK_TIMEOUT, reply_rx).await {
             Ok(Ok(())) => {
-                self.settle(&owner, peer_id, &msg_id, MessageStatus::Delivered)
+                self.settle_text(&owner, peer_id, &msg_id, MessageStatus::Delivered, burn)
                     .await;
                 Ok(SendOutcome::Delivered { msg_id })
             }
             // 超时或回执通道被丢弃：都不算送达。
             _ => {
                 self.pending.lock().await.remove(&msg_id);
-                self.settle(&owner, peer_id, &msg_id, MessageStatus::Failed)
+                // D9：闪照超时也焚毁（原文本来就没留），只是状态标成 failed——
+                // "以为发了其实没发"比"看到发送失败"更糟。
+                self.settle_text(&owner, peer_id, &msg_id, MessageStatus::Failed, burn)
                     .await;
                 Ok(SendOutcome::Failed {
                     msg_id,
@@ -734,6 +836,30 @@ impl P2pHub {
                 })
             }
         }
+    }
+
+    /// 文本消息的状态收尾。闪照多一步：把 `burnedAt` 打上（发出即焚）。
+    async fn settle_text(
+        &self,
+        owner: &str,
+        peer_id: &str,
+        msg_id: &str,
+        status: MessageStatus,
+        burn: bool,
+    ) {
+        if let Some(store) = self.store().await {
+            if burn {
+                if let Err(err) = store.mark_burned(owner, msg_id, status).await {
+                    // 库写不进时不能静默：原文没留，但"已焚毁"也没记上，
+                    // 重启后这条会显示成"发送中"，用户会以为还能再发一次。
+                    eprintln!("[peerline] 闪照焚毁状态落库失败（{msg_id}）：{err}");
+                }
+            } else if let Err(err) = store.mark_status(owner, msg_id, status).await {
+                eprintln!("[peerline] 消息状态落库失败（{msg_id}）：{err}");
+            }
+        }
+
+        self.emit_status(peer_id, msg_id, status);
     }
 
     /// 入队（对方不在线）。
@@ -770,6 +896,8 @@ impl P2pHub {
 
             msg_type: "text".to_owned(),
             file_meta: None,
+            // 闪照在 `send_text` 里就被挡在入队之前了，这里恒为普通消息。
+            burn_meta: None,
         };
 
         store
@@ -918,6 +1046,7 @@ impl P2pHub {
         &self,
         peer_id: &str,
         path: &str,
+        burn: bool,
     ) -> Result<SendFileStart, SendFileError> {
         let owner = self.owner_id().await.ok_or(SendFileError::NotLoggedIn)?;
         let store = self
@@ -967,6 +1096,14 @@ impl P2pHub {
             "file"
         };
 
+        // 闪照：每条消息一把新 key + 一个随机 iv 前缀（protocol §8.1）。
+        // key 随 OFFER 明文下发（链路已 TLS），不额外做密钥交换——
+        // 目的只是"磁盘上不留明文"，见 crypto.rs 头部的边界说明。
+        let burn_cipher = burn.then(|| BurnCipher {
+            key: crypto::generate_key(),
+            iv: crypto::generate_iv(),
+        });
+
         // fileId 进程内唯一：与所有在途表的键比对，冲突就换一个
         //（u32 随机空间 43 亿，重试 8 次后仍撞的概率约等于 0）。
         let file_id = {
@@ -1008,14 +1145,32 @@ impl P2pHub {
                 transferred: 0,
                 local_path: Some(path.to_owned()),
             }),
+            // 发送方只留 key/iv 与"这是闪照"的标记：它的源文件是用户自己的，
+            // 但气泡要显示成"闪照 · 已发送（不可查看）"。
+            burn_meta: burn_cipher.map(|cipher| BurnMeta {
+                burned_at: None,
+                reveal_sec: None,
+                enc: Some(EncBlob {
+                    alg: BURN_ALG.to_owned(),
+                    cipher: None,
+                    key: crypto::to_base64(&cipher.key),
+                    iv: crypto::to_base64(&cipher.iv),
+                    len: 0,
+                }),
+            }),
         };
 
         store
             .insert_message(&owner, &stored)
             .await
             .map_err(|err| SendFileError::Storage(err.to_string()))?;
+        let preview = if burn {
+            BURN_PREVIEW.to_owned()
+        } else {
+            file_preview(&name, msg_type)
+        };
         let _ = store
-            .touch_conversation(&owner, peer_id, ts, &file_preview(&name, msg_type), 0)
+            .touch_conversation(&owner, peer_id, ts, &preview, 0)
             .await;
 
         let key = (peer_id.to_owned(), file_id);
@@ -1040,9 +1195,9 @@ impl P2pHub {
             size,
             sha256: sha_hex.clone(),
             chunk_size: CHUNK_SIZE as u32,
-            burn: None,
-            aes_key: None,
-            iv: None,
+            burn: burn.then_some(true),
+            aes_key: burn_cipher.map(|cipher| crypto::to_base64(&cipher.key)),
+            iv: burn_cipher.map(|cipher| crypto::to_base64(&cipher.iv)),
         });
 
         if link.writer.lock().await.send(&offer).await.is_err() {
@@ -1070,6 +1225,7 @@ impl P2pHub {
                 task_writer,
                 reply_rx,
                 transfer,
+                burn_cipher,
             )
             .await;
         });
@@ -1099,9 +1255,34 @@ impl P2pHub {
         writer: Arc<Mutex<P2pWriter>>,
         reply_rx: oneshot::Receiver<FileReply>,
         transfer: Arc<ActiveTransfer>,
+        burn_cipher: Option<BurnCipher>,
     ) {
         let owner = self.owner_id().await;
         let store = self.store().await;
+
+        // 闪照：从第一块开始就加密。`SealSession` 会拒绝跳号的 seq，
+        // 所以 nonce 重用在发送侧是结构性避免的，不靠调用方自觉。
+        let mut seal = match burn_cipher {
+            Some(cipher) => match crypto::SealSession::new(&cipher.key, &cipher.iv) {
+                Ok(seal) => Some(seal),
+                Err(err) => {
+                    eprintln!("[peerline] 闪照加密会话创建失败：{err}");
+                    self.settle_outgoing(
+                        &owner,
+                        &store,
+                        &peer_id,
+                        &msg_id,
+                        file_id,
+                        crate::net::file::FileState::Failed,
+                        Some("io_error"),
+                    )
+                    .await;
+                    self.unregister(&peer_id, file_id, &transfer).await;
+                    return;
+                }
+            },
+            None => None,
+        };
 
         // ---- 等 ACCEPT（60 秒，协议 §4.3）----
         let reply = tokio::select! {
@@ -1252,9 +1433,27 @@ impl P2pHub {
                 }
             };
 
-            let mut body = Vec::with_capacity(FileChunkHeader::LEN + read);
+            // 闪照：把这一块明文加密后再上路。`seq` 就是密文的 nonce 后半段，
+            // 与接收方的解密序号天然一致（协议 §8.1）。
+            //
+            // 密文按块分配（64 KiB 一块）：传 20 MB 也只有 320 次分配，
+            // 相对网络与磁盘可以忽略；换成一个复用缓冲会让借用关系绕起来。
+            let sealed = match seal.as_mut() {
+                Some(seal) => match seal.seal(seq, &buffer[..read]) {
+                    Ok(sealed) => Some(sealed),
+                    Err(err) => {
+                        eprintln!("[peerline] 闪照分块加密失败（seq={seq}）：{err}");
+                        failure = Some(("io_error", None));
+                        break;
+                    }
+                },
+                None => None,
+            };
+            let payload: &[u8] = sealed.as_deref().unwrap_or(&buffer[..read]);
+
+            let mut body = Vec::with_capacity(FileChunkHeader::LEN + payload.len());
             body.extend_from_slice(&FileChunkHeader { file_id, seq }.encode());
-            body.extend_from_slice(&buffer[..read]);
+            body.extend_from_slice(payload);
 
             if writer
                 .lock()
@@ -1408,10 +1607,17 @@ impl P2pHub {
         }
 
         // `.part` 与正式文件同目录（同一文件系统内 rename 才是原子的）：
-        // `<files_dir>/<sha16>/<名字>.part`。
-        let dir = crate::config::files_dir().join(&offer.sha256[..16.min(offer.sha256.len())]);
+        // 普通文件 `<files_dir>/<sha16>/<名字>.part`；
+        // 闪照 `<files_dir>/<sha16>/<sha16>.part` —— 半截的是密文，
+        // 文件名里不该出现用户的原文件名（"截图.png.part" 本身就泄露了内容性质）。
+        let sha_prefix = &offer.sha256[..16.min(offer.sha256.len())];
+        let dir = crate::config::files_dir().join(sha_prefix);
         std::fs::create_dir_all(&dir).map_err(|err| format!("创建目录失败：{err}"))?;
-        let part_path = dir.join(format!("{}.part", offer.name));
+        let part_path = if offer.burn.is_some() {
+            dir.join(format!("{sha_prefix}.part"))
+        } else {
+            dir.join(format!("{}.part", offer.name))
+        };
 
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -1435,6 +1641,7 @@ impl P2pHub {
             name: offer.name.clone(),
             size: offer.size,
             expected_sha: offer.sha256.clone(),
+            burn: offer.burn,
         };
 
         self.receiving.lock().await.insert(key, ctx);
@@ -1565,15 +1772,31 @@ impl P2pHub {
                 .await;
             return;
         }
-        // 闪照图片走加密通道，T4.8 才接入；先明确拒绝而不是静默当普通文件收。
-        if offer.burn == Some(true) || offer.aes_key.is_some() {
+        // 闪照：`burn=true` 必须同时带 key/iv；带了 key 却不标 burn 也是协议违规。
+        // 两种残缺组合都直接拒收——"半加密"的文件收下来既不能看也不能验，
+        // 而静默当普通文件收会让界面显示一张永远打不开的图。
+        let burn_cipher = if offer.burn == Some(true) {
+            match burn_cipher_of(&offer) {
+                Ok(cipher) => Some(cipher),
+                Err(reason) => {
+                    let _ = writer
+                        .lock()
+                        .await
+                        .send(&P2pMsg::FileError(reject(reason)))
+                        .await;
+                    return;
+                }
+            }
+        } else if offer.aes_key.is_some() || offer.iv.is_some() {
             let _ = writer
                 .lock()
                 .await
                 .send(&P2pMsg::FileError(reject("protocol_violation")))
                 .await;
             return;
-        }
+        } else {
+            None
+        };
 
         // 重复提议（同 key 在途）：静默丢弃，不重复落库。
         if self.transfers.lock().await.contains_key(&key)
@@ -1630,14 +1853,32 @@ impl P2pHub {
                 transferred: 0,
                 local_path: None,
             }),
+            // 接收方拿到的是 key/iv，密文还在路上（`cipher` 为空）。
+            // 真正能解开的条件由 `reveal_burn_image` 校验。
+            burn_meta: burn_cipher.map(|cipher| BurnMeta {
+                burned_at: None,
+                reveal_sec: None,
+                enc: Some(EncBlob {
+                    alg: BURN_ALG.to_owned(),
+                    cipher: None,
+                    key: crypto::to_base64(&cipher.key),
+                    iv: crypto::to_base64(&cipher.iv),
+                    len: 0,
+                }),
+            }),
         };
 
         match store.insert_message(&owner, &stored).await {
             // false = 对端重发了同一提议：不重复上屏。
             Ok(false) => return,
             Ok(true) => {
+                let preview = if burn_cipher.is_some() {
+                    BURN_PREVIEW.to_owned()
+                } else {
+                    file_preview(&name, msg_type)
+                };
                 let _ = store
-                    .touch_conversation(&owner, peer_id, ts, &file_preview(&name, msg_type), 1)
+                    .touch_conversation(&owner, peer_id, ts, &preview, 1)
                     .await;
                 let _ = self.events.send(MsgEvent::New {
                     peer_id: peer_id.to_owned(),
@@ -1663,6 +1904,7 @@ impl P2pHub {
                 name,
                 size: offer.size,
                 sha256: offer.sha256,
+                burn: burn_cipher,
             },
         );
     }
@@ -1722,7 +1964,12 @@ impl P2pHub {
         }
 
         // 块超长：改过的客户端才会发，按协议违规断这条传输。
-        if data.len() > CHUNK_SIZE {
+        // 闪照的密文块 = 明文块 + 16 字节 tag，上限要一起放宽。
+        let max_block = match ctx.burn {
+            Some(_) => CHUNK_SIZE + crypto::TAG_LEN,
+            None => CHUNK_SIZE,
+        };
+        if data.len() > max_block {
             let msg_id = ctx.msg_id.clone();
             ctxs.remove(&key);
             drop(ctxs);
@@ -1738,6 +1985,39 @@ impl P2pHub {
                 "[peerline] 乱序块（{} 期望 {} 实际 {}），丢弃",
                 ctx.name, ctx.expected_seq, header.seq
             );
+            return;
+        }
+
+        // 闪照：先解出明文用于哈希校验，但**写盘的仍是密文**。
+        // `sha256` 按明文算（protocol §8.1）——按密文算只能证明"没被改"，
+        // 证明不了"解出来是不是原来那张图"。
+        let mut decrypt_failed = false;
+        let plain: Option<Vec<u8>> = match ctx.burn {
+            Some(cipher) => match crypto::open_chunk(&cipher.key, &cipher.iv, header.seq, &data) {
+                Ok(plain) => Some(plain),
+                Err(err) => {
+                    eprintln!(
+                        "[peerline] 闪照解密失败（{} seq={}）：{err}",
+                        ctx.name, header.seq
+                    );
+                    decrypt_failed = true;
+                    None
+                }
+            },
+            None => None,
+        };
+
+        // 解密失败的收尾放在借用结束之后：`ctxs.remove` 需要 `&mut ctxs`，
+        // 而在 `match ctx.burn` 的表达式内部调用会与 `ctx` 的借用冲突。
+        if decrypt_failed {
+            let msg_id = ctx.msg_id.clone();
+            let name = ctx.name.clone();
+            ctxs.remove(&key);
+            drop(ctxs);
+            eprintln!("[peerline] 丢弃损坏的闪照（{name}）");
+            // tag 不对就是密文坏了：不重试（重试还是坏的）。
+            self.fail_inbound(peer_id, &msg_id, header.file_id, "decrypt_failed")
+                .await;
             return;
         }
 
@@ -1757,8 +2037,8 @@ impl P2pHub {
             return;
         }
 
-        ctx.sha.update(&data);
-        ctx.transferred += data.len() as u64;
+        ctx.sha.update(plain.as_deref().unwrap_or(&data));
+        ctx.transferred += plain.as_deref().map_or(data.len(), |value| value.len()) as u64;
         ctx.expected_seq += 1;
 
         let now = Instant::now();
@@ -1832,7 +2112,14 @@ impl P2pHub {
             .parent()
             .expect(".part 必有父目录")
             .to_path_buf();
-        let final_path = dir.join(&ctx.name);
+        // 闪照的落盘形态是**密文**：`<sha16>.burn`，永远不会出现明文文件名，
+        // 也不会写明文（FR-B6）。普通文件保持原名。
+        let final_path = if ctx.burn.is_some() {
+            let prefix = &ctx.expected_sha[..16.min(ctx.expected_sha.len())];
+            dir.join(format!("{prefix}.burn"))
+        } else {
+            dir.join(&ctx.name)
+        };
         if let Err(err) = std::fs::rename(&ctx.part_path, &final_path) {
             eprintln!("[peerline] 文件转正失败（{}）：{err}", ctx.name);
             let _ = std::fs::remove_file(&ctx.part_path);
@@ -2147,6 +2434,64 @@ impl P2pHub {
 ///
 /// 截 40 字符并压平换行：列表每行只放得下一行字，把整段消息塞进摘要字段
 /// 会让列表页每次加载都要传几 KB 无用文本。
+/// 从 OFFER 里取出并校验闪照的 key / iv。
+///
+/// `Err` 里的字符串直接进 `FILE_ERROR.reason`，所以用协议里已有的枚举值
+/// （`protocol_violation`），不发明新 reason。
+fn burn_cipher_of(offer: &FileOffer) -> Result<BurnCipher, &'static str> {
+    let key_b64 = offer.aes_key.as_deref().ok_or("protocol_violation")?;
+    let iv_b64 = offer.iv.as_deref().ok_or("protocol_violation")?;
+
+    let key = crypto::from_base64(key_b64).map_err(|_| "protocol_violation")?;
+    let iv = crypto::from_base64(iv_b64).map_err(|_| "protocol_violation")?;
+
+    if key.len() != crypto::KEY_LEN || iv.len() != crypto::IV_LEN {
+        return Err("protocol_violation");
+    }
+
+    let mut key_bytes = [0u8; crypto::KEY_LEN];
+    key_bytes.copy_from_slice(&key);
+    let mut iv_bytes = [0u8; crypto::IV_LEN];
+    iv_bytes.copy_from_slice(&iv);
+
+    Ok(BurnCipher {
+        key: key_bytes,
+        iv: iv_bytes,
+    })
+}
+
+/// 把一条收到的闪照明文就地加密成落库形态。
+///
+/// 单独抽出来是为了让 `handle_inbound` 的文本分支保持可读，并且让"加密失败就拒收"
+/// 这条路径只写一次。返回 `BurnMeta` 里 `burned_at` 为空（还没看过）。
+fn encrypt_incoming_text(
+    plain: &str,
+    reveal_sec: Option<u8>,
+) -> Result<BurnMeta, crypto::CryptoError> {
+    // 每条消息一把新 key：nonce 空间就永远不用考虑跨消息重用。
+    let key = crypto::generate_key();
+    let iv = crypto::generate_iv();
+
+    let mut seal = crypto::SealSession::new(&key, &iv)?;
+    let cipher = seal.seal_first(plain.as_bytes())?;
+
+    Ok(BurnMeta {
+        burned_at: None,
+        // 发送方下发了就用它的，没下发才按同一公式补算（老客户端容错）。
+        reveal_sec: Some(
+            reveal_sec.unwrap_or_else(|| crypto::reveal_sec_for(plain.chars().count())),
+        ),
+        enc: Some(EncBlob {
+            alg: BURN_ALG.to_owned(),
+            cipher: Some(crypto::to_base64(&cipher)),
+            key: crypto::to_base64(&key),
+            iv: crypto::to_base64(&iv),
+            // 遮罩按这个数铺块；`content` 是空的，没有别处能拿到它。
+            len: plain.chars().count() as i64,
+        }),
+    })
+}
+
 fn preview_of(content: &str) -> String {
     let flat: String = content.chars().take(40).collect();
     flat.replace('\n', " ")

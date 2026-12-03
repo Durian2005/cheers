@@ -246,7 +246,14 @@ export async function friendList(): Promise<ListReply<FriendItem>> {
  * 已读回执是 `read`，M4 才落地。界面上把两者混成一句话，会让用户以为
  * 对方看过消息，而实际上可能只是程序收下了。
  */
-export type MessageStatus = 'queued' | 'sending' | 'delivered' | 'failed' | 'read'
+export type MessageStatus =
+  | 'queued'
+  | 'sending'
+  | 'delivered'
+  | 'failed'
+  | 'read'
+  /** 闪照已焚毁：本地只剩占位，`content` 与 `enc` 都已清空。 */
+  | 'burned'
 
 /** 一条本地消息。 */
 export interface StoredMessage {
@@ -265,6 +272,36 @@ export interface StoredMessage {
   msgType?: MessageKind
   /** 文件元数据；文本消息没有。 */
   fileMeta?: FileMeta
+  /** 闪照元数据；普通消息没有（存在即 `burn=true`）。 */
+  burnMeta?: BurnMeta
+}
+
+/**
+ * 闪照加密材料（data-model §3.1 `enc`）。
+ *
+ * `key` 与密文在同一台机器上（ADR-010）：这不是防本机的加密，
+ * 目的是"库里、磁盘上搜不到明文"。
+ */
+export interface EncBlob {
+  /** 算法标识，目前恒为 `A256GCM`。 */
+  alg: string
+  /** 文字闪照的密文（Base64，含 GCM tag）；图片闪照没有。 */
+  cipher?: string
+  /** AES-256 密钥（Base64）。 */
+  key: string
+  /** nonce 随机前缀（Base64）。 */
+  iv: string
+  /** 明文字符数（遮罩按它铺块）。 */
+  len: number
+}
+
+/** 一条闪照的本地状态。`burnedAt` 非空即已焚毁。 */
+export interface BurnMeta {
+  burnedAt?: number
+  /** 揭开时长（秒），发送方算好下发。 */
+  revealSec?: number
+  /** 解密材料；焚毁后消失。 */
+  enc?: EncBlob
 }
 
 /** 会话列表一行（服务端不参与，来自本地库）。 */
@@ -320,9 +357,10 @@ export async function sendText(
   friendId: string,
   content: string,
   msgId: string,
+  burn = false,
 ): Promise<SendResult> {
   if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
-  return invoke<SendResult>('send_text', { friendId, content, msgId })
+  return invoke<SendResult>('send_text', { friendId, content, msgId, burn })
 }
 
 /**
@@ -429,9 +467,13 @@ export interface ImagePreviewResult {
  * 发送一个文件（FR-FL1）。超过 200 MB 在 Rust 侧就被拒（FR-FL7）。
  * 受理后传输在后台进行，卡片状态由 `file:progress` / `file:state` 事件驱动。
  */
-export async function sendFile(friendId: string, path: string): Promise<FileSendResult> {
+export async function sendFile(
+  friendId: string,
+  path: string,
+  burn = false,
+): Promise<FileSendResult> {
   if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
-  return invoke<FileSendResult>('send_file', { friendId, path })
+  return invoke<FileSendResult>('send_file', { friendId, path, burn })
 }
 
 /** 同意接收（FR-FL2）。 */
@@ -616,4 +658,68 @@ export async function appVersion(): Promise<string | null> {
   if (!inTauri()) return null
   const { getVersion } = await import('@tauri-apps/api/app')
   return getVersion()
+}
+
+// ---------------------------------------------------------------------------
+// 闪照（T4.7–T4.9）。明文只经这些命令的返回值进入界面，不进事件流。
+// ---------------------------------------------------------------------------
+
+/** 揭开文字闪照的返回。`code` 为 `burned` 表示已销毁（不是错误）。 */
+export interface RevealTextResult {
+  ok: boolean
+  /** `not_burn` / `burned` / `missing_key` / `decrypt_failed` / `storage` / `not_logged_in`。 */
+  code?: string
+  message?: string
+  /** 明文。只在这一刻存在于前端内存。 */
+  content?: string
+  revealSec?: number
+}
+
+/** 焚毁结果。`cleanup_failed` = 库里已标记销毁，但磁盘密文没删掉。 */
+export interface BurnResult {
+  ok: boolean
+  code?: string
+  message?: string
+}
+
+/** 揭开一条文字闪照（FR-B3）。 */
+export async function revealBurnText(msgId: string): Promise<RevealTextResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行' }
+  return invoke<RevealTextResult>('reveal_burn_text', { msgId })
+}
+
+/**
+ * 揭开一张图片闪照（FR-B5）。返回 `data:image/...;base64,…`。
+ * `burned` / `decrypt_failed` / `not_ready` 各自对应界面上不同的一句话。
+ */
+export async function revealBurnImage(msgId: string): Promise<ImagePreviewResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri' }
+  return invoke<ImagePreviewResult>('reveal_burn_image', { msgId })
+}
+
+/** 焚毁一条闪照（FR-B4）。幂等：重复调用不会把焚毁时间往后推。 */
+export async function burnMessage(msgId: string): Promise<BurnResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri' }
+  return invoke<BurnResult>('burn_message', { msgId })
+}
+
+/** 启动时清理：24h 未查看的闪照 + 上次没删干净的密文。 */
+export interface PurgeResult {
+  ok: boolean
+  code?: string
+  purged: number
+  cleaned: number
+  failed: number
+}
+
+export async function purgeExpiredBurns(): Promise<PurgeResult> {
+  if (!inTauri()) return { ok: false, code: 'not_in_tauri', purged: 0, cleaned: 0, failed: 0 }
+  return invoke<PurgeResult>('purge_expired_burns')
+}
+
+/** `burn:burned` 事件载荷：后端完成焚毁后广播，多窗口同步。 */
+export interface BurnedPayload {
+  msgId: string
+  /** 磁盘密文是否也删掉了（false 时界面要如实提示）。 */
+  cleaned: boolean
 }

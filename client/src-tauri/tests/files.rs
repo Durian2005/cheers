@@ -301,7 +301,7 @@ async fn 正常传输_块到齐哈希一致_双方落库() {
 
     let start = alice
         .hub
-        .send_file("bob", path.to_string_lossy().as_ref())
+        .send_file("bob", path.to_string_lossy().as_ref(), false)
         .await
         .expect("发起传输失败");
     assert_eq!(start.total, size as u64);
@@ -378,7 +378,7 @@ async fn 接收方拒绝_发送方收到rejected_无文件落地() {
     let (path, _) = make_source("reject", CHUNK_SIZE + 11);
     let start = alice
         .hub
-        .send_file("bob", path.to_string_lossy().as_ref())
+        .send_file("bob", path.to_string_lossy().as_ref(), false)
         .await
         .expect("发起传输失败");
 
@@ -432,7 +432,7 @@ async fn 发送方在等待期取消_双方一致取消_接收方卡片不悬挂
     let (path, _) = make_source("cancel", CHUNK_SIZE + 5);
     let start = alice
         .hub
-        .send_file("bob", path.to_string_lossy().as_ref())
+        .send_file("bob", path.to_string_lossy().as_ref(), false)
         .await
         .expect("发起传输失败");
 
@@ -489,7 +489,7 @@ async fn 超限文件_选择时就拒_不产生消息() {
 
     let result = alice
         .hub
-        .send_file("bob", path.to_string_lossy().as_ref())
+        .send_file("bob", path.to_string_lossy().as_ref(), false)
         .await;
 
     match result {
@@ -525,7 +525,7 @@ async fn 接收落盘_文件名被净化_仍在数据目录内() {
 
     let start = alice
         .hub
-        .send_file("bob", path.to_string_lossy().as_ref())
+        .send_file("bob", path.to_string_lossy().as_ref(), false)
         .await
         .expect("带穿越名的文件应被发送方净化后受理");
 
@@ -559,4 +559,144 @@ async fn 接收落盘_文件名被净化_仍在数据目录内() {
     );
 
     let _ = start;
+}
+
+/// 图片闪照（T4.8）：磁盘上只有密文、明文哈希一致、GCM 能解开。
+///
+/// 三条断言对应协议 §8.1 的三条承诺：
+/// 1. 落盘文件不是明文（连 PNG magic 都不该出现）；
+/// 2. `sha256` 按**明文**算，收发双方算出同一个值；
+/// 3. 用 OFFER 里的 key/iv 按 `seq` 解密，能还原出逐字节相同的原图。
+#[tokio::test]
+async fn 闪照图片_磁盘只有密文_明文哈希一致() {
+    ensure_files_dir();
+
+    let (Some(mut alice), Some(mut bob)) = (
+        build_peer("burn_img_alice", "alice").await,
+        build_peer("burn_img_bob", "bob").await,
+    ) else {
+        eprintln!("跳过：MongoDB 不可用");
+        return;
+    };
+
+    link(&alice, &mut bob).await;
+
+    // 跨块边界：1 整块 + 余数，最后一块的密文长度不等于整块。
+    let size = CHUNK_SIZE + 521;
+    let source_dir = std::env::temp_dir().join(format!("peerline-burn-src-{}", std::process::id()));
+    std::fs::create_dir_all(&source_dir).expect("建临时目录");
+    let path = source_dir.join("burn.png");
+
+    // 造一份"假 PNG"：真 magic + 伪随机内容。magic 用于后面的"磁盘上不该出现"断言。
+    let mut png: Vec<u8> = (0..size).map(|i| ((i * 11 + 3) % 251) as u8).collect();
+    let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    png[..8].copy_from_slice(&png_magic);
+    std::fs::write(&path, &png).expect("写源文件");
+
+    let start = alice
+        .hub
+        .send_file("bob", path.to_string_lossy().as_ref(), true)
+        .await
+        .expect("发起闪照传输失败");
+    assert_eq!(start.total, size as u64);
+
+    let (file_id, name, msg_id) = wait_offer(&mut bob.events).await;
+    assert_eq!(file_id, start.file_id);
+    assert_eq!(name, "burn.png");
+
+    // 接收方的消息必须带 flash 元数据（key/iv），否则解开无从谈起。
+    let offer_meta = bob
+        .store
+        .history("bob", "alice", None, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let burn = offer_meta.burn_meta.expect("闪照应有 burn_meta");
+    assert!(burn.enc.is_some(), "OFFER 阶段就该带上 key/iv");
+
+    bob.hub
+        .accept_file("alice", file_id)
+        .await
+        .expect("同意接收失败");
+
+    let (_, a_state, a_reason) = wait_file_state(&mut alice.events, "done").await;
+    assert_eq!(a_state, "done", "发送方终态应为 done，原因 {a_reason:?}");
+    let (_, b_state, b_reason) = wait_file_state(&mut bob.events, "done").await;
+    assert_eq!(b_state, "done", "接收方终态应为 done，原因 {b_reason:?}");
+
+    // 落库：接收方的 localPath 必须是 .burn（密文），文件名里不含原图名。
+    let received = bob
+        .store
+        .history("bob", "alice", None, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let meta = received.file_meta.as_ref().expect("应有 fileMeta");
+    let cipher_path = meta.local_path.clone().expect("应有落盘路径");
+    assert!(
+        cipher_path.ends_with(".burn"),
+        "闪照落盘应为 .burn：{cipher_path}"
+    );
+    assert!(
+        !cipher_path.contains("burn.png"),
+        "密文文件名里不该出现原文件名：{cipher_path}"
+    );
+
+    let cipher = std::fs::read(&cipher_path).expect("密文应存在");
+    let blocks = size.div_ceil(CHUNK_SIZE);
+    assert_eq!(
+        cipher.len(),
+        size + blocks * peerline_client_lib::crypto::TAG_LEN,
+        "密文长度 = 明文 + 每块 16 字节 tag"
+    );
+    assert!(
+        !cipher.starts_with(&png_magic),
+        "磁盘上出现了 PNG 头 —— 说明明文落盘了"
+    );
+
+    // 用消息里的 key/iv 逐块解密，必须还原原图。
+    let enc = received
+        .burn_meta
+        .as_ref()
+        .and_then(|burn| burn.enc.clone())
+        .expect("接收方应保留解密材料");
+    let key = peerline_client_lib::crypto::from_base64(&enc.key).expect("key");
+    let iv = peerline_client_lib::crypto::from_base64(&enc.iv).expect("iv");
+
+    let mut plain = Vec::with_capacity(size);
+    let mut offset = 0usize;
+    for seq in 0..blocks {
+        let end = (offset + CHUNK_SIZE + peerline_client_lib::crypto::TAG_LEN).min(cipher.len());
+        let block =
+            peerline_client_lib::crypto::open_chunk(&key, &iv, seq as u32, &cipher[offset..end])
+                .expect("解密失败");
+        plain.extend_from_slice(&block);
+        offset = end;
+    }
+    assert_eq!(plain, png, "解密结果应与原图逐字节一致");
+
+    // 明文哈希：DONE 校验用的就是它，两端必须算出同一个值。
+    let sha = sha256_of_file(&path).await.expect("读源文件");
+    assert_eq!(
+        digest_hex(&sha),
+        meta.sha256,
+        "fileMeta.sha256 应为明文哈希"
+    );
+
+    // 发送方只留 key/iv，没有密文可存。
+    let sent = alice
+        .store
+        .history("alice", "bob", None, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let sent_burn = sent.burn_meta.expect("发送方也应是闪照");
+    assert!(
+        sent_burn
+            .enc
+            .as_ref()
+            .is_some_and(|enc| enc.cipher.is_none()),
+        "发送方不存密文"
+    );
+    let _ = msg_id;
 }

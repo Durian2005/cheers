@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod commands;
 pub mod config;
+pub mod crypto;
 pub mod events;
 pub mod net;
 pub mod store;
@@ -48,6 +49,10 @@ pub fn run() {
             commands::settings_set,
             commands::profile_update,
             commands::identity_fingerprint,
+            commands::reveal_burn_text,
+            commands::reveal_burn_image,
+            commands::burn_message,
+            commands::purge_expired_burns,
             auth::auth_register,
             auth::auth_login,
             auth::auth_logout,

@@ -9,17 +9,20 @@
  * - **状态挂在 store 上，不挂组件**。切到别的会话时，那条正在等 ACK 的消息
  *   仍然要能变成已送达（FR-M8）。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { useBurnStore } from '../stores/burn'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
 import { useSettingsStore } from '../stores/settings'
 import { pickFile, sendFile, type StoredMessage } from '../api/tauri'
 import FileCard from './FileCard.vue'
 import AvatarBadge from './AvatarBadge.vue'
+import BurnBubble from './BurnBubble.vue'
 
 const chat = useChatStore()
 const friend = useFriendStore()
 const settings = useSettingsStore()
+const burn = useBurnStore()
 
 /** 输入框内容。 */
 const draft = ref('')
@@ -27,6 +30,13 @@ const draft = ref('')
 const notice = ref('')
 /** 中文输入法是否在组词。 */
 const composing = ref(false)
+/**
+ * 下一条是否发闪照。
+ *
+ * 发送成功后自动关闭，**不记忆**上次状态：闪照是"这一条要阅后即焚"的决定，
+ * 粘在一次性和长期偏好之间会让用户在下一条消息上误发。
+ */
+const burnMode = ref(false)
 
 const scroller = ref<HTMLElement | null>(null)
 const inputEl = ref<HTMLTextAreaElement | null>(null)
@@ -51,11 +61,12 @@ const peer = computed(() => {
 const draftLength = computed(() => Array.from(draft.value).length)
 
 /** 占位文案跟随发送键设置：写死一句话会在切到 Ctrl+Enter 后变成错误提示。 */
-const placeholder = computed(() =>
-  settings.sendKey() === 'Ctrl+Enter'
+const placeholder = computed(() => {
+  if (burnMode.value) return '这条将以闪照发送：对方看一次即焚'
+  return settings.sendKey() === 'Ctrl+Enter'
     ? '输入消息，Ctrl+Enter 发送，Enter 换行'
-    : '输入消息，Enter 发送，Ctrl+Enter 换行',
-)
+    : '输入消息，Enter 发送，Ctrl+Enter 换行'
+})
 
 const tooLong = computed(() => draftLength.value > MAX_CHARS)
 
@@ -186,7 +197,12 @@ async function submit(): Promise<void> {
   if (el) el.style.height = 'auto'
 
   await scrollToBottom()
-  const result = await chat.send(peerId, content)
+  const wasBurn = burnMode.value
+  const result = await chat.send(peerId, content, wasBurn)
+
+  // 发出去就关掉开关：下一条默认是普通消息。
+  // 闪照那条失败时也关——它已经不在队列里（闪照不允许离线），重试没有意义。
+  if (wasBurn) burnMode.value = false
 
   if (!result.ok && result.message) {
     // 失败不吞：把后端给的原因写在输入区上方，同时气泡本身也会变「未送达」。
@@ -209,8 +225,16 @@ async function pickAndSendFile(): Promise<void> {
   const path = await pickFile()
   if (!path) return // 用户取消选择，不算错误
 
+  // 闪照只对图片有意义（FR-B5）：普通文件没有"看一眼就烧"的语义，
+  // 硬当闪照发会让接收方拿到一份打不开的加密二进制。
+  // 这里不静默降级，而是在提示里说清"已按普通文件发送"。
+  const asBurn = burnMode.value && isImagePath(path)
+  if (burnMode.value && !asBurn) {
+    notice.value = '闪照只能发图片，已按普通文件发送'
+  }
+
   await scrollToBottom()
-  const result = await sendFile(peerId, path)
+  const result = await sendFile(peerId, path, asBurn)
 
   if (!result.ok && result.message) {
     notice.value = result.message
@@ -224,10 +248,17 @@ async function pickAndSendFile(): Promise<void> {
       size: result.total ?? 0,
       fileId: result.fileId!,
       msgType: result.msgType ?? 'file',
+      burn: asBurn,
     })
+    if (asBurn) burnMode.value = false
   }
 
   await scrollToBottom()
+}
+
+/** 按扩展名判断是否图片（与 Rust 侧 `is_image_name` 同一口径）。 */
+function isImagePath(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp)$/i.test(path)
 }
 
 /** 从完整路径取文件名（显示用；Rust 侧另有净化）。 */
@@ -247,11 +278,21 @@ function onLoadMore(): void {
 watch(
   () => chat.activeId,
   (id) => {
+    // 切会话前把正在揭开的闪照烧掉：明文留在内存里而界面上已经"看过了"，
+    // 是最容易漏的一条（FR-B4）。
+    void burn.stop()
+    burnMode.value = false
+
     if (!id) return
     void scrollToBottom()
     void nextTick(() => inputEl.value?.focus())
   },
 )
+
+onUnmounted(() => {
+  // 关窗口 / 路由离开：同样要烧掉。
+  void burn.stop()
+})
 
 // 新消息：只有本来就在底部时才跟着滚，否则会把正在翻历史的用户拽回去。
 watch(
@@ -297,9 +338,12 @@ watch(
           <p v-if="message.showTime" class="stamp">{{ formatTime(message.ts) }}</p>
 
           <div class="line" :class="message.direction === 'out' ? 'out' : 'in'">
-            <!-- 文件 / 图片走卡片，文本走气泡；两者的状态标记共用同一套。 -->
+            <!-- 闪照 → 四态气泡；文件/图片 → 卡片；其余 → 文本气泡。 -->
+            <div v-if="message.burnMeta" class="bubble file-bubble">
+              <BurnBubble :message="message" />
+            </div>
             <div
-              v-if="message.msgType === 'file' || message.msgType === 'image'"
+              v-else-if="message.msgType === 'file' || message.msgType === 'image'"
               class="bubble file-bubble"
             >
               <FileCard :message="message" />
@@ -347,7 +391,12 @@ watch(
               </svg>
 
               <button
-                v-if="message.status === 'failed' && message.msgType !== 'file' && message.msgType !== 'image'"
+                v-if="
+                  message.status === 'failed' &&
+                  !message.burnMeta &&
+                  message.msgType !== 'file' &&
+                  message.msgType !== 'image'
+                "
                 class="retry"
                 type="button"
                 title="重新发送"
@@ -364,8 +413,10 @@ watch(
 
       <footer class="composer">
         <p v-if="notice" class="notice">{{ notice }}</p>
+        <!-- 焚毁没能清干净磁盘密文：如实提示，不假装成功（protocol §8.4） -->
+        <p v-if="burn.warning" class="notice warn">{{ burn.warning }}</p>
 
-        <div class="input-wrap">
+        <div class="input-wrap" :class="{ burning: burnMode }">
           <button
             class="attach"
             type="button"
@@ -383,6 +434,33 @@ watch(
                 stroke-linejoin="round"
               />
             </svg>
+          </button>
+
+          <button
+            class="burn-toggle"
+            type="button"
+            :class="{ on: burnMode }"
+            :disabled="!peer.online"
+            :title="
+              peer.online
+                ? burnMode
+                  ? '下一条发闪照（已开启）'
+                  : '下一条发闪照'
+                : '闪照需要对方在线'
+            "
+            :aria-pressed="burnMode"
+            @click="burnMode = !burnMode"
+          >
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path
+                d="M10 2.6c.4 2.6-1.5 3.6-2.4 4.9-1 1.4-1.2 2.6-.6 3.9.4-1 1-1.6 1.8-2 .2 1.9 1.3 2.4 1.6 3.9 1.7-.9 2.4-2.5 2-4.3 1.9 1.3 2.9 2.9 2.4 4.7-.5 2.2-2.6 3.6-4.9 3.6-3 0-5.1-1.9-5.1-4.7 0-4 3.4-6 5.2-10Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span v-if="burnMode" class="burn-badge">闪照</span>
           </button>
 
           <textarea
@@ -745,6 +823,12 @@ watch(
   line-height: 1.6;
 }
 
+/* 焚毁未清干净的提示用 warn 色：它不是"发送失败"，而是"删了但没删透" */
+.notice.warn {
+  background: var(--accent-soft);
+  color: var(--warn);
+}
+
 .input-wrap {
   display: flex;
   align-items: flex-end;
@@ -758,6 +842,53 @@ watch(
 
 .input-wrap:focus-within {
   border-color: var(--border-strong);
+}
+
+/* 闪照模式：整条输入区变主色边框，用户不必回头看角标也知道下一条会焚 */
+.input-wrap.burning {
+  border-color: var(--warn);
+  background: var(--panel-hover);
+}
+
+.burn-toggle {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: var(--r-sm);
+  color: var(--text-faint);
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.burn-toggle:hover:not(:disabled) {
+  color: var(--warn);
+  background: var(--panel-hover);
+}
+
+.burn-toggle.on {
+  color: var(--warn);
+  background: var(--accent-soft);
+}
+
+/* 开着的角标：图标右上角一个极小圆点，避免和"发送"按钮抢视觉 */
+.burn-badge {
+  position: absolute;
+  right: -14px;
+  top: -6px;
+  padding: 0 4px;
+  height: 14px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-full);
+  background: var(--warn);
+  color: var(--on-accent);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .input {

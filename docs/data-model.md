@@ -93,7 +93,7 @@
 | `burn` | bool | 是 | 闪照标记，默认 `false` |
 | `burnedAt` | Date | 否 | 焚毁时间；非空即已焚毁，此后 `content` 与 `fileMeta.localPath` 一律清空 |
 | `revealSec` | int | 否 | 闪照揭开时长（秒），仅 `burn=true && type=text` |
-| `enc` | object | 否 | `{alg, key, iv}`，仅图片闪照：密文路径替代明文 `localPath` |
+| `enc` | object | 否 | `{alg, cipher?, key, iv, len}`；文字闪照的密文在 `cipher`（Base64），图片闪照没有 `cipher`（密文在磁盘 `.burn`）；`len` 是明文字符数，**只用于遮罩铺块** |
 | `deleted` | bool | 是 | 软删除，默认 `false` |
 
 索引：
@@ -148,6 +148,16 @@
 `localPath` 指向 `%LOCALAPPDATA%\PeerLineData\profiles\<profile>\files\<sha256前16>\<净化文件名>`，
 同名文件靠 `sha256` 目录隔离。闪照图片的 `localPath` 指向 `<sha256前16>.burn`（**密文**），
 `state=done` 也不代表磁盘上有明文 —— 这是 FR-B6 的硬要求。
+
+**闪照的落库形态（T4.7/T4.8）**，三条约定值得单独写下来：
+
+1. 文字闪照：`content` 为空串，密文放 `enc.cipher`，`enc.len` 记明文字符数。
+   遮罩要按字符数铺 `█`，而 `content` 必须为空——没有别处能拿到这个长度。
+2. 图片闪照：`enc.cipher` 为空，密文在磁盘 `<sha256前16>.burn`，`enc` 只留 key/iv。
+   `sha256` 算的是**明文**（接收方逐块解密后 `update`），不是密文。
+3. 焚毁时先改库（`burnedAt` + `status=burned` + `content=""`），**`enc` 与 `localPath` 先留着**，
+   删文件成功后再 `$unset`。反过来的话，"文件被占用删不掉"就再也没有线索去重试了
+   （protocol §8.4 那条"下次启动重试"靠的就是这两个字段还在）。
 
 ## 4. 一致性约定
 

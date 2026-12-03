@@ -64,6 +64,57 @@ pub struct StoredMessage {
     /// 文件元数据；文本消息为 `None`。见 [`FileMeta`]。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_meta: Option<FileMeta>,
+
+    /// 闪照元数据；普通消息为 `None`（`Some` 即 `burn=true`）。
+    ///
+    /// 打包成一个可选对象而不是三个平铺字段：`burn` / `burnedAt` / `revealSec` / `enc`
+    /// 只在闪照上同时有意义，平铺会让每个构造点都要写四行 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_meta: Option<BurnMeta>,
+}
+
+/// 一条闪照的本地状态（data-model §3.1 的 `burn` / `burnedAt` / `revealSec` / `enc`）。
+///
+/// `burned_at` 非空即"已焚毁"：此时 `content` 与 `enc` 都已清空，只剩占位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnMeta {
+    /// 焚毁时间（毫秒）；`None` = 还没看过。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burned_at: Option<i64>,
+
+    /// 揭开时长（秒）。仅文字闪照有值，且**由发送方算好**，接收方只读不重算。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reveal_sec: Option<u8>,
+
+    /// 解密材料。焚毁后为 `None`——那时再留着 key 就只是让人误以为还能解。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enc: Option<EncBlob>,
+}
+
+/// 闪照加密材料（data-model §3.1 `enc`）。
+///
+/// 与 ADR-010 的口径一致：**key 和密文在同一台机器上**，这不是防本机权限的加密，
+/// 目的是"库里搜不到明文"。注释里不要写成"加密所以安全"。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncBlob {
+    /// 算法标识，目前恒为 `A256GCM`。
+    pub alg: String,
+
+    /// 文字闪照的密文（Base64，含 GCM tag）。图片闪照为空——它的密文在磁盘文件里。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+
+    /// AES-256 密钥（Base64，32 字节）。
+    pub key: String,
+
+    /// nonce 随机前缀（Base64，8 字节）。
+    pub iv: String,
+
+    /// 明文字符数（文字闪照）/ 0（图片）。**只用于遮罩铺块**：
+    /// 遮罩要按字符数铺 `█`，而 `content` 必须为空，没有别的地方能拿到这个数。
+    pub len: i64,
 }
 
 /// 文件消息的传输元数据（data-model §3.1 `fileMeta`）。
@@ -125,12 +176,24 @@ impl LocalStore {
             "content": &msg.content,
             "ts": mongodb::bson::DateTime::from_millis(msg.ts),
             "status": &msg.status,
-            "burn": false,
+            "burn": msg.burn_meta.is_some(),
             "deleted": false,
         };
 
         if let Some(meta) = &msg.file_meta {
             document.insert("fileMeta", file_meta_to_bson(meta));
+        }
+
+        if let Some(burn) = &msg.burn_meta {
+            if let Some(burned_at) = burn.burned_at {
+                document.insert("burnedAt", mongodb::bson::DateTime::from_millis(burned_at));
+            }
+            if let Some(reveal_sec) = burn.reveal_sec {
+                document.insert("revealSec", i32::from(reveal_sec));
+            }
+            if let Some(enc) = &burn.enc {
+                document.insert("enc", enc_to_bson(enc));
+            }
         }
 
         match self.messages().insert_one(document).await {
@@ -370,6 +433,271 @@ impl LocalStore {
 
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // 闪照（T4.7–T4.9）
+    // -----------------------------------------------------------------------
+
+    /// 某条消息是否**已焚毁**。
+    ///
+    /// 用于重投幂等：已焚毁的 `msgId` 再收到只回 `ACK`、不改库。
+    /// 这一步必须在 `insert_message` 去重**之前**做——唯一索引只能拦住"已存在"，
+    /// 拦不住"存在但已被清空"，那样重投会把一条空的闪照重新上屏。
+    pub async fn is_burned(&self, owner_id: &str, msg_id: &str) -> Result<bool, StoreError> {
+        let found = self
+            .messages()
+            .count_documents(doc! {
+                "ownerId": owner_id,
+                "msgId": msg_id,
+                "burnedAt": { "$exists": true },
+            })
+            .await?;
+
+        Ok(found > 0)
+    }
+
+    /// 取一条闪照的解密材料与当前状态。焚毁后 `enc` 为空。
+    pub async fn burn_payload(
+        &self,
+        owner_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<StoredBurn>, StoreError> {
+        let found = self
+            .messages()
+            .find_one(doc! { "ownerId": owner_id, "msgId": msg_id })
+            .await?;
+
+        let Some(document) = found else {
+            return Ok(None);
+        };
+
+        let Some(burn) = burn_meta_from_document(&document) else {
+            // 不是闪照：调用方按"没有可揭开的内容"处理。
+            return Ok(None);
+        };
+
+        Ok(Some(StoredBurn {
+            msg_id: document.get_str("msgId").unwrap_or_default().to_owned(),
+            msg_type: document.get_str("type").unwrap_or("text").to_owned(),
+            name: document
+                .get_document("fileMeta")
+                .ok()
+                .and_then(|meta| meta.get_str("name").ok())
+                .map(str::to_owned),
+            reveal_sec: burn.reveal_sec,
+            enc: burn.enc,
+            burned_at: burn.burned_at,
+            local_path: document
+                .get_document("fileMeta")
+                .ok()
+                .and_then(|meta| meta.get_str("localPath").ok())
+                .map(str::to_owned),
+        }))
+    }
+
+    /// 焚毁一条闪照：置 `burnedAt`、`status=burned`、清 `content`。
+    ///
+    /// **故意不动 `enc` 与 `fileMeta.localPath`**：磁盘密文由调用方删，
+    /// 删成功后再调 [`Self::clear_burn_residue`]。这样"文件被占用、删不掉"时
+    /// 还留着下次启动重试的线索（protocol §8.4）——
+    /// 如果这里顺手把路径清了，那份密文就永远没人知道该删。
+    ///
+    /// 返回旧文档里的密文路径，调用方负责删文件；已经焚毁过的返回 `None`（幂等）。
+    ///
+    /// 用 `find_one_and_update` 一次完成"读旧值 + 改"，而不是先 `find` 再 `update`：
+    /// 两次往返之间可能被另一个窗口的焚毁插进来，那时第二次读到的 `localPath` 已经是空的，
+    /// 磁盘密文就永远删不掉了。
+    pub async fn burn_message(
+        &self,
+        owner_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<BurnCleanup>, StoreError> {
+        let before = self
+            .messages()
+            .find_one_and_update(
+                doc! {
+                    "ownerId": owner_id,
+                    "msgId": msg_id,
+                    "burn": true,
+                    // 只烧还没烧过的：重复调用不再改 `burnedAt`（否则倒计时结束时
+                    // 连点两下会把时间戳推后，看起来像"焚毁失败"）。
+                    "burnedAt": { "$exists": false },
+                },
+                doc! {
+                    "$set": {
+                        "burnedAt": mongodb::bson::DateTime::from_millis(now_millis()),
+                        "status": "burned",
+                        "content": "",
+                    }
+                },
+            )
+            .with_options(
+                mongodb::options::FindOneAndUpdateOptions::builder()
+                    .return_document(mongodb::options::ReturnDocument::Before)
+                    .build(),
+            )
+            .await?;
+
+        Ok(before.map(|document| BurnCleanup {
+            msg_id: document.get_str("msgId").unwrap_or_default().to_owned(),
+            local_path: document
+                .get_document("fileMeta")
+                .ok()
+                .and_then(|meta| meta.get_str("localPath").ok())
+                .map(str::to_owned),
+        }))
+    }
+
+    /// 发送方：`ACK` 到了（或超时放弃）→ 本地只留占位。
+    ///
+    /// 发送方从未落过明文（发出即焚），这里只是把状态推进到 `burned` 并打上时间戳，
+    /// 让气泡显示"闪照已发送（不可查看）"而不是"发送中"。
+    pub async fn mark_burned(
+        &self,
+        owner_id: &str,
+        msg_id: &str,
+        status: MessageStatus,
+    ) -> Result<(), StoreError> {
+        self.messages()
+            .update_one(
+                doc! { "ownerId": owner_id, "msgId": msg_id },
+                doc! {
+                    "$set": {
+                        "status": status.as_str(),
+                        "burnedAt": mongodb::bson::DateTime::from_millis(now_millis()),
+                        "content": "",
+                    }
+                },
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// 超过 24 小时仍未查看的闪照（分页，一次 `limit` 条）。
+    ///
+    /// 分页不是洁癖：一个有几千条历史的库上 `find` 全表会把启动拖到十几秒，
+    /// 而用户看到的只是"程序卡了一下"。
+    pub async fn expired_burns(
+        &self,
+        owner_id: &str,
+        cutoff_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<BurnCleanup>, StoreError> {
+        let mut cursor = self
+            .messages()
+            .find(doc! {
+                "ownerId": owner_id,
+                "burn": true,
+                "burnedAt": { "$exists": false },
+                "ts": { "$lt": mongodb::bson::DateTime::from_millis(cutoff_ms) },
+            })
+            .sort(doc! { "ts": 1 })
+            .limit(limit)
+            .await?;
+
+        let mut items = Vec::new();
+        while cursor.advance().await? {
+            let document = cursor.deserialize_current()?;
+            items.push(BurnCleanup {
+                msg_id: document.get_str("msgId").unwrap_or_default().to_owned(),
+                local_path: document
+                    .get_document("fileMeta")
+                    .ok()
+                    .and_then(|meta| meta.get_str("localPath").ok())
+                    .map(str::to_owned),
+            });
+        }
+
+        Ok(items)
+    }
+
+    /// 已焚毁但密文还没删掉的记录（上次删文件失败，启动时重试）。
+    ///
+    /// 这是 protocol §8.4 那条"文件被占用 → 下次启动重试"的落点：
+    /// 库先改成功、文件删失败时，`enc` 与 `localPath` 会留在文档里。
+    pub async fn pending_burn_cleanup(
+        &self,
+        owner_id: &str,
+        limit: i64,
+    ) -> Result<Vec<BurnCleanup>, StoreError> {
+        let mut cursor = self
+            .messages()
+            .find(doc! {
+                "ownerId": owner_id,
+                "burn": true,
+                "burnedAt": { "$exists": true },
+                "$or": [
+                    { "enc": { "$exists": true } },
+                    { "fileMeta.localPath": { "$exists": true } },
+                ],
+            })
+            .limit(limit)
+            .await?;
+
+        let mut items = Vec::new();
+        while cursor.advance().await? {
+            let document = cursor.deserialize_current()?;
+            items.push(BurnCleanup {
+                msg_id: document.get_str("msgId").unwrap_or_default().to_owned(),
+                local_path: document
+                    .get_document("fileMeta")
+                    .ok()
+                    .and_then(|meta| meta.get_str("localPath").ok())
+                    .map(str::to_owned),
+            });
+        }
+
+        Ok(items)
+    }
+
+    /// 清掉已焚毁记录里残留的 `enc` / `localPath`（文件删掉之后调）。
+    pub async fn clear_burn_residue(&self, owner_id: &str, msg_id: &str) -> Result<(), StoreError> {
+        self.messages()
+            .update_one(
+                doc! { "ownerId": owner_id, "msgId": msg_id },
+                doc! { "$unset": { "enc": "", "fileMeta.localPath": "" } },
+            )
+            .await?;
+
+        Ok(())
+    }
+}
+
+/// 一条闪照的可揭开材料。
+#[derive(Debug, Clone)]
+pub struct StoredBurn {
+    /// 幂等键。
+    pub msg_id: String,
+    /// `text` / `image` / `file`。
+    pub msg_type: String,
+    /// 原始文件名（图片闪照用来推断 mime）。
+    pub name: Option<String>,
+    /// 揭开时长（秒）。
+    pub reveal_sec: Option<u8>,
+    /// 解密材料；已焚毁为 `None`。
+    pub enc: Option<EncBlob>,
+    /// 焚毁时间（毫秒）；`None` = 还没看过。
+    pub burned_at: Option<i64>,
+    /// 图片闪照的密文路径。
+    pub local_path: Option<String>,
+}
+
+/// 焚毁时需要清理的磁盘位置。
+#[derive(Debug, Clone)]
+pub struct BurnCleanup {
+    /// 幂等键。
+    pub msg_id: String,
+    /// 密文文件路径（图片闪照）；文字闪照为 `None`。
+    pub local_path: Option<String>,
+}
+
+/// 当前毫秒时间戳。
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// `Document` → [`StoredMessage`]。缺字段用空值兜底：历史库里可能有旧格式，
@@ -390,7 +718,64 @@ fn document_to_message(document: &Document) -> StoredMessage {
             .get_document("fileMeta")
             .ok()
             .and_then(file_meta_from_bson),
+        burn_meta: burn_meta_from_document(document),
     }
+}
+
+/// 从消息文档还原闪照元数据。`burn != true` 时返回 `None`。
+fn burn_meta_from_document(document: &Document) -> Option<BurnMeta> {
+    if !document.get_bool("burn").unwrap_or(false) {
+        return None;
+    }
+
+    Some(BurnMeta {
+        burned_at: document
+            .get_datetime("burnedAt")
+            .map(|value| value.timestamp_millis())
+            .ok(),
+        reveal_sec: match document.get("revealSec") {
+            Some(Bson::Int32(value)) => u8::try_from(*value).ok(),
+            Some(Bson::Int64(value)) => u8::try_from(*value).ok(),
+            _ => None,
+        },
+        enc: document.get_document("enc").ok().and_then(enc_from_bson),
+    })
+}
+
+/// [`EncBlob`] → BSON 子文档。字段名与 data-model §3.1 一致。
+fn enc_to_bson(enc: &EncBlob) -> Document {
+    let mut document = doc! {
+        "alg": &enc.alg,
+        "key": &enc.key,
+        "iv": &enc.iv,
+        "len": enc.len,
+    };
+    if let Some(cipher) = &enc.cipher {
+        document.insert("cipher", cipher);
+    }
+    document
+}
+
+/// BSON 子文档 → [`EncBlob`]。缺 key/iv 时返回 `None`：
+/// 没有解密材料的 `enc` 等同于"解不开"，留着它只会让界面显示"闪照"却永远打不开。
+fn enc_from_bson(document: &Document) -> Option<EncBlob> {
+    let key = document.get_str("key").ok()?.to_owned();
+    let iv = document.get_str("iv").ok()?.to_owned();
+    if key.is_empty() || iv.is_empty() {
+        return None;
+    }
+
+    Some(EncBlob {
+        alg: document.get_str("alg").unwrap_or("A256GCM").to_owned(),
+        cipher: document.get_str("cipher").ok().map(str::to_owned),
+        key,
+        iv,
+        len: match document.get("len") {
+            Some(Bson::Int32(value)) => i64::from(*value),
+            Some(Bson::Int64(value)) => *value,
+            _ => 0,
+        },
+    })
 }
 
 /// [`FileMeta`] → BSON 子文档。字段名与 data-model §3.1 逐字一致（驼峰）。
