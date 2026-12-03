@@ -194,6 +194,20 @@ async fn wait_new(events: &mut mpsc::UnboundedReceiver<MsgEvent>) -> (String, St
     }
 }
 
+/// 等一条 `MsgEvent::Typing`，跳过其它事件。
+async fn wait_typing(events: &mut mpsc::UnboundedReceiver<MsgEvent>) -> (String, bool) {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("等输入状态事件超时")
+            .expect("事件通道关闭");
+
+        if let MsgEvent::Typing { peer_id, is_typing } = event {
+            return (peer_id, is_typing);
+        }
+    }
+}
+
 #[tokio::test]
 async fn 双端收发_文本送达且各自落库() {
     let (Some(alice), Some(bob)) = (
@@ -436,4 +450,62 @@ async fn 换账号看不到上一个账号的消息() {
     // 换账号：同样的会话 id，但 owner 不同 -> 查不到。
     let items = store.history("carol", "bob", None, 10).await.unwrap();
     assert!(items.is_empty(), "换账号必须看不到别人的消息");
+}
+
+/// `TYPING(23)` 只转事件、不落库（protocol §4.4）。
+///
+/// 两条断言各自对应一条容易写错的地方：
+/// 1. 帧真的到了对端并变成事件（接线通了）；
+/// 2. 收件箱里**一条消息都没有**——输入提示一旦被当成消息落库，
+///    "正在输入"就会变成历史记录里的一条垃圾，而且会进未读计数。
+#[tokio::test]
+async fn 输入提示_到达对端但不落库() {
+    let (Some(alice), Some(mut bob)) = (
+        build_peer("a2t_alice", "alice").await,
+        build_peer("a2t_bob", "bob").await,
+    ) else {
+        eprintln!("跳过：MongoDB 不可用");
+        return;
+    };
+
+    let mut passive = Passive::start("bob", "alice").await;
+
+    let dir = TempDir::new("chat-alice-typing");
+    let identity = Identity::load_or_create(dir.path()).expect("生成发起方身份失败");
+    let local = SelfProfile {
+        user_id: "alice".to_owned(),
+        nickname: "alice".to_owned(),
+    };
+
+    let directory = FakeDirectory(passive.endpoint());
+    let session = connect_peer(&directory, &identity, &local, "bob")
+        .await
+        .expect("建连失败")
+        .expect("这条应被保留");
+
+    alice.hub.attach(session).await;
+
+    let P2pEvent::Ready(theirs) = passive.next_event().await else {
+        panic!("期望 Ready");
+    };
+    bob.hub.attach(*theirs).await;
+
+    assert!(alice.hub.set_typing("bob", true).await, "输入提示应发出");
+    let (from, is_typing) = wait_typing(&mut bob.events).await;
+    assert_eq!(from, "alice");
+    assert!(is_typing);
+
+    assert!(alice.hub.set_typing("bob", false).await);
+    let (_, stopped) = wait_typing(&mut bob.events).await;
+    assert!(!stopped, "停止输入应原样透传 false");
+
+    let bob_history = bob.store.history("bob", "alice", None, 10).await.unwrap();
+    assert!(
+        bob_history.is_empty(),
+        "输入提示不能落库，实际 {} 条",
+        bob_history.len()
+    );
+
+    // 对端不在线：不发也不报错（提示性帧允许直接丢）。
+    assert!(!alice.hub.set_typing("nobody", true).await);
 }

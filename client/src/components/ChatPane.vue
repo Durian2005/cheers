@@ -18,6 +18,8 @@ import { pickFile, sendFile, type StoredMessage } from '../api/tauri'
 import FileCard from './FileCard.vue'
 import AvatarBadge from './AvatarBadge.vue'
 import BurnBubble from './BurnBubble.vue'
+import EmptyState from './EmptyState.vue'
+import TypingIndicator from './TypingIndicator.vue'
 
 const chat = useChatStore()
 const friend = useFriendStore()
@@ -37,6 +39,15 @@ const composing = ref(false)
  * 粘在一次性和长期偏好之间会让用户在下一条消息上误发。
  */
 const burnMode = ref(false)
+
+/**
+ * 对方是否正在输入。
+ *
+ * 只有当前会话生效：别的会话在打字不该在这里亮（`isTyping` 按 peerId 查）。
+ * 状态本身由 chat store 维护（3 秒兜底过期），组件不自己计时——
+ * 组件被卸载时那份计时器就没人清了，会往已销毁的视图里写。
+ */
+const peerTyping = computed(() => chat.isTyping(chat.activeId))
 
 const scroller = ref<HTMLElement | null>(null)
 const inputEl = ref<HTMLTextAreaElement | null>(null)
@@ -192,6 +203,8 @@ async function submit(): Promise<void> {
   const content = draft.value
   draft.value = ''
   notice.value = ''
+  // 消息已发出：立刻补一个 isTyping:false，别让对方盯着"正在输入"等一条已经到了的话
+  chat.stopTyping(peerId)
 
   const el = inputEl.value
   if (el) el.style.height = 'auto'
@@ -277,11 +290,15 @@ function onLoadMore(): void {
 // 切换会话：滚到底，并把焦点放回输入框（连着聊几条时不用每次点一下）。
 watch(
   () => chat.activeId,
-  (id) => {
+  (id, previous) => {
     // 切会话前把正在揭开的闪照烧掉：明文留在内存里而界面上已经"看过了"，
     // 是最容易漏的一条（FR-B4）。
     void burn.stop()
     burnMode.value = false
+
+    // 上一段会话的输入状态也要收尾：不补这个 false，对方会一直看到"正在输入"
+    // 直到 3 秒兜底过期；而人已经跑去跟别人聊了，那份兜底看着像卡住。
+    if (previous) chat.stopTyping(previous)
 
     if (!id) return
     void scrollToBottom()
@@ -289,9 +306,24 @@ watch(
   },
 )
 
+/**
+ * 敲一下就告诉对端（有节流，见 chat.pingTyping）。
+ *
+ * 放在 `watch` 而不是模板的 `@input` 上：输入法组词期间 `v-model` 也会变，
+ * 但那时用户还没"打完"，提示对方正在输入恰好是对的——真正要挡的是
+ * Enter 提交，那条已经由 `composing` 拦住了。
+ */
+watch(draft, (value) => {
+  const peerId = chat.activeId
+  if (!peerId) return
+  chat.pingTyping(peerId, value.trim().length > 0)
+})
+
 onUnmounted(() => {
   // 关窗口 / 路由离开：同样要烧掉。
   void burn.stop()
+  // 也别忘了告诉对方"我不打字了"，否则对面要等 3 秒兜底才消掉。
+  if (chat.activeId) chat.stopTyping(chat.activeId)
 })
 
 // 新消息：只有本来就在底部时才跟着滚，否则会把正在翻历史的用户拽回去。
@@ -312,7 +344,9 @@ watch(
         </span>
         <span class="head-meta">
           <span class="head-name">{{ peer.nickname }}</span>
-          <span class="head-state" :class="{ on: peer.online }">
+          <!-- 正在输入时替换掉在线状态：两行都显示会让标题区在打字时上下跳 -->
+          <TypingIndicator v-if="peerTyping" :name="peer.nickname" />
+          <span v-else class="head-state" :class="{ on: peer.online }">
             {{ peer.online ? '在线' : '离线 · 消息会排队，上线后送达' }}
           </span>
         </span>
@@ -496,8 +530,13 @@ watch(
       </footer>
     </template>
 
-    <div v-else class="stage">
-      <div class="art" aria-hidden="true">
+    <EmptyState
+      v-else
+      tone="stage"
+      title="还没有打开的会话"
+      hint="登录并添加好友后，选择左侧会话开始聊天。消息与文件在两端之间直连传输，服务端只负责账号与端点发现。"
+    >
+      <template #art>
         <svg viewBox="0 0 240 120" width="240" height="120">
           <rect
             x="12"
@@ -533,14 +572,8 @@ watch(
           <path d="M24 54h22M24 64h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.55" />
           <path d="M188 54h22M188 64h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.55" />
         </svg>
-      </div>
-
-      <h3>还没有打开的会话</h3>
-      <p>
-        登录并添加好友后，选择左侧会话开始聊天。<br />
-        消息与文件在两端之间直连传输，服务端只负责账号与端点发现。
-      </p>
-    </div>
+      </template>
+    </EmptyState>
   </section>
 </template>
 
@@ -562,35 +595,6 @@ watch(
 .chat.blank {
   align-items: center;
   justify-content: center;
-}
-
-.stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--sp-3);
-  max-width: 420px;
-  padding: 0 var(--sp-6) var(--sp-7);
-  text-align: center;
-  margin: auto;
-}
-
-.art {
-  color: var(--accent);
-  opacity: 0.55;
-  margin-bottom: var(--sp-1);
-}
-
-.stage h3 {
-  font-size: var(--fs-lg);
-  font-weight: 600;
-  color: var(--text);
-}
-
-.stage p {
-  font-size: var(--fs-sm);
-  line-height: 1.8;
-  color: var(--text-dim);
 }
 
 /* ---------- 会话头部 ---------- */

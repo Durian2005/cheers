@@ -17,6 +17,7 @@
 //! | `friend:presence` | `{ userId, online }` | 好友上/下线 |
 //! | `friend:profile` | `{ userId, nickname, avatar?, signature? }` | 好友改了资料（只推在线好友） |
 //! | `settings:changed` | `{ settings }` | 设置写入成功（多窗口同步，`commands::settings_set` 发） |
+//! | `msg:typing` | `{ peerId, isTyping }` | 对端输入状态变化（不落库、不 ACK） |
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -173,6 +174,7 @@ pub fn state_name(state: &ConnState) -> &'static str {
 /// - `msg:status` `{ peerId, msgId, status }`
 /// - `file:progress` `{ peerId, msgId, fileId, transferred, total, bps }`（节流后，只推进度条）
 /// - `file:state` `{ peerId, msgId, fileId, state, reason? }`（阶段切换，终态必发）
+/// - `msg:typing` `{ peerId, isTyping }`（对端输入状态，**不落库**，protocol §4.4）
 pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -180,6 +182,11 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
                 MsgEvent::New { peer_id, message } => {
                     app.emit("msg:new", json!({ "peerId": peer_id, "message": message }))
                 }
+
+                MsgEvent::Typing { peer_id, is_typing } => app.emit(
+                    "msg:typing",
+                    json!({ "peerId": peer_id, "isTyping": is_typing }),
+                ),
 
                 MsgEvent::Status {
                     peer_id,

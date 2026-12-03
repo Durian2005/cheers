@@ -35,6 +35,7 @@ pub fn run() {
             commands::friend_list,
             commands::p2p_ensure_session,
             commands::send_text,
+            commands::send_typing,
             commands::history,
             commands::conversations,
             commands::mark_read,

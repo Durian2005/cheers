@@ -13,6 +13,7 @@ import { computed, ref } from 'vue'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
 import AvatarBadge from './AvatarBadge.vue'
+import EmptyState from './EmptyState.vue'
 
 const emit = defineEmits<{ compose: [] }>()
 
@@ -146,13 +147,16 @@ function pad(value: number): string {
       </p>
     </div>
 
-    <div v-else-if="keyword.trim().length > 0" class="empty">
-      <p class="empty-title">没有匹配的会话</p>
-      <p class="empty-hint">换个关键词试试</p>
-    </div>
+    <EmptyState v-else-if="keyword.trim().length > 0" title="没有匹配的会话" hint="换个关键词试试" />
 
-    <div v-else class="empty">
-      <div class="empty-art" aria-hidden="true">
+    <EmptyState
+      v-else
+      title="还没有会话"
+      hint="去联系人里选一位好友开始聊天"
+      action="选择好友"
+      @action="emit('compose')"
+    >
+      <template #art>
         <svg viewBox="0 0 64 64" width="64" height="64">
           <rect
             x="9.5"
@@ -174,11 +178,8 @@ function pad(value: number): string {
           />
           <circle cx="43" cy="25" r="2" fill="currentColor" opacity="0.5" />
         </svg>
-      </div>
-      <p class="empty-title">还没有会话</p>
-      <p class="empty-hint">去联系人里选一位好友开始聊天</p>
-      <button class="empty-action" type="button" @click="emit('compose')">选择好友</button>
-    </div>
+      </template>
+    </EmptyState>
   </aside>
 </template>
 
@@ -374,53 +375,4 @@ function pad(value: number): string {
   line-height: 1.5;
 }
 
-.empty {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-1);
-  padding: 0 var(--sp-5) var(--sp-6);
-  text-align: center;
-  color: var(--text-faint);
-}
-
-.empty-art {
-  color: var(--text-faint);
-  opacity: 0.75;
-  margin-bottom: var(--sp-2);
-}
-
-.empty-title {
-  font-size: var(--fs-md);
-  font-weight: 500;
-  color: var(--text-dim);
-}
-
-.empty-hint {
-  font-size: var(--fs-sm);
-  line-height: 1.6;
-  color: var(--text-faint);
-}
-
-.empty-action {
-  margin-top: var(--sp-2);
-  padding: var(--sp-1) var(--sp-4);
-  height: 28px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  color: var(--text-dim);
-  font-size: var(--fs-sm);
-  transition:
-    background var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
-}
-
-.empty-action:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--text);
-}
 </style>

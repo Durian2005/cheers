@@ -23,6 +23,7 @@ import {
   onPeerlineEvent,
   queuedCount,
   sendText,
+  sendTyping,
   type ConversationSummary,
   type MessageKind,
   type MessageStatus,
@@ -34,6 +35,20 @@ import { playNotify } from '../audio'
 
 /** 单页条数。太少要频繁翻页，太多首屏会卡。 */
 const PAGE_SIZE = 50
+
+/** 连续输入时两次 `TYPING` 的最小间隔（protocol §4.4）。 */
+const TYPING_INTERVAL = 1500
+
+/** 输入停手多久补一个 `isTyping:false`（protocol §4.4）。 */
+const TYPING_IDLE = 2000
+
+/**
+ * 收到 `isTyping:true` 后多久没有新帧就当作停了（protocol §4.4）。
+ *
+ * 比对方的 `TYPING_IDLE` 多 1 秒：对端 2 秒补 `false`，这里 3 秒兜底，
+ * 这样"对方正常停手"和"对方直接断线"都能在 3 秒内清掉，不会永久挂着"正在输入"。
+ */
+const TYPING_TTL = 3000
 
 /** 一次发送的可见结果，界面按它决定气泡旁边显示什么。 */
 export interface SendOutcomeView {
@@ -84,6 +99,22 @@ export const useChatStore = defineStore('chat', () => {
     const id = activeId.value
     return id ? (messages.value[id] ?? []) : []
   })
+
+  /**
+   * 对端输入状态（`peerId` → 是否正在输入）。
+   *
+   * 只用于标题下的一行小字，**不进消息流、不落库**（protocol §4.4）。
+   * 用对象整体替换而不是逐键赋值：`Record` 里新增键在 Vue 3 能追踪，
+   * 但整体替换对读者更直白——"改了就换一份"没有隐式依赖。
+   */
+  const typing = ref<Record<string, boolean>>({})
+
+  /** 接收侧的过期定时器。句柄不放 `ref`：定时器变化不该触发视图更新。 */
+  const typingExpiry: Record<string, ReturnType<typeof setTimeout>> = {}
+
+  /** 发送侧的节流时间戳与停手定时器。 */
+  const typingSentAt: Record<string, number> = {}
+  const typingIdle: Record<string, ReturnType<typeof setTimeout>> = {}
 
   /** 未读总数：底部导航红点用。 */
   const unreadTotal = computed(() =>
@@ -170,6 +201,60 @@ export const useChatStore = defineStore('chat', () => {
    * 不先上屏的话用户按了 Enter 会有最长 10 秒的「什么也没发生」。
    * `msgId` 由这里生成并传给后端，随后到达的 `msg:status` 才能和气泡对上。
    */
+  /** 对方是否正在输入当前会话。 */
+  function isTyping(peerId: string | null): boolean {
+    return peerId ? typing.value[peerId] === true : false
+  }
+
+  /** 收到 `msg:typing`：记下状态，并挂 3 秒兜底（对端可能来不及发 `false`）。 */
+  function markTyping(peerId: string, isTypingNow: boolean): void {
+    clearTimeout(typingExpiry[peerId])
+
+    if (!isTypingNow) {
+      delete typingExpiry[peerId]
+      if (typing.value[peerId]) typing.value = { ...typing.value, [peerId]: false }
+      return
+    }
+
+    typing.value = { ...typing.value, [peerId]: true }
+    typingExpiry[peerId] = setTimeout(() => {
+      delete typingExpiry[peerId]
+      typing.value = { ...typing.value, [peerId]: false }
+    }, TYPING_TTL)
+  }
+
+  /**
+   * 本端在输入框敲了一下：节流后告诉对端，并重置停手定时器。
+   *
+   * `hasContent=false`（用户把输入框清空、或消息已发出）立刻补 `false`，
+   * 不等 2 秒——"清空了还在显示正在输入"是最容易被抓到的假提示。
+   */
+  function pingTyping(peerId: string, hasContent: boolean): void {
+    if (!hasContent) {
+      stopTyping(peerId)
+      return
+    }
+
+    const now = Date.now()
+    if (now - (typingSentAt[peerId] ?? 0) >= TYPING_INTERVAL) {
+      typingSentAt[peerId] = now
+      void sendTyping(peerId, true)
+    }
+
+    clearTimeout(typingIdle[peerId])
+    typingIdle[peerId] = setTimeout(() => stopTyping(peerId), TYPING_IDLE)
+  }
+
+  /** 声明本端已停止输入。没发过 `true` 就不发 `false`，少一帧无用流量。 */
+  function stopTyping(peerId: string): void {
+    clearTimeout(typingIdle[peerId])
+    delete typingIdle[peerId]
+
+    if (typingSentAt[peerId] === undefined) return
+    delete typingSentAt[peerId]
+    void sendTyping(peerId, false)
+  }
+
   async function send(
     peerId: string,
     content: string,
@@ -313,6 +398,14 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 登出 / 被踢回登录页时清空。换账号不得看到上一个账号的会话（FR-A3）。 */
   function clear(): void {
+    // 登出/掉线：所有定时器都要停，否则 3 秒后那份回调还会往空列表里写状态。
+    for (const handle of Object.values(typingExpiry)) clearTimeout(handle)
+    for (const handle of Object.values(typingIdle)) clearTimeout(handle)
+    for (const key of Object.keys(typingExpiry)) delete typingExpiry[key]
+    for (const key of Object.keys(typingIdle)) delete typingIdle[key]
+    for (const key of Object.keys(typingSentAt)) delete typingSentAt[key]
+
+    typing.value = {}
     list.value = []
     activeId.value = null
     messages.value = {}
@@ -346,6 +439,10 @@ export const useChatStore = defineStore('chat', () => {
 
       pushMessage(data.peerId, data.message)
 
+      // 消息到了：对方必然已经停手。不等 3 秒兜底，否则标题栏会在新消息下面
+      // 继续显示"正在输入"——看起来像对方还在打字，实际话已经发完了。
+      if (data.message.direction === 'in') markTyping(data.peerId, false)
+
       const isActive = activeId.value === data.peerId
       touchLocalSummary(
         data.peerId,
@@ -362,6 +459,20 @@ export const useChatStore = defineStore('chat', () => {
 
       // 正在看这个会话：后端已经 +1 了，立刻清掉，否则切走再回来红点会复现。
       if (isActive) void markRead(data.peerId)
+    })
+
+    // 好友下线：输入状态必须立刻清。3 秒兜底只兜"对端没来得及发 false"，
+    // 而离线这件事本身是确定的，等到兜底过期反而像卡住。
+    await onPeerlineEvent('friend:presence', (payload) => {
+      const data = payload as { userId?: string; online?: boolean }
+      if (data?.userId && data.online === false) markTyping(data.userId, false)
+    })
+
+    // 对端输入状态（protocol §4.4）：只做一行小字，不落库、不计数。
+    await onPeerlineEvent('msg:typing', (payload) => {
+      const data = payload as { peerId?: string; isTyping?: boolean }
+      if (!data?.peerId) return
+      markTyping(data.peerId, data.isTyping === true)
     })
 
     // 状态变化：发送中 → 已送达 / 失败；离线补发成功也走这条。
@@ -481,6 +592,7 @@ export const useChatStore = defineStore('chat', () => {
   return {
     list,
     listSorted,
+    typing,
     activeId,
     activeMessages,
     messages,
@@ -496,6 +608,9 @@ export const useChatStore = defineStore('chat', () => {
     close,
     loadMore,
     send,
+    isTyping,
+    pingTyping,
+    stopTyping,
     appendLocalFile,
     resend,
     refreshQueued,

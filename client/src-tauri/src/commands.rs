@@ -589,8 +589,32 @@ pub async fn send_text(
     }
 }
 
+/// 告诉对端"我正在输入"（protocol §4.4）。
+///
+/// 返回是否真的发出去了。**界面不该为 `false` 弹提示**：输入提示是可丢的提示性帧，
+/// 对方不在线时少一行小字，比弹一个"输入提示发送失败"合理得多。
+///
+/// 节流在 `stores/chat.ts` 做：这里每调一次就一帧，调用频率由界面决定。
+#[tauri::command]
+pub async fn send_typing(
+    state: State<'_, AppState>,
+    friend_id: String,
+    is_typing: bool,
+) -> Result<bool, String> {
+    let friend_id = friend_id.trim();
+    if friend_id.is_empty() {
+        return Ok(false);
+    }
+
+    Ok(state.hub.set_typing(friend_id, is_typing).await)
+}
+
 /// 发送结果。
+///
+/// `rename_all` 不是风格问题：前端读的是 `msgId`，漏掉它这里就会静默变成
+/// `undefined`——不报错、不提示，只是"卡片的 key 是 undefined"这种怪现象。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SendReply {
     /// 是否已交给网络或队列（`failed` 也算 false）。
     pub ok: bool,
@@ -836,6 +860,7 @@ pub async fn queued_count(state: State<'_, AppState>) -> Result<u64, String> {
 
 /// 发送文件的返回。传输本身在后台任务里跑，这里只回"已受理"。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileSendReply {
     /// 是否受理（文件存在、大小合规、对方在线）。
     pub ok: bool,
@@ -1073,6 +1098,7 @@ pub async fn open_path(path: String, reveal: bool) -> Result<FileOpReply, String
 
 /// 图片内联预览的返回。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImagePreviewReply {
     /// 是否成功读出。
     pub ok: bool,
@@ -1477,6 +1503,7 @@ pub async fn profile_update(
 
 /// 揭开一条文字闪照的结果。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RevealTextReply {
     /// 是否拿到了明文。
     pub ok: bool,
@@ -1597,73 +1624,86 @@ pub async fn reveal_burn_image(
     state: State<'_, AppState>,
     msg_id: String,
 ) -> Result<ImagePreviewReply, String> {
+    let reply = reveal_burn_image_inner(&state, &msg_id).await;
+    if !reply.ok {
+        eprintln!(
+            "[peerline] 揭开图片闪照失败（{msg_id}）：{}",
+            reply.code.unwrap_or("unknown")
+        );
+    }
+    Ok(reply)
+}
+
+/// [`reveal_burn_image`] 的实现体。抽出来只为在一处记录失败原因：
+/// 每个提前返回各写一行日志，迟早漏掉一条，而漏掉的往往正是现场那条。
+async fn reveal_burn_image_inner(state: &AppState, msg_id: &str) -> ImagePreviewReply {
     let Some(owner) = state.hub.owner_id().await else {
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("not_logged_in"),
             data_url: None,
             size: None,
-        });
+        };
     };
     let Some(store) = state.local_store().await else {
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("storage"),
             data_url: None,
             size: None,
-        });
+        };
     };
 
     let payload = match store.burn_payload(&owner, msg_id.trim()).await {
         Ok(Some(payload)) => payload,
         Ok(None) => {
-            return Ok(ImagePreviewReply {
+            return ImagePreviewReply {
                 ok: false,
                 code: Some("not_burn"),
                 data_url: None,
                 size: None,
-            });
+            }
         }
         Err(err) => {
             eprintln!("[peerline] 读取图片闪照失败：{err}");
-            return Ok(ImagePreviewReply {
+            return ImagePreviewReply {
                 ok: false,
                 code: Some("storage"),
                 data_url: None,
                 size: None,
-            });
+            };
         }
     };
 
     if payload.burned_at.is_some() {
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("burned"),
             data_url: None,
             size: None,
-        });
+        };
     }
 
     let (Some(enc), Some(path)) = (payload.enc, payload.local_path.clone()) else {
         // 传输还没完成（没有 localPath）或材料已被清：都不是"能看"的状态。
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("not_ready"),
             data_url: None,
             size: None,
-        });
+        };
     };
 
     let (Ok(key), Ok(iv)) = (
         crate::crypto::from_base64(&enc.key),
         crate::crypto::from_base64(&enc.iv),
     ) else {
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("decrypt_failed"),
             data_url: None,
             size: None,
-        });
+        };
     };
 
     // 上限防 OOM：解密后要整体进内存再转 base64（base64 还会再涨 1/3）。
@@ -1672,32 +1712,32 @@ pub async fn reveal_burn_image(
     let meta = match tokio::fs::metadata(&path).await {
         Ok(meta) => meta,
         Err(_) => {
-            return Ok(ImagePreviewReply {
+            return ImagePreviewReply {
                 ok: false,
                 code: Some("not_found"),
                 data_url: None,
                 size: None,
-            });
+            }
         }
     };
     if meta.len() as usize > MAX_BURN_IMAGE {
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("too_large"),
             data_url: None,
             size: Some(meta.len()),
-        });
+        };
     }
 
     let cipher = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            return Ok(ImagePreviewReply {
+            return ImagePreviewReply {
                 ok: false,
                 code: Some("io_error"),
                 data_url: None,
                 size: Some(meta.len()),
-            });
+            }
         }
     };
 
@@ -1712,13 +1752,17 @@ pub async fn reveal_burn_image(
             Ok(block) => plain.extend_from_slice(&block),
             Err(err) => {
                 // 密文损坏：不重试，界面显示"闪照已损坏"。
-                eprintln!("[peerline] 图片闪照解密失败（{msg_id} seq={seq}）：{err}");
-                return Ok(ImagePreviewReply {
+                eprintln!(
+                    "[peerline] 图片闪照解密失败（{msg_id} seq={seq}）：{err}；密文 {} 字节，块上限 {}",
+                    cipher.len(),
+                    crate::net::file::CHUNK_SIZE + crate::crypto::TAG_LEN
+                );
+                return ImagePreviewReply {
                     ok: false,
                     code: Some("decrypt_failed"),
                     data_url: None,
                     size: Some(meta.len()),
-                });
+                };
             }
         }
         offset = end;
@@ -1726,22 +1770,22 @@ pub async fn reveal_burn_image(
     }
 
     let Some(mime) = payload.name.as_deref().and_then(|name| image_mime(name)) else {
-        return Ok(ImagePreviewReply {
+        return ImagePreviewReply {
             ok: false,
             code: Some("not_found"),
             data_url: None,
             size: Some(plain.len() as u64),
-        });
+        };
     };
 
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&plain);
-    Ok(ImagePreviewReply {
+    ImagePreviewReply {
         ok: true,
         code: None,
         data_url: Some(format!("data:{mime};base64,{encoded}")),
         size: Some(plain.len() as u64),
-    })
+    }
 }
 
 /// 按文件名推断图片 mime。非图片返回 `None`。

@@ -364,6 +364,19 @@ export async function sendText(
 }
 
 /**
+ * 告诉对端"我正在输入"（protocol §4.4）。
+ *
+ * 返回是否真的发出去了。**调用方不要为 `false` 弹提示**——对方离线时
+ * 少一行小字，比弹一个"输入提示发送失败"合理得多。
+ *
+ * 节流不在这里：`stores/chat.ts` 按 1.5 s 一次发 `true`、停手 2 s 补 `false`。
+ */
+export async function sendTyping(friendId: string, isTyping: boolean): Promise<boolean> {
+  if (!inTauri()) return false
+  return invoke<boolean>('send_typing', { friendId, isTyping })
+}
+
+/**
  * 拉历史消息（FR-M7）。`before` 是向上翻页游标（毫秒时间戳，严格小于）。
  * 返回按时间**升序**，界面从上往下画即可。
  */

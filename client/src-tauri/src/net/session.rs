@@ -36,7 +36,7 @@ use tokio::time::timeout;
 
 use peerline_protocol::msg::{
     Ack, FileAccept, FileChunkHeader, FileDone, FileError, FileOffer, FileReject, P2pMsg, Text,
-    FILE_CHUNK,
+    Typing, FILE_CHUNK,
 };
 
 use super::p2p::{P2pInbound, P2pSession, P2pWriter, SelfProfile};
@@ -79,6 +79,15 @@ pub enum MsgEvent {
         peer_id: String,
         /// 消息本体。
         message: Box<StoredMessage>,
+    },
+    /// 对端的输入状态（`TYPING(23)`）。
+    ///
+    /// 只做界面提示：**不落库、不 ACK、不进摘要**（protocol §4.4）。
+    Typing {
+        /// 对方 userId。
+        peer_id: String,
+        /// `true` = 正在输入，`false` = 停止。
+        is_typing: bool,
     },
     /// 某条消息的状态变了（`sending` → `delivered` / `failed`）。
     Status {
@@ -699,10 +708,39 @@ impl P2pHub {
                 self.handle_file_done(peer_id, done, writer).await;
             }
 
+            // 输入提示：只转事件，不落库、不回 ACK（protocol §4.4）。
+            // 过期的 `true` 由前端 3 秒兜底清掉——对端可能来不及发 `false` 就断线，
+            // 协议侧不为此保留任何状态。
+            P2pMsg::Typing(typing) => {
+                let _ = self.events.send(MsgEvent::Typing {
+                    peer_id: peer_id.to_owned(),
+                    is_typing: typing.is_typing,
+                });
+            }
+
             // FileChunk 走二进制分流（P2pInbound::Chunk），到不了这里。
-            // 其余类型（TYPING / READ）留给后续里程碑。
+            // `READ` 尚未接线（M5 再评估），其余未知类型静默丢弃。
             _ => {}
         }
+    }
+
+    /// 告诉对端"我正在输入"（protocol §4.4）。
+    ///
+    /// 返回 `false` 表示没发出去（未登录 / 对方不在线 / 写失败）。**这不是错误**：
+    /// 输入提示丢了就丢了，界面上少一行小字而已，不该让调用方弹提示。
+    ///
+    /// 节流不在这里做：这里每调一次就发一帧，节奏由调用方控制——
+    /// 放进 `stores/chat.ts` 是因为"多久算一次输入"是界面手感问题，不是协议问题。
+    pub async fn set_typing(&self, peer_id: &str, is_typing: bool) -> bool {
+        let link = self.links.lock().await.get(peer_id).cloned();
+        let Some(link) = link else {
+            // 离线不发也不排队：3 秒后这条提示就没有意义了（§4.4）。
+            return false;
+        };
+
+        let frame = P2pMsg::Typing(Typing { is_typing });
+        let mut writer = link.writer.lock().await;
+        writer.send(&frame).await.is_ok()
     }
 
     /// 发送一条文本。
@@ -1583,48 +1621,51 @@ impl P2pHub {
             return Err("该文件已失效（发送方可能已取消或超时）".to_owned());
         };
 
-        let accept = P2pMsg::FileAccept(FileAccept { file_id });
-        if link.writer.lock().await.send(&accept).await.is_err() {
-            // 回执发不出去 = 连接死了：提议作废，界面按失败处理。
-            let _ = store
-                .update_file_state(
-                    &owner,
-                    &offer.msg_id,
-                    crate::net::file::FileState::Failed.as_str(),
-                    Some("io_error"),
-                    None,
-                    None,
-                )
-                .await;
-            self.emit_file_state(
-                peer_id,
-                &offer.msg_id,
-                file_id,
-                crate::net::file::FileState::Failed.as_str(),
-                Some("io_error"),
-            );
-            return Err("连接已断开".to_owned());
-        }
-
         // `.part` 与正式文件同目录（同一文件系统内 rename 才是原子的）：
         // 普通文件 `<files_dir>/<sha16>/<名字>.part`；
         // 闪照 `<files_dir>/<sha16>/<sha16>.part` —— 半截的是密文，
         // 文件名里不该出现用户的原文件名（"截图.png.part" 本身就泄露了内容性质）。
         let sha_prefix = &offer.sha256[..16.min(offer.sha256.len())];
         let dir = crate::config::files_dir().join(sha_prefix);
-        std::fs::create_dir_all(&dir).map_err(|err| format!("创建目录失败：{err}"))?;
         let part_path = if offer.burn.is_some() {
             dir.join(format!("{sha_prefix}.part"))
         } else {
             dir.join(format!("{}.part", offer.name))
         };
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .map_err(|err| format!("创建临时文件失败：{err}"))?;
+        // 本地准备失败（建目录 / 建 .part）不能只是返回错误：对端还在等 ACCEPT，
+        // 它要等满 60 秒才知道白等一场。直接回 FILE_ERROR，卡片立刻落地。
+        let prepared = std::fs::create_dir_all(&dir).and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+        });
+
+        let file = match prepared {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("[peerline] 准备接收目录失败（{}）：{err}", offer.name);
+                if let Some(link) = self.links.lock().await.get(peer_id).cloned() {
+                    let error = P2pMsg::FileError(FileError {
+                        file_id,
+                        reason: "io_error".to_owned(),
+                    });
+                    let _ = link.writer.lock().await.send(&error).await;
+                }
+                self.finish_inbound(
+                    peer_id,
+                    &offer.msg_id,
+                    file_id,
+                    crate::net::file::FileState::Failed,
+                    Some("io_error"),
+                    None,
+                )
+                .await;
+                return Err(format!("创建临时文件失败：{err}"));
+            }
+        };
 
         let ctx = RecvContext {
             msg_id: offer.msg_id.clone(),
@@ -1644,7 +1685,40 @@ impl P2pHub {
             burn: offer.burn,
         };
 
-        self.receiving.lock().await.insert(key, ctx);
+        // **先登记上下文，再回 ACCEPT**（T4.11 三端验收抓到的真实竞态）。
+        //
+        // 反过来的顺序看起来"更正常"（先答应再准备），但 ACCEPT 一发出，对端就会
+        // 立刻开始推块——64 KiB 一块、回环上几毫秒就能推好几块。那几块到达时
+        // 本端还没有上下文，会被判成"未接受就收到块"直接丢弃并回 `protocol_violation`，
+        // 于是整条传输必然校验失败。这个窗口很小，小到之前几十次测试都撞不上；
+        // 一旦撞上，症状是"文件传完了却校验失败"，最难往竞态上想。
+        self.receiving.lock().await.insert(key.clone(), ctx);
+
+        let accept = P2pMsg::FileAccept(FileAccept { file_id });
+        if link.writer.lock().await.send(&accept).await.is_err() {
+            // 回执发不出去 = 连接死了：撤掉刚登记的上下文，别留一个永远等不到块的幽灵。
+            if let Some(ctx) = self.receiving.lock().await.remove(&key) {
+                let _ = std::fs::remove_file(&ctx.part_path);
+            }
+            let _ = store
+                .update_file_state(
+                    &owner,
+                    &offer.msg_id,
+                    crate::net::file::FileState::Failed.as_str(),
+                    Some("io_error"),
+                    None,
+                    None,
+                )
+                .await;
+            self.emit_file_state(
+                peer_id,
+                &offer.msg_id,
+                file_id,
+                crate::net::file::FileState::Failed.as_str(),
+                Some("io_error"),
+            );
+            return Err("连接已断开".to_owned());
+        }
 
         let _ = store
             .update_file_state(

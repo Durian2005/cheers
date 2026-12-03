@@ -13,7 +13,7 @@
  * 依赖 store：burn（揭开态与倒计时）。
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import type { StoredMessage } from '../api/tauri'
+import { acceptFile, rejectFile, type StoredMessage } from '../api/tauri'
 import { useBurnStore } from '../stores/burn'
 
 const props = defineProps<{ message: StoredMessage }>()
@@ -46,6 +46,63 @@ const failed = computed(
 
 /** 发送方：发出即焚，只留占位。 */
 const sentPlaceholder = computed(() => isOut.value && !revealing.value)
+
+/**
+ * 图片闪照的传输阶段（文字闪照没有 `fileMeta`，恒为 `null`）。
+ *
+ * T4.11 三端验收撞出来的真问题：图片闪照的接收方原来直接看到
+ * 「长按查看，松手即焚」，但此刻文件根本没传过来 —— 因为 OFFER 之后
+ * 需要接收方点「接收」，而闪照气泡当时**没有这个按钮**。表现是长按无反应，
+ * 几百 KB 的图看着像坏了。文字闪照没有这一步（帧里直接带内容），所以此前没暴露。
+ */
+const transferState = computed(() => props.message.fileMeta?.state ?? null)
+
+/** 收到了 OFFER 还没表态。 */
+const awaitingAccept = computed(
+  () => isImage.value && !isOut.value && transferState.value === 'offered',
+)
+
+/** 正在接收：还不能看，但也不该让人长按。 */
+const receiving = computed(() => isImage.value && transferState.value === 'transferring')
+
+/** 图片闪照的终态异常：说清发生了什么，而不是显示一个点不动的遮罩。 */
+const transferNote = computed(() => {
+  if (!isImage.value || isOut.value) return null
+  switch (transferState.value) {
+    case 'rejected':
+      return '已拒绝'
+    case 'canceled':
+      return '已取消'
+    case 'failed':
+      return '接收失败'
+    default:
+      return null
+  }
+})
+
+/** 无手势可用：没接收 / 接收中 / 已失败，长按都没有意义。 */
+const inert = computed(
+  () => awaitingAccept.value || receiving.value || transferNote.value !== null,
+)
+
+/** 接收/拒绝按钮的防连点。 */
+const acting = ref(false)
+
+async function onAccept(): Promise<void> {
+  const fileId = props.message.fileMeta?.fileId
+  if (!fileId || acting.value) return
+  acting.value = true
+  await acceptFile(props.message.convId, fileId)
+  acting.value = false
+}
+
+async function onReject(): Promise<void> {
+  const fileId = props.message.fileMeta?.fileId
+  if (!fileId || acting.value) return
+  acting.value = true
+  await rejectFile(props.message.convId, fileId)
+  acting.value = false
+}
 
 /**
  * 文字遮罩：按**明文字符数**铺等长 `█`（protocol §8.2 的口径）。
@@ -89,8 +146,8 @@ function cancelPress(): void {
 }
 
 function onPointerDown(event: PointerEvent): void {
-  // 已焚毁 / 已损坏 / 发送方占位：不接受任何手势。
-  if (burned.value || failed.value || sentPlaceholder.value) return
+  // 已焚毁 / 已损坏 / 发送方占位 / 还没接收：不接受任何手势。
+  if (burned.value || failed.value || sentPlaceholder.value || inert.value) return
   if (event.button !== 0) return
 
   if (isImage.value) {
@@ -183,7 +240,7 @@ onUnmounted(() => {
       burned,
       failed,
       revealing,
-      interactive: !burned && !failed && !sentPlaceholder,
+      interactive: !burned && !failed && !sentPlaceholder && !inert,
     }"
     @pointerdown="handleDown"
     @pointermove="onPointerMove"
@@ -229,18 +286,43 @@ onUnmounted(() => {
 
     <!-- 未查看：文字遮罩 / 图片占位 -->
     <template v-else>
-      <span v-if="isImage" class="image-veil">
-        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-          <rect x="3" y="5" width="18" height="14" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.3" />
-          <circle cx="8.6" cy="10" r="1.5" fill="currentColor" />
-          <path d="M4.4 17.2 9.6 12l3.2 3.2 2.6-2.4 4.2 4.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-        </svg>
-        <span class="veil-caption">闪照{{ sizeText ? ` · ${sizeText}` : '' }}</span>
-      </span>
+      <!-- 图片闪照要先接收：此刻文件还没过来，"长按查看"是句空话 -->
+      <template v-if="awaitingAccept">
+        <span class="image-veil">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <rect x="3" y="5" width="18" height="14" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.3" />
+            <circle cx="8.6" cy="10" r="1.5" fill="currentColor" />
+            <path d="M4.4 17.2 9.6 12l3.2 3.2 2.6-2.4 4.2 4.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+          </svg>
+          <!-- 不给文件名：闪照的意义之一就是"对方发来什么"本身也不该提前泄露 -->
+          <span class="veil-caption">对方发来一张闪照{{ sizeText ? ` · ${sizeText}` : '' }}</span>
+        </span>
 
-      <span v-else class="mask" aria-hidden="true">{{ maskBlocks }}</span>
+        <span class="actions">
+          <button class="btn primary" type="button" :disabled="acting" @click="onAccept">接收</button>
+          <button class="btn" type="button" :disabled="acting" @click="onReject">拒绝</button>
+        </span>
+      </template>
 
-      <span class="hint">{{ isImage ? '长按查看，松手即焚' : '按住拖动查看，看后即焚' }}</span>
+      <!-- 终态异常：拒绝 / 取消 / 失败 -->
+      <span v-else-if="transferNote" class="state-line">{{ transferNote }}</span>
+
+      <template v-else>
+        <span v-if="isImage" class="image-veil">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <rect x="3" y="5" width="18" height="14" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.3" />
+            <circle cx="8.6" cy="10" r="1.5" fill="currentColor" />
+            <path d="M4.4 17.2 9.6 12l3.2 3.2 2.6-2.4 4.2 4.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+          </svg>
+          <span class="veil-caption">闪照{{ sizeText ? ` · ${sizeText}` : '' }}</span>
+        </span>
+
+        <span v-else class="mask" aria-hidden="true">{{ maskBlocks }}</span>
+
+        <span class="hint">
+          {{ receiving ? '接收中…' : isImage ? '长按查看，松手即焚' : '按住拖动查看，看后即焚' }}
+        </span>
+      </template>
     </template>
   </span>
 </template>
@@ -306,6 +388,47 @@ onUnmounted(() => {
   color: var(--text-faint);
   line-height: 1.4;
   overflow: hidden;
+}
+
+.actions {
+  display: inline-flex;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+/* 与文件卡片的按钮同一套观感：同一件事（接收/拒绝）不该在两种卡片上长得不一样 */
+.btn {
+  padding: 5px 12px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  cursor: pointer;
+  background: var(--panel-hover);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--panel-active);
+  border-color: var(--border-strong);
+}
+
+.btn:disabled {
+  cursor: not-allowed;
+  color: var(--text-faint);
+}
+
+.btn.primary {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 .hint {

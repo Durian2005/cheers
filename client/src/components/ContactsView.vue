@@ -12,6 +12,7 @@ import { computed, ref } from 'vue'
 import { useFriendStore } from '../stores/friend'
 import AddFriendDialog from './AddFriendDialog.vue'
 import AvatarBadge from './AvatarBadge.vue'
+import EmptyState from './EmptyState.vue'
 
 /**
  * 点好友开聊。向上抛而不是在这里直接调 chat store：
@@ -170,8 +171,12 @@ function timeLabel(ts: number): string {
         </div>
       </div>
 
-      <div v-else class="empty">
-        <div class="empty-art" aria-hidden="true">
+      <EmptyState
+        v-else
+        title="还没有好友"
+        hint="点右上角「添加」，用对方完整的用户名搜索"
+      >
+        <template #art>
           <svg viewBox="0 0 64 64" width="64" height="64">
             <circle cx="26" cy="24" r="9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="4 4" />
             <path
@@ -184,10 +189,8 @@ function timeLabel(ts: number): string {
             <circle cx="44" cy="44" r="8" fill="none" stroke="currentColor" stroke-width="1.4" />
             <path d="M44 40.5v7M40.5 44h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
           </svg>
-        </div>
-        <p class="empty-title">还没有好友</p>
-        <p class="empty-hint">点右上角「添加」，用对方完整的用户名搜索</p>
-      </div>
+        </template>
+      </EmptyState>
     </template>
 
     <!-- 待处理面板 -->
@@ -510,33 +513,4 @@ function timeLabel(ts: number): string {
   background: var(--panel-hover);
 }
 
-.empty {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-1);
-  padding: 0 var(--sp-5) var(--sp-6);
-  text-align: center;
-  color: var(--text-faint);
-}
-
-.empty-art {
-  color: var(--text-faint);
-  opacity: 0.75;
-  margin-bottom: var(--sp-2);
-}
-
-.empty-title {
-  font-size: var(--fs-md);
-  font-weight: 500;
-  color: var(--text-dim);
-}
-
-.empty-hint {
-  font-size: var(--fs-sm);
-  line-height: 1.6;
-  color: var(--text-faint);
-}
 </style>
