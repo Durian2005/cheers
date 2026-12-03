@@ -10,6 +10,9 @@ client/src-tauri/gen/
 bin/
 obj/
 *.user
+# Visual Studio 的本机缓存：里面是绝对路径、窗口布局与 .suo 二进制，
+# 一旦入库就是一份"开发机快照"，对别人没用还会泄露目录结构
+.vs/
 
 # ---- Node / Vite ----
 node_modules/
