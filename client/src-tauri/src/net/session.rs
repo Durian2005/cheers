@@ -1572,8 +1572,9 @@ impl P2pHub {
             return;
         }
 
-        // 发送方的"完成"是乐观态：若接收方随后校验失败回 FILE_ERROR，
-        // handle_file_error 会把它改回 failed。
+        // 发送方的"完成"是乐观态：块与 DONE 都发出去了，成败最终由接收方校验决定。
+        // 若接收方随后回 FILE_ERROR，此刻在途表已摘除，内存里扑空——
+        // 由 handle_file_error 的库里兜底按 fileId 把这条消息改回 failed。
         self.settle_outgoing(
             &owner,
             &store,
@@ -2304,6 +2305,42 @@ impl P2pHub {
                 None,
             )
             .await;
+            return;
+        }
+
+        // 迟到的 FILE_ERROR：发送方在 FILE_DONE 后已按"乐观态 done"收尾并摘除
+        // 在途表（发送循环），接收方校验失败回的 FILE_ERROR 在内存里扑空。
+        // 回库里按 fileId 找这条出向消息，只有 done 才改回 failed——
+        // canceled/failed 已是终态，别让一个迟到帧把状态改了又改。
+        if reason != "canceled" {
+            if let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) {
+                if let Some(found) = store
+                    .find_outgoing_file_msg(&owner, peer_id, error.file_id)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    if found.state == crate::net::file::FileState::Done.as_str() {
+                        let _ = store
+                            .update_file_state(
+                                &owner,
+                                &found.msg_id,
+                                crate::net::file::FileState::Failed.as_str(),
+                                Some(&reason),
+                                None,
+                                None,
+                            )
+                            .await;
+                        self.emit_file_state(
+                            peer_id,
+                            &found.msg_id,
+                            error.file_id,
+                            crate::net::file::FileState::Failed.as_str(),
+                            Some(&reason),
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -160,6 +160,15 @@ pub struct ConversationSummary {
     pub unread: i64,
 }
 
+/// 按 fileId 反查文件消息的结果（迟到的 `FILE_ERROR` 收尾用）。
+#[derive(Debug, Clone)]
+pub struct FoundFileMsg {
+    /// 消息幂等键，喂给 [`Self::update_file_state`]。
+    pub msg_id: String,
+    /// `fileMeta.state` 的当前值（调用方自行判断是否需要改）。
+    pub state: String,
+}
+
 impl LocalStore {
     /// 插入一条消息。返回 `false` 表示已存在（唯一索引拦下）。
     pub async fn insert_message(
@@ -432,6 +441,42 @@ impl LocalStore {
             .await?;
 
         Ok(())
+    }
+
+    /// 按 fileId 定位一条**出向**文件消息，返回 `msgId` 与当前 `fileMeta.state`。
+    ///
+    /// 用途：发送方在 `FILE_DONE` 后按"乐观态 done"收尾并摘除在途表（发送循环），
+    /// 接收方随后校验失败回的 `FILE_ERROR` 在内存里扑空——只能回库里按 fileId 找。
+    /// fileId 进程内唯一（发送前与三张在途表比对过），再限定 out 方向，命中必然唯一。
+    pub async fn find_outgoing_file_msg(
+        &self,
+        owner_id: &str,
+        conv_id: &str,
+        file_id: u32,
+    ) -> Result<Option<FoundFileMsg>, StoreError> {
+        let found = self
+            .messages()
+            .find_one(doc! {
+                "ownerId": owner_id,
+                "convId": conv_id,
+                "direction": "out",
+                "fileMeta.fileId": file_id,
+            })
+            .await?;
+
+        let Some(document) = found else {
+            return Ok(None);
+        };
+
+        Ok(Some(FoundFileMsg {
+            msg_id: document.get_str("msgId").unwrap_or_default().to_owned(),
+            state: document
+                .get_document("fileMeta")
+                .ok()
+                .and_then(|meta| meta.get_str("state").ok())
+                .unwrap_or_default()
+                .to_owned(),
+        }))
     }
 
     // -----------------------------------------------------------------------
