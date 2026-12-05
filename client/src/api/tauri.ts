@@ -554,6 +554,8 @@ export interface FileStatePayload {
   fileId: number
   state: FileState
   reason?: string
+  /** 接收完成后的落盘路径；只有"本端收到的文件"才有，卡片靠它显示「打开文件夹」。 */
+  localPath?: string
 }
 
 // ---------------------------------------------------------------------------

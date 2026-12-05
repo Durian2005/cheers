@@ -126,6 +126,11 @@ pub enum MsgEvent {
         state: String,
         /// 失败/取消原因码（协议 §4.3）。
         reason: Option<String>,
+        /// 接收完成后的落盘路径（只有"本端收到的文件"才有）。
+        ///
+        /// 必须随终态一起推给界面：卡片上的「打开文件夹」依赖它，
+        /// 只写库不带路径的话，用户要重开会话才看得见这个按钮。
+        local_path: Option<String>,
     },
 }
 
@@ -2459,7 +2464,15 @@ impl P2pHub {
                 )
                 .await;
         }
-        self.emit_file_state(peer_id, msg_id, file_id, state.as_str(), reason);
+        // 路径随事件一起走：界面要靠它立刻显示「打开文件夹」，不必等重开会话。
+        self.emit_file_state_full(
+            peer_id,
+            msg_id,
+            file_id,
+            state.as_str(),
+            reason,
+            local_path.as_deref(),
+        );
     }
 
     /// 接收侧失败收尾（删 `.part` + 落库 + 广播 + 回对端）。
@@ -2531,12 +2544,26 @@ impl P2pHub {
         state: &str,
         reason: Option<&str>,
     ) {
+        self.emit_file_state_full(peer_id, msg_id, file_id, state, reason, None);
+    }
+
+    /// 带落盘路径的终态事件：只在"本端接收完成"时用（见 [`Self::finish_inbound`]）。
+    fn emit_file_state_full(
+        &self,
+        peer_id: &str,
+        msg_id: &str,
+        file_id: u32,
+        state: &str,
+        reason: Option<&str>,
+        local_path: Option<&str>,
+    ) {
         let _ = self.events.send(MsgEvent::FileState {
             peer_id: peer_id.to_owned(),
             msg_id: msg_id.to_owned(),
             file_id,
             state: state.to_owned(),
             reason: reason.map(str::to_owned),
+            local_path: local_path.map(str::to_owned),
         });
     }
 }

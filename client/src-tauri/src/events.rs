@@ -226,6 +226,7 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
                     file_id,
                     state,
                     reason,
+                    local_path,
                 } => app.emit(
                     "file:state",
                     json!({
@@ -234,6 +235,7 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
                         "fileId": file_id,
                         "state": state,
                         "reason": reason,
+                        "localPath": local_path,
                     }),
                 ),
             };

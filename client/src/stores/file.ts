@@ -10,7 +10,8 @@
  *
  * 事件载荷形状见 `client/src-tauri/src/events.rs`：
  * - `file:progress` `{ peerId, msgId, fileId, transferred, total, bps }`
- * - `file:state`    `{ peerId, msgId, fileId, state, reason? }`
+ * - `file:state`    `{ peerId, msgId, fileId, state, reason?, localPath? }`
+ *   （`localPath` 只在"本端接收完成"时出现，卡片靠它启用「打开文件夹」）
  */
 
 import { onPeerlineEvent, type FileState, type StoredMessage } from '../api/tauri'
@@ -66,7 +67,7 @@ export const useFileStore = defineStore('file', () => {
    * 气泡就会跟着变，无需重新拉历史。
    */
   function applyState(
-    payload: { msgId: string; state: FileState; reason?: string },
+    payload: { msgId: string; state: FileState; reason?: string; localPath?: string },
     patch: (msgId: string, mutate: (msg: StoredMessage) => void) => void,
   ): void {
     patch(payload.msgId, (msg) => {
@@ -74,6 +75,11 @@ export const useFileStore = defineStore('file', () => {
         msg.fileMeta.state = payload.state
         if (payload.reason !== undefined && payload.reason !== null) {
           msg.fileMeta.reason = payload.reason
+        }
+        // 接收完成的终态会带落盘路径：卡片上的「打开文件夹」依赖它。
+        // 只写库不带过来的话，按钮要等重开会话才出现，用户会以为没做。
+        if (payload.localPath) {
+          msg.fileMeta.localPath = payload.localPath
         }
       }
     })
@@ -150,4 +156,5 @@ interface FileStateRaw {
   fileId: number
   state: FileState
   reason?: string
+  localPath?: string
 }
