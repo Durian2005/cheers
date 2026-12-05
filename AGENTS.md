@@ -13,6 +13,7 @@
 | [docs/data-model.md](docs/data-model.md) | 动数据库、加字段、写查询前 |
 | [docs/decisions.md](docs/decisions.md) | 想推翻既有方案前，先看当初为什么这么定 |
 | [docs/prd.md](docs/prd.md) | 功能范围、优先级、验收标准（产品视角） |
+| [docs/test-cases.md](docs/test-cases.md) | 黑盒验收用例表（49 条，每条带可复跑的证据），复核验收或写测试章节前 |
 | [docs/tasks/M0.md](docs/tasks/M0.md) | M0 的 10 张任务卡（已完成，作为格式样板） |
 | [docs/tasks/M1.md](docs/tasks/M1.md) | M1 账号体系（已完成） |
 | [docs/tasks/M2.md](docs/tasks/M2.md) | M2 好友域（已完成，含界面实测留档） |
@@ -191,7 +192,10 @@ PEERLINE_PROFILE=b \
       （前三项由 `scripts/e2e-m4-files.mjs` 断言；重投幂等由 `tests/burn.rs` 覆盖）
 - [x] `TODO` 清零（2026-12-04 全仓 grep = 0），`cargo clippy` / `cargo fmt` /
       `dotnet build -warnaserror` / `vue-tsc` 四项均无告警
-- [ ] 设计文档成稿（章节结构见 §10），截图 ≥ 12 张
+- [x] 截图 ≥ 12 张：`.screenshots/m5/` 共 **22 张**（登录/注册、三栏主窗、加好友、待处理申请、
+      文件四态、正在输入、闪照四态、设置四组、浅色对照），由 `scripts/capture-m5-shots.mjs`
+      一条命令重跑，2026-12-05 定稿 0 失败
+- [ ] 设计文档成稿（章节结构见 §10）
 
 ## 10. 设计文档章节（交付物之一）
 
