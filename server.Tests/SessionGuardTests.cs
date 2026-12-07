@@ -45,13 +45,13 @@ public sealed class SessionGuardTests
     public async Task 登录后业务帧放行_连接保持()
     {
         var store = new FakeUserStore();
-        var stage1 = PasswordHasherTests.DeriveStage1("guard_1", TestPassword);
-        _ = await RegisterHandler.HandleAsync(store, new Register("guard_1", stage1, "守卫"));
+        var stage1 = PasswordHasherTests.DeriveStage1(TestAccounts.Number("guard_1"), TestPassword);
+        _ = await RegisterHandler.HandleAsync(store, new Register(TestAccounts.Number("guard_1"), stage1, "守卫"));
 
         await using var harness = await TestServerHarness.StartAsync(store);
         await using var ssl = await harness.ConnectAsync();
 
-        await TlsTestClient.SendAsync(ssl, new Login("guard_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Login(TestAccounts.Number("guard_1"), stage1), harness.Token);
         var (loginHeader, loginBody) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
         Assert.IsType<LoginOk>(MessageCodec.Decode(loginHeader.Type, loginBody));
@@ -77,20 +77,20 @@ public sealed class SessionGuardTests
     public async Task 同账号重复登录_旧连接被断开_新连接可用()
     {
         var store = new FakeUserStore();
-        var stage1 = PasswordHasherTests.DeriveStage1("twin_1", TestPassword);
-        _ = await RegisterHandler.HandleAsync(store, new Register("twin_1", stage1, "双开"));
+        var stage1 = PasswordHasherTests.DeriveStage1(TestAccounts.Number("twin_1"), TestPassword);
+        _ = await RegisterHandler.HandleAsync(store, new Register(TestAccounts.Number("twin_1"), stage1, "双开"));
 
         await using var harness = await TestServerHarness.StartAsync(store);
 
         // 第一条连接登录成功。
         await using var first = await harness.ConnectAsync();
-        await TlsTestClient.SendAsync(first, new Login("twin_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(first, new Login(TestAccounts.Number("twin_1"), stage1), harness.Token);
         var (firstHeader, _) = await FrameReader.ReadAsync(first, harness.Token);
         Assert.Equal(MessageType.LoginOk, firstHeader.Type);
 
         // 第二条连接用同一账号登录：它必须成功。
         await using var second = await harness.ConnectAsync();
-        await TlsTestClient.SendAsync(second, new Login("twin_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(second, new Login(TestAccounts.Number("twin_1"), stage1), harness.Token);
         var (secondHeader, _) = await FrameReader.ReadAsync(second, harness.Token);
         Assert.Equal(MessageType.LoginOk, secondHeader.Type);
 
@@ -109,8 +109,8 @@ public sealed class SessionGuardTests
     public async Task token过期后业务帧被拒()
     {
         var store = new FakeUserStore();
-        var stage1 = PasswordHasherTests.DeriveStage1("expire_1", TestPassword);
-        _ = await RegisterHandler.HandleAsync(store, new Register("expire_1", stage1, "过期"));
+        var stage1 = PasswordHasherTests.DeriveStage1(TestAccounts.Number("expire_1"), TestPassword);
+        _ = await RegisterHandler.HandleAsync(store, new Register(TestAccounts.Number("expire_1"), stage1, "过期"));
 
         // 注入时钟：用 1 分钟的 TTL，再把表往前拨，不靠真的等。
         var now = DateTimeOffset.UtcNow;
@@ -119,7 +119,7 @@ public sealed class SessionGuardTests
         await using var harness = await TestServerHarness.StartAsync(store, issuer: issuer);
         await using var ssl = await harness.ConnectAsync();
 
-        await TlsTestClient.SendAsync(ssl, new Login("expire_1", stage1), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Login(TestAccounts.Number("expire_1"), stage1), harness.Token);
         var (loginHeader, _) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
 
@@ -142,19 +142,21 @@ public sealed class SessionGuardTests
     public async Task 登录后搜索好友_返回结果帧()
     {
         var store = new FakeUserStore();
-        var searcherStage1 = PasswordHasherTests.DeriveStage1("searcher_1", TestPassword);
-        _ = await RegisterHandler.HandleAsync(store, new Register("searcher_1", searcherStage1, "搜索者"));
+        var searcherStage1 = PasswordHasherTests.DeriveStage1(TestAccounts.Number("searcher_1"), TestPassword);
+        var target = TestAccounts.Number("search_target_1");
+        _ = await RegisterHandler.HandleAsync(store, new Register(TestAccounts.Number("searcher_1"), searcherStage1, "搜索者"));
         _ = await RegisterHandler.HandleAsync(store, new Register(
-            "search_target_1", PasswordHasherTests.DeriveStage1("search_target_1", TestPassword), "被搜到的人"));
+            target, PasswordHasherTests.DeriveStage1(target, TestPassword), "被搜到的人"));
 
         await using var harness = await TestServerHarness.StartAsync(store, friends: new FakeFriendStore());
         await using var ssl = await harness.ConnectAsync();
 
-        await TlsTestClient.SendAsync(ssl, new Login("searcher_1", searcherStage1), harness.Token);
+        await TlsTestClient.SendAsync(ssl, new Login(TestAccounts.Number("searcher_1"), searcherStage1), harness.Token);
         var (loginHeader, _) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.LoginOk, loginHeader.Type);
 
-        await TlsTestClient.SendAsync(ssl, new FriendSearch("search_target"), harness.Token);
+        // 搜索键现在是账号编号（昵称允许重名，不能当寻址用）。发完整编号走精确匹配路径。
+        await TlsTestClient.SendAsync(ssl, new FriendSearch(target), harness.Token);
 
         var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
         Assert.Equal(MessageType.FriendSearchResult, header.Type);
@@ -170,8 +172,8 @@ public sealed class SessionGuardTests
     public async Task 登录后在线_断开后离线()
     {
         var store = new FakeUserStore();
-        var stage1 = PasswordHasherTests.DeriveStage1("presence_1", TestPassword);
-        _ = await RegisterHandler.HandleAsync(store, new Register("presence_1", stage1, "在线"));
+        var stage1 = PasswordHasherTests.DeriveStage1(TestAccounts.Number("presence_1"), TestPassword);
+        _ = await RegisterHandler.HandleAsync(store, new Register(TestAccounts.Number("presence_1"), stage1, "在线"));
 
         var registry = new SessionRegistry();
         await using var harness = await TestServerHarness.StartAsync(store, registry: registry);
@@ -179,7 +181,7 @@ public sealed class SessionGuardTests
         string userId;
         await using (var ssl = await harness.ConnectAsync())
         {
-            await TlsTestClient.SendAsync(ssl, new Login("presence_1", stage1), harness.Token);
+            await TlsTestClient.SendAsync(ssl, new Login(TestAccounts.Number("presence_1"), stage1), harness.Token);
             var (header, body) = await FrameReader.ReadAsync(ssl, harness.Token);
             Assert.Equal(MessageType.LoginOk, header.Type);
             userId = Assert.IsType<LoginOk>(MessageCodec.Decode(header.Type, body)).UserId;

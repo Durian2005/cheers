@@ -28,8 +28,8 @@ public sealed class EndpointFlowTests
     {
         var users = new FakeUserStore();
         var friends = new FakeFriendStore();
-        var alice = await RegisterAsync(users, "ep_alice", "爱丽丝");
-        var bob = await RegisterAsync(users, "ep_bob", "鲍勃");
+        var alice = await RegisterAsync(users, TestAccounts.Number("ep_alice"), "爱丽丝");
+        var bob = await RegisterAsync(users, TestAccounts.Number("ep_bob"), "鲍勃");
         friends.AddFriend(alice.UserId, bob.UserId);
 
         await using var harness = await TestServerHarness.StartAsync(users, friends);
@@ -37,7 +37,7 @@ public sealed class EndpointFlowTests
         // A 上线并上报端点。指纹用 64 位十六进制占位（真实值由客户端算，服务端只做格式校验）。
         var endpointFingerprint = new string('d', 64);
         var aliceSsl = await harness.ConnectAsync();
-        var aliceLogin = await LoginAsync(aliceSsl, harness, "ep_alice");
+        var aliceLogin = await LoginAsync(aliceSsl, harness, TestAccounts.Number("ep_alice"));
         await TlsTestClient.SendAsync(
             aliceSsl,
             new Endpoint((ushort)51234, endpointFingerprint, "10.0.0.7"),
@@ -45,7 +45,7 @@ public sealed class EndpointFlowTests
 
         // B 上线后查询：应当拿到 A 的端点，且 IP 是服务端观察到的回环地址（不是自报的 10.0.0.7）。
         await using var bobSsl = await harness.ConnectAsync();
-        var bobLogin = await LoginAsync(bobSsl, harness, "ep_bob");
+        var bobLogin = await LoginAsync(bobSsl, harness, TestAccounts.Number("ep_bob"));
         Assert.NotEqual(aliceLogin.UserId, bobLogin.UserId);
 
         var online = await QueryAsync(bobSsl, harness, alice.UserId);

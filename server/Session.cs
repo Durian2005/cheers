@@ -193,12 +193,15 @@ internal sealed class Session : IDisposable
             return;
         }
 
-        // 业务帧守卫（决策 D4）：LOGIN / REGISTER / PING 是唯一允许在未认证连接上出现的消息。
-        // 其余任何帧都要求「本连接已登录 + token 未过期」，否则回 1003 并断开。
+        // 业务帧守卫（决策 D4）：LOGIN / REGISTER / ALLOC_ACCOUNT / PING 是唯一允许在
+        // 未认证连接上出现的消息。其余任何帧都要求「本连接已登录 + token 未过期」，否则回 1003 并断开。
+        //
+        // 为什么 ALLOC_ACCOUNT 也在白名单里：注册要两步——先取号、再算 stage1、再提交，
+        // 取号时连接还没登录，若不放开，新客户端连号都拿不到（protocol §3.3）。
         //
         // 为什么断开而不只是回错误：只要连接还活着，攻击者就能无限次重放试探，
         // 而「未登录就发业务帧」在正常客户端里根本不可能发生。
-        if (message is not (Ping or Login or Register)
+        if (message is not (Ping or Login or Register or AllocAccount)
             && !await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false))
         {
             return;

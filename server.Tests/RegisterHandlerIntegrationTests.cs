@@ -21,7 +21,7 @@ public sealed class RegisterHandlerIntegrationTests
     {
         var database = await MongoTestSupport.RequireMongoAsync();
         var store = new MongoUserStore(database.ServerDb);
-        var username = MongoTestSupport.UniqueUsername();
+        var username = MongoTestSupport.UniqueAccountNumber();
         try
         {
             var stage1 = PasswordHasherTests.DeriveStage1(username, TestPassword);
@@ -54,7 +54,7 @@ public sealed class RegisterHandlerIntegrationTests
     {
         var database = await MongoTestSupport.RequireMongoAsync();
         var store = new MongoUserStore(database.ServerDb);
-        var username = MongoTestSupport.UniqueUsername();
+        var username = MongoTestSupport.UniqueAccountNumber();
         try
         {
             var stage1 = PasswordHasherTests.DeriveStage1(username, TestPassword);

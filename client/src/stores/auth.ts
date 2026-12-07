@@ -28,6 +28,8 @@ export interface RegisterOutcome {
   ok: boolean
   code?: string
   message?: string
+  /** 服务端分配的账号编号；注册被拒时也可能有值（号已分配、会跳号）。 */
+  username?: string
 }
 
 export const useAuthStore = defineStore('auth', () => {
@@ -164,19 +166,20 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /**
-   * 注册。本地校验失败与服务端拒绝都以 `ok:false` 返回，界面内联展示；
-   * 成功时把用户名带回登录页（store 保存，AuthView 切 tab 预填）。
+   * 注册。只需昵称与密码——账号编号由服务端分配。
+   *
+   * 成功时把编号记进 `registeredUsername` 并作为"上次登录名"预填：
+   * 编号是他唯一的登录凭据，界面必须给他看一遍再进登录页。
    */
   async function register(
     addr: string,
-    username: string,
     password: string,
     nicknameInput: string,
   ): Promise<RegisterOutcome> {
-    const outcome = await authRegister(addr, username, password, nicknameInput)
-    if (outcome.ok) {
-      registeredUsername.value = username
-      lastUsername.value = username
+    const outcome = await authRegister(addr, password, nicknameInput)
+    if (outcome.ok && outcome.username) {
+      registeredUsername.value = outcome.username
+      lastUsername.value = outcome.username
     }
     return outcome
   }

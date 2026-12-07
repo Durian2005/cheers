@@ -41,10 +41,11 @@ internal static class FriendSearchHandler
         ArgumentNullException.ThrowIfNull(friends);
         ArgumentException.ThrowIfNullOrEmpty(viewerId);
 
-        var keyword = (message.Keyword ?? string.Empty).Trim();
+        // 搜索键就是账号编号，与登录同一套归一化：用户抄成小写 `u-2026-0001` 也要能搜到。
+        var keyword = AccountNumber.Normalize(message.Keyword ?? string.Empty);
 
         // 空关键词不查库：`^` + 空串等于全表扫描，一个空请求就能把整张 users 拉出来。
-        // 超长同样直接回空——username 最长 20 位，再长必然无匹配。
+        // 超长同样直接回空——编号最长十几位（`U-2026-0001`），超过上限必然无匹配。
         if (keyword.Length == 0 || keyword.Length > MaxKeywordLength)
         {
             return new FriendSearchResult([]);

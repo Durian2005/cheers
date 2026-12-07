@@ -27,12 +27,13 @@ const EXE = process.env.PEERLINE_EXE ?? path.join(ROOT, 'target', 'debug', 'peer
 const SHOT_DIR = path.join(ROOT, '.screenshots')
 const SERVER_ADDR = process.env.PEERLINE_ADDR ?? '127.0.0.1:9000'
 
-// 账号名带时间戳：每跑一次都是新账号，不依赖预置数据，也不会撞「用户名已存在」
+// 账号编号由服务端分配（protocol §3.3）：注册时拿不到，所以只留空变量，注册后再赋值。
+// STAMP 仍要给每个实例的 WebView2 数据目录去重。
 const STAMP = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-const USER_A = `e3ca${STAMP}`
-const USER_B = `e3cb${STAMP}`
-const USER_C = `e3cc${STAMP}`
 const PASS = 'Passw0rd!2026'
+let USER_A = ''
+let USER_B = ''
+let USER_C = ''
 
 const results = []
 function check(name, ok, detail = '') {
@@ -258,7 +259,7 @@ function launch(tag, port, dataDir) {
     env: {
       ...process.env,
       WEBVIEW2_USER_DATA_FOLDER: dir,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --no-sandbox`,
       PEERLINE_PROFILE: tag,
     },
     stdio: ['ignore', log, log],
@@ -295,28 +296,49 @@ async function closeClient(client) {
 
 /* ---------- 页面动作 ---------- */
 
-/** 切 tab、填三个必填字段、提交。 */
-async function submitForm(cdp, tab, username, password, nickname) {
+/**
+ * 切 tab、填字段、提交。
+ *
+ * 注册时**没有用户名可言**：账号编号由服务端分配（protocol §3.3），
+ * 所以这里填「密码 + 确认密码 + 昵称」，提交后从成功横幅里读回编号并返回。
+ * 登录时第一个参数就是那串编号。
+ */
+async function submitForm(cdp, tab, account, password, nickname) {
   await cdp.eval(`(() => {
     const t = [...document.querySelectorAll('.tabs .tab')].find(x => x.textContent.trim() === ${JSON.stringify(tab)})
     if (t) t.click()
     return true
   })()`)
   await sleep(300)
+  if (tab === '注册') {
+    await cdp.eval(`(() => {
+      const H = window.__e2e
+      H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
+      H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
+      H.fill(H.byLabel('确认密码'), ${JSON.stringify(password)})
+      H.fill(H.byLabel('昵称'), ${JSON.stringify(nickname)})
+      return true
+    })()`)
+    await sleep(150)
+    await cdp.eval(`document.querySelector('form.form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); true`)
+    const assigned = await cdp.waitFor(`window.__e2e.text('.banner code.account')`, 15000)
+    if (!assigned) {
+      const why = await cdp.eval(`window.__e2e.text('.banner, .form-error, .field-error')`)
+      throw new Error(`[${cdp.tag}] 注册后没拿到账号编号：${why}`)
+    }
+    return assigned
+  }
+
   await cdp.eval(`(() => {
     const H = window.__e2e
     H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
-    H.fill(H.byLabel('用户名'), ${JSON.stringify(username)})
+    H.fill(H.byLabel('账号编号'), ${JSON.stringify(account)})
     H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
-    const nick = H.byLabel('昵称')
-    if (nick) H.fill(nick, ${JSON.stringify(nickname)})
     return true
   })()`)
   await sleep(150)
-  await cdp.eval(`(() => {
-    document.querySelector('form.form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-    return true
-  })()`)
+  await cdp.eval(`document.querySelector('form.form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); true`)
+  return account
 }
 
 /**
@@ -429,26 +451,25 @@ async function main() {
   const all = [A, B, C]
 
   try {
-    /* ===== 准备：注册三个账号 ===== */
-    for (const [cli, user, nick] of [
-      [A, USER_A, '甲'],
-      [B, USER_B, '乙'],
-      [C, USER_C, '丙'],
+    /* ===== 准备：注册并登录三个账号（编号由服务端分配） ===== */
+    const registered = []
+    for (const [cli, nick] of [
+      [A, '甲'],
+      [B, '乙'],
+      [C, '丙'],
     ]) {
-      await submitForm(cli.cdp, '注册', user, PASS, nick)
-      const notice = await cli.cdp.waitFor(`window.__e2e.text('.banner')`, 10000)
-      check(`注册 ${user}`, !!notice && notice.includes('注册成功'), String(notice))
+      const account = await submitForm(cli.cdp, '注册', '', PASS, nick)
+      check(`注册 ${nick} 拿到编号`, /^U-\d{4}-\d{4,}$/.test(account), account)
+      registered.push([cli, account])
     }
+    ;[USER_A, USER_B, USER_C] = registered.map(([, account]) => account)
+    console.log(`账号：A=${USER_A} B=${USER_B} C=${USER_C}`)
 
-    for (const [cli, user] of [
-      [A, USER_A],
-      [B, USER_B],
-      [C, USER_C],
-    ]) {
-      await submitForm(cli.cdp, '登录', user, PASS, '')
+    for (const [cli, account] of registered) {
+      await submitForm(cli.cdp, '登录', account, PASS, '')
       const ok = await cli.cdp.waitFor(`!!document.querySelector('nav.rail')`, 15000)
       const err = ok ? '' : (await cli.cdp.eval(`window.__e2e.text('.form-error, .banner')`)) || '无报错文案'
-      check(`登录 ${user} 进入主界面`, !!ok, err)
+      check(`登录 ${account} 进入主界面`, !!ok, err)
     }
 
     /* ===== 准备：A 与 B、C 建立好友关系 ===== */

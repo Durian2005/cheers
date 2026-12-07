@@ -22,8 +22,8 @@ public sealed class PresenceFlowTests
     public async Task 好友上线与断线_都收到PRESENCE()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "pre_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "pre_bob", "鲍勃");
+        var alice = await RegisterAsync(store, TestAccounts.Number("pre_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("pre_bob"), "鲍勃");
 
         var friends = new FakeFriendStore();
         friends.AddFriend(alice.UserId, bob.UserId);
@@ -32,11 +32,11 @@ public sealed class PresenceFlowTests
 
         // B 先上线，此时 A 还没登录，B 不会收到任何推送。
         await using var bobSsl = await harness.ConnectAsync();
-        var bobLogin = await LoginAsync(bobSsl, harness, "pre_bob");
+        var bobLogin = await LoginAsync(bobSsl, harness, TestAccounts.Number("pre_bob"));
 
         // A 登录 → B 应收到 PRESENCE{A, true}。
         await using var aliceSsl = await harness.ConnectAsync();
-        var aliceLogin = await LoginAsync(aliceSsl, harness, "pre_alice");
+        var aliceLogin = await LoginAsync(aliceSsl, harness, TestAccounts.Number("pre_alice"));
 
         var (onlineHeader, onlineBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
         Assert.Equal(MessageType.Presence, onlineHeader.Type);
@@ -59,9 +59,9 @@ public sealed class PresenceFlowTests
     public async Task 非好友上下线_不产生任何推送()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "scope_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "scope_bob", "鲍勃");
-        var mallory = await RegisterAsync(store, "scope_mallory", "陌生人");
+        var alice = await RegisterAsync(store, TestAccounts.Number("scope_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("scope_bob"), "鲍勃");
+        var mallory = await RegisterAsync(store, TestAccounts.Number("scope_mallory"), "陌生人");
 
         var friends = new FakeFriendStore();
         friends.AddFriend(alice.UserId, bob.UserId);      // mallory 谁的好友都不是
@@ -69,12 +69,12 @@ public sealed class PresenceFlowTests
         await using var harness = await TestServerHarness.StartAsync(store, friends: friends);
 
         await using var bobSsl = await harness.ConnectAsync();
-        await LoginAsync(bobSsl, harness, "scope_bob");
+        await LoginAsync(bobSsl, harness, TestAccounts.Number("scope_bob"));
 
         // 陌生人登录再下线，中间不产生任何发给 B 的帧。
         await using (var mallorySsl = await harness.ConnectAsync())
         {
-            await LoginAsync(mallorySsl, harness, "scope_mallory");
+            await LoginAsync(mallorySsl, harness, TestAccounts.Number("scope_mallory"));
         }
 
         // B 发 PING：如果广播范围写错了，读到的会是 PRESENCE 而不是 PONG。
@@ -89,9 +89,9 @@ public sealed class PresenceFlowTests
     public async Task 好友列表_online与目录一致()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "lst_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "lst_bob", "鲍勃");
-        var mallory = await RegisterAsync(store, "lst_mallory", "陌生人");
+        var alice = await RegisterAsync(store, TestAccounts.Number("lst_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("lst_bob"), "鲍勃");
+        var mallory = await RegisterAsync(store, TestAccounts.Number("lst_mallory"), "陌生人");
 
         var friends = new FakeFriendStore();
         friends.AddFriend(alice.UserId, bob.UserId);
@@ -99,14 +99,14 @@ public sealed class PresenceFlowTests
         await using var harness = await TestServerHarness.StartAsync(store, friends: friends);
 
         await using var bobSsl = await harness.ConnectAsync();
-        await LoginAsync(bobSsl, harness, "lst_bob");
+        await LoginAsync(bobSsl, harness, TestAccounts.Number("lst_bob"));
 
         // 陌生人也在线——它不该出现在 A 的列表里，尽管此刻确实在线。
         await using var mallorySsl = await harness.ConnectAsync();
-        await LoginAsync(mallorySsl, harness, "lst_mallory");
+        await LoginAsync(mallorySsl, harness, TestAccounts.Number("lst_mallory"));
 
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "lst_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("lst_alice"));
 
         await TlsTestClient.SendAsync(aliceSsl, new FriendListReq(), harness.Token);
 

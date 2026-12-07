@@ -16,7 +16,12 @@ public sealed class LoginHandlerTests
     private const string TestPassword = "Test#12345";
 
     private static Login NewLogin(string username, string? stage1 = null)
-        => new(username, stage1 ?? PasswordHasherTests.DeriveStage1(username, TestPassword));
+    {
+        // 用例里写的是可读名，真正落库/登录的是编号；派生与提交必须用同一串，
+        // 否则 stage1 的确定性盐对不上，任何"密码明明没错"的用例都会红。
+        var account = TestAccounts.Number(username);
+        return new(account, stage1 ?? PasswordHasherTests.DeriveStage1(account, TestPassword));
+    }
 
     [Fact]
     public async Task 正确登录_回Ok与token与userId口径()
@@ -24,7 +29,7 @@ public sealed class LoginHandlerTests
         var store = new FakeUserStore();
         var issuer = new TokenIssuer();
         _ = await RegisterHandler.HandleAsync(store, new Register(
-            "grace_1", PasswordHasherTests.DeriveStage1("grace_1", TestPassword), "格蕾丝"));
+            TestAccounts.Number("grace_1"), PasswordHasherTests.DeriveStage1(TestAccounts.Number("grace_1"), TestPassword), "格蕾丝"));
 
         var result = await LoginHandler.HandleAsync(store, issuer, NewLogin("grace_1"));
 
@@ -43,11 +48,11 @@ public sealed class LoginHandlerTests
     {
         var store = new FakeUserStore();
         _ = await RegisterHandler.HandleAsync(store, new Register(
-            "hank_1", PasswordHasherTests.DeriveStage1("hank_1", TestPassword), "汉克"));
+            TestAccounts.Number("hank_1"), PasswordHasherTests.DeriveStage1(TestAccounts.Number("hank_1"), TestPassword), "汉克"));
 
         // 三条路径：真用户 + 错口令 / 没这个用户 + 合法格式的哈希 / 没用户 + 垃圾输入
         var wrongPassword = await LoginHandler.HandleAsync(
-            store, new TokenIssuer(), NewLogin("hank_1", PasswordHasherTests.DeriveStage1("hank_1", "Wrong#999")));
+            store, new TokenIssuer(), NewLogin("hank_1", PasswordHasherTests.DeriveStage1(TestAccounts.Number("hank_1"), "Wrong#999")));
         var noSuchUser = await LoginHandler.HandleAsync(
             store, new TokenIssuer(), NewLogin("nobody_1"));
         var garbage = await LoginHandler.HandleAsync(
@@ -95,7 +100,7 @@ public sealed class LoginHandlerTests
     {
         var store = new FakeUserStore();
         _ = await RegisterHandler.HandleAsync(store, new Register(
-            "kate_1", PasswordHasherTests.DeriveStage1("kate_1", TestPassword), "凯特"));
+            TestAccounts.Number("kate_1"), PasswordHasherTests.DeriveStage1(TestAccounts.Number("kate_1"), TestPassword), "凯特"));
 
         var first = Assert.IsType<LoginOk>(await LoginHandler.HandleAsync(store, new TokenIssuer(), NewLogin("kate_1")));
         var second = Assert.IsType<LoginOk>(await LoginHandler.HandleAsync(store, new TokenIssuer(), NewLogin("kate_1")));
@@ -117,8 +122,17 @@ public sealed class LoginHandlerTests
 
         public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+        /// <summary>本 fake 只服务登录路径；取号走到这里是用例写错了，直接暴露。</summary>
+        public Task<long> NextUserSequenceAsync(int year, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("CorruptedStore 不参与取号用例");
+
         public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
+
+        /// <summary>本 fake 只服务登录路径；改密码走到这里是用例写错了，直接暴露。</summary>
+        public Task<bool> UpdatePasswordAsync(
+            string userId, string passwordHash, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("CorruptedStore 不参与改密码用例");
 
         /// <summary>本 fake 只服务登录路径；搜索与按 id 查走到这里是用例写错了，直接暴露。</summary>
         public Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(

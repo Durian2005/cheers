@@ -48,9 +48,10 @@ pub const STAGE1_LEN: usize = 32;
 /// 确定性盐A 的前缀（D5：`SHA-256("peerline:" + username)` 前 16 字节）。
 pub const SALT_PREFIX: &str = "peerline:";
 
-/// 用户名规则（与服务端 RegisterHandler 一致）：3–20 位 `[a-zA-Z0-9_]`。
-const USERNAME_MIN: usize = 3;
-const USERNAME_MAX: usize = 20;
+/// 账号编号规则（与服务端 `AccountNumber` 一致，protocol §3.3）：`U-<四位年>-<四位以上序号>`。
+///
+/// 客户端**不生成**编号，只负责识别形态与大小写归一化：编号是服务端用 `counters` 原子分配的。
+const ACCOUNT_MIN_LEN: usize = 11; // U-2026-0001
 
 /// 密码明文最小长度（本地校验；服务端不校验明文，只认 stage1 格式）。
 pub const PASSWORD_MIN: usize = 8;
@@ -61,10 +62,10 @@ const NICKNAME_MAX_CHARS: usize = 24;
 /// session.json 文件名，与 known_hosts.json 同目录（`%LOCALAPPDATA%\PeerLineData\client\`）。
 pub const SESSION_FILE_NAME: &str = "session.json";
 
-/// 命令的统一返回结构：`{ok, code, message}`。
+/// 命令的统一返回结构：`{ok, code, message, username?}`。
 ///
 /// `code` 稳定、可被前端映射文案，三类取值：
-/// - 本地校验失败：`invalid_username` / `invalid_password` / `invalid_nickname`；
+/// - 本地校验失败：`invalid_account` / `invalid_password` / `invalid_nickname`；
 /// - 网络与信任层失败：复用 [`CtrlError::code()`]（`network` / `tls_fingerprint_mismatch` …）；
 /// - 服务端拒绝：协议错误码的字符串形式（`"1002"` 等，见 protocol.md §5）。
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +75,10 @@ pub struct AuthOutcome {
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// 注册成功时服务端分配的账号编号。这是用户唯一能用来登录的东西，
+    /// 前端必须醒目展示——他说的是"我只设昵称和密码"，那么编号就是他的login名。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 impl AuthOutcome {
@@ -82,6 +87,16 @@ impl AuthOutcome {
             ok: true,
             code: None,
             message: None,
+            username: None,
+        }
+    }
+
+    fn ok_with_account(username: String) -> Self {
+        Self {
+            ok: true,
+            code: None,
+            message: None,
+            username: Some(username),
         }
     }
 
@@ -90,6 +105,7 @@ impl AuthOutcome {
             ok: false,
             code: Some(code.into()),
             message: Some(message.into()),
+            username: None,
         }
     }
 }
@@ -129,20 +145,48 @@ pub fn derive_stage1(username: &str, password: &str) -> String {
     )
 }
 
-/// 用户名是否合法（与服务端 RegisterHandler 同一规则，双向校验双保险）。
-pub fn is_valid_username(username: &str) -> bool {
-    let len = username.chars().count();
-    (USERNAME_MIN..=USERNAME_MAX).contains(&len)
-        && username
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+/// 形如 `u-2026-0001` 的账号编号（大小写不敏感）。序号至少 4 位，与协议 §3.3 一致。
+///
+/// 手写字节判断而不引 `regex`：只需要一次形态识别，为它拉一个正则库不划算。
+fn looks_like_account(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if !value.is_ascii() || bytes.len() < ACCOUNT_MIN_LEN {
+        return false;
+    }
+
+    (bytes[0] == b'u' || bytes[0] == b'U')
+        && bytes[1] == b'-'
+        && bytes[6] == b'-'
+        && bytes[2..6].iter().all(u8::is_ascii_digit)
+        && bytes[7..].iter().all(u8::is_ascii_digit)
 }
 
-/// 登录的本地校验：用户名规则 + 密码 ≥8 位。
+/// 是否为本服务端分配的编号（落库形态，大写 `U`）。
+pub fn is_valid_account_number(value: &str) -> bool {
+    value.starts_with('U') && looks_like_account(value)
+}
+
+/// 登录前的归一化：**只有编号形态**才转大写。
+///
+/// 编号体系上线前注册的账号（例如演示账号 `demo_a`）名字里有小写，
+/// 一律大写化会让这些历史账号永远登不进去 —— 与服务端 `AccountNumber.Normalize` 同一口径。
+pub fn normalize_account(value: &str) -> String {
+    let trimmed = value.trim();
+    if looks_like_account(trimmed) {
+        trimmed.to_uppercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 登录的本地校验：账号非空 + 密码 ≥8 位。
 /// 返回 `Some(code)` 表示不通过，**不得发起任何网络请求**。
-pub fn validate_login(username: &str, password: &str) -> Option<&'static str> {
-    if !is_valid_username(username) {
-        return Some("invalid_username");
+///
+/// 不再校验用户名格式：编号由服务端分配，客户端做形态校验只会误伤历史账号；
+/// 是否真的存在，由服务端统一回 1001（不区分「不存在」与「密码错」）。
+pub fn validate_login(account: &str, password: &str) -> Option<&'static str> {
+    if account.trim().is_empty() {
+        return Some("invalid_account");
     }
     if password.chars().count() < PASSWORD_MIN {
         return Some("invalid_password");
@@ -150,20 +194,19 @@ pub fn validate_login(username: &str, password: &str) -> Option<&'static str> {
     None
 }
 
-/// 注册的本地校验：登录规则 + 昵称 trim 后 1–24 字符。
-pub fn validate_registration(
-    username: &str,
-    password: &str,
-    nickname: &str,
-) -> Option<&'static str> {
-    validate_login(username, password).or_else(|| {
-        let trimmed = nickname.trim();
-        if trimmed.is_empty() || trimmed.chars().count() > NICKNAME_MAX_CHARS {
-            Some("invalid_nickname")
-        } else {
-            None
-        }
-    })
+/// 注册的本地校验：密码 ≥8 位 + 昵称 trim 后 1–24 字符。
+///
+/// **没有账号名这一项**：编号由服务端在注册流程里分配（`ALLOC_ACCOUNT(72)`）。
+pub fn validate_registration(password: &str, nickname: &str) -> Option<&'static str> {
+    if password.chars().count() < PASSWORD_MIN {
+        return Some("invalid_password");
+    }
+    let trimmed = nickname.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > NICKNAME_MAX_CHARS {
+        Some("invalid_nickname")
+    } else {
+        None
+    }
 }
 
 /// 默认路径：`%LOCALAPPDATA%\PeerLineData\client\session.json`（与信任存储同目录）。
@@ -210,24 +253,53 @@ pub fn save_last_username(path: &Path, username: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 一次性注册：建 TLS → 发 REGISTER → 等 REGISTER_RESULT → 断开。
+/// 一次性注册：建 TLS → 取号 `ALLOC_ACCOUNT` → 本地派生 stage1 → `REGISTER` → 断开。
 ///
-/// 注册不需要常驻连接（成功后客户端转去登录，走常驻会话），所以这是一次性
-/// 往返。信任判断与登录共用 [`establish_tls`]——TOFU/pinning 只有这一份实现。
+/// 为什么是两步（protocol §3.3）：stage1 的盐是 `SHA-256("peerline:" + username)`，
+/// 而编号由服务端分配 —— 没有号就算不出 stage1，所以顺序不能反。
+/// 两步走**同一条 TLS 连接**：多握一次手除了慢几十毫秒没有任何好处，也不会让取号更安全。
+///
+/// 注册不需要常驻连接（成功后客户端转去登录，走常驻会话），所以这是一次性往返。
+/// 信任判断与登录共用 [`establish_tls`]——TOFU/pinning 只有这一份实现。
 /// 公开（而非 `pub(crate)`）是为了让 `tests/auth.rs` 直接对真 TLS 服务端做端到端断言。
+///
+/// 明文口令在这里被派生后立刻丢弃：本函数的第二参数是它最后一次以明文形式存在的地方。
 pub async fn register_once(
     addr: &str,
     trust_path: &Path,
-    username: &str,
-    stage1: &str,
+    password: &str,
     nickname: &str,
 ) -> Result<AuthOutcome, CtrlError> {
     let mut store = TrustStore::open(trust_path)?;
     let (mut stream, _fingerprint, _decision) = establish_tls(addr, &mut store).await?;
 
+    // ---- 第一步：取号 ----
+    let alloc = ControlMsg::AllocAccount(Empty {});
+    let body = alloc
+        .encode()
+        .map_err(|err| CtrlError::Protocol(err.to_string()))?;
+    let header = Header::new(alloc.ty(), body.len() as u32);
+
+    timeout(LOGIN_TIMEOUT, write_frame(&mut stream, header, &body))
+        .await
+        .map_err(|_| CtrlError::Timeout("申请账号编号", LOGIN_TIMEOUT))??;
+
+    let (header, payload) = timeout(LOGIN_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| CtrlError::Timeout("账号编号应答", LOGIN_TIMEOUT))??;
+
+    let username = match ControlMsg::decode(header.ty, &payload) {
+        Ok(Some(ControlMsg::AllocAccountOk(allocated))) => allocated.username,
+        Ok(Some(_)) | Ok(None) => return Err(CtrlError::UnexpectedReply(header.ty)),
+        Err(err) => return Err(CtrlError::Protocol(err.to_string())),
+    };
+
+    // ---- 第二步：用拿到的编号派生 stage1，再提交注册 ----
+    let stage1 = derive_stage1(&username, password);
+
     let register = ControlMsg::Register(Register {
-        username: username.to_owned(),
-        password_hash: stage1.to_owned(),
+        username: username.clone(),
+        password_hash: stage1,
         nickname: nickname.trim().to_owned(),
     });
     let body = register
@@ -247,24 +319,30 @@ pub async fn register_once(
     let _ = stream.shutdown().await;
 
     match ControlMsg::decode(header.ty, &payload) {
-        Ok(Some(ControlMsg::RegisterResult(result))) => Ok(auth_outcome(result)),
+        // 注册被拒也把编号带回去：号码已经分配了（会跳号），前端至少能告诉用户"这个号没建成"。
+        Ok(Some(ControlMsg::RegisterResult(result))) => Ok(auth_outcome(result, username)),
         Ok(Some(_)) | Ok(None) => Err(CtrlError::UnexpectedReply(header.ty)),
         Err(err) => Err(CtrlError::Protocol(err.to_string())),
     }
 }
 
 /// 服务端注册结果 → 前端结构。失败时 code 取协议错误码的字符串形式。
-fn auth_outcome(result: RegisterResult) -> AuthOutcome {
+///
+/// 两条路径都把编号带回：注册失败时号码其实已经分配出去了（会跳号），
+/// 前端据此能说清"这个号没建成"，而不是让用户以为号还能用。
+fn auth_outcome(result: RegisterResult, username: String) -> AuthOutcome {
     if result.ok {
-        AuthOutcome::ok()
+        AuthOutcome::ok_with_account(username)
     } else {
-        AuthOutcome::fail(
+        let mut outcome = AuthOutcome::fail(
             result
                 .code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "register_failed".to_owned()),
             result.message.unwrap_or_else(|| "注册失败".to_owned()),
-        )
+        );
+        outcome.username = Some(username);
+        outcome
     }
 }
 
@@ -277,28 +355,26 @@ fn auth_outcome_from(err: CtrlError) -> AuthOutcome {
 // Tauri 命令
 // ---------------------------------------------------------------------------
 
-/// 注册新账号。本地校验不通过**不发起网络请求**。
+/// 注册新账号：本地校验密码与昵称 → 取号 → 派生 stage1 → 提交 → 返回分配到的编号。
+///
+/// 本地校验不通过**不发起网络请求**；账号名由服务端分配，命令不再接收 `username`。
 #[tauri::command]
 pub async fn auth_register(
     state: tauri::State<'_, crate::commands::AppState>,
     addr: String,
-    username: String,
     password: String,
     nickname: String,
 ) -> Result<AuthOutcome, String> {
     let addr = addr.trim().to_owned();
-    let username = username.trim().to_owned();
 
-    if let Some(code) = validate_registration(&username, &password, &nickname) {
+    if let Some(code) = validate_registration(&password, &nickname) {
         return Ok(AuthOutcome::fail(code, local_message(code)));
     }
-
-    let stage1 = derive_stage1(&username, &password);
 
     // 与 ping_server 一样拿全局锁：TOFU 首连会写信任文件，不能并发互踩。
     let _guard = state.lock.lock().await;
 
-    match register_once(&addr, &state.trust_path, &username, &stage1, &nickname).await {
+    match register_once(&addr, &state.trust_path, &password, &nickname).await {
         Ok(outcome) => Ok(outcome),
         Err(err) => Ok(auth_outcome_from(err)),
     }
@@ -318,7 +394,8 @@ pub async fn auth_login(
     password: String,
 ) -> Result<AuthOutcome, String> {
     let addr = addr.trim().to_owned();
-    let username = username.trim().to_owned();
+    // 归一化：小写 `u-2026-0001` 转大写；`demo_a` 这类历史账号原样保留（见 normalize_account）。
+    let username = normalize_account(&username);
 
     if let Some(code) = validate_login(&username, &password) {
         return Ok(AuthOutcome::fail(code, local_message(code)));
@@ -485,7 +562,7 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
 /// 本地校验码的默认文案。前端按 code 自己映射，这里只是兜底。
 fn local_message(code: &str) -> &'static str {
     match code {
-        "invalid_username" => "用户名需为 3–20 位字母、数字或下划线",
+        "invalid_account" => "请输入服务端分配的账号编号",
         "invalid_password" => "密码至少 8 位",
         "invalid_nickname" => "昵称需为 1–24 个字符",
         _ => "输入格式不正确",

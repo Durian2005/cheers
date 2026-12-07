@@ -91,7 +91,7 @@ public sealed class UserStoreTests
     {
         var database = await MongoTestSupport.RequireMongoAsync();
         var users = database.ServerDb.GetCollection<UserRecord>("users");
-        var username = MongoTestSupport.UniqueUsername();
+        var username = MongoTestSupport.UniqueAccountNumber();
         var store = new MongoUserStore(database.ServerDb);
         return (store, new CleanupHandle(users, username, database), username);
     }

@@ -85,6 +85,16 @@ internal interface IUserStore
     Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 取出指定年份的下一个账号序号（`counters` 集合原子自增），返回分配到的序号（从 1 起）。
+    /// </summary>
+    /// <remarks>
+    /// **不能"查 count 再 +1"**：并发注册时两个人会拿到同一个号，撞唯一索引后整条注册都得重试，
+    /// 而那时 stage1 已经算过、一次往返也白跑了。`$inc` + `upsert` 把分配交给库保证原子。
+    /// 序号按年分段：`_id = "userSeq:2026"`，跨年从 1 重新开始。
+    /// </remarks>
+    Task<long> NextUserSequenceAsync(int year, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 更新资料：只写传入的字段（<c>null</c> 表示"这一项不动"），返回落库后的账号。
     /// </summary>
     /// <returns>账号不存在（或 id 格式非法）时返回 <c>null</c>。</returns>
@@ -101,6 +111,13 @@ internal interface IUserStore
 
     /// <summary>登录成功后刷新 <c>lastLoginAt</c>。失败只记日志不抛——时间戳不比登录本身重要。</summary>
     Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default);
+
+    /// <summary>改密码：只替换 <c>passwordHash</c>（客户端 stage1 再套一层第二段哈希后的整串）。</summary>
+    /// <returns>账号不存在（或 id 格式非法）时返回 <c>false</c>。</returns>
+    Task<bool> UpdatePasswordAsync(
+        string userId,
+        string passwordHash,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// 按用户名搜索：精确匹配排最前，其后是前缀匹配。
@@ -182,8 +199,30 @@ internal sealed class MongoUserStore(IMongoDatabase database) : IUserStore
         }
     }
 
-    public async Task<UserRecord?> UpdateProfileAsync(
-        string userId,
+    public async Task<long> NextUserSequenceAsync(int year, CancellationToken cancellationToken = default)
+    {
+        // 计数器单独一个集合，不塞进 users：userSeq 是"全局状态"，混进业务文档会让
+        // 每次统计账号都得多过滤一条假数据。
+        var counters = database.GetCollection<BsonDocument>("counters");
+        var filter = Builders<BsonDocument>.Filter.Eq("_id", $"userSeq:{year}");
+        var update = Builders<BsonDocument>.Update.Inc("seq", 1L);
+
+        // upsert + After：首次调用凭空建文档并从 1 开始；返回的是自增后的值，
+        // 所以"分配"和"读取"是同一次原子操作，中间不存在别的请求插队的窗口。
+        var options = new FindOneAndUpdateOptions<BsonDocument>
+        {
+            IsUpsert = true,
+            ReturnDocument = ReturnDocument.After,
+        };
+
+        var doc = await counters
+            .FindOneAndUpdateAsync(filter, update, options, cancellationToken)
+            .ConfigureAwait(false);
+
+        return doc["seq"].ToInt64();
+    }
+
+    public async Task<UserRecord?> UpdateProfileAsync(        string userId,
         string? nickname,
         string? signature,
         string? avatar,
@@ -240,6 +279,31 @@ internal sealed class MongoUserStore(IMongoDatabase database) : IUserStore
         var filter = Builders<UserRecord>.Filter.Eq(u => u.Username, username);
         var update = Builders<UserRecord>.Update.Set(u => u.LastLoginAt, at);
         await _users.UpdateOneAsync(filter, update, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> UpdatePasswordAsync(
+        string userId,
+        string passwordHash,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+        ArgumentException.ThrowIfNullOrEmpty(passwordHash);
+
+        // 与 UpdateProfileAsync 同口径：id 来自已认证会话，但格式非法仍按"账号不在了"处理。
+        if (!ObjectId.TryParse(userId, out var objectId))
+        {
+            return false;
+        }
+
+        var result = await _users
+            .UpdateOneAsync(
+                Builders<UserRecord>.Filter.Eq(u => u.Id, objectId),
+                Builders<UserRecord>.Update.Set(u => u.PasswordHash, passwordHash),
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        // MatchedCount 才是"账号是否存在"的答案；ModifiedCount 会在新旧哈希相同时为 0。
+        return result.MatchedCount > 0;
     }
 
     public async Task<IReadOnlyList<UserRecord>> SearchByUsernamePrefixAsync(

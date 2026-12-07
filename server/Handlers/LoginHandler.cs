@@ -38,7 +38,10 @@ internal static class LoginHandler
             return new LoginErr(ErrorCodes.InvalidToken, "连接已登录");
         }
 
-        var user = await store.FindByUsernameAsync(message.Username, cancellationToken).ConfigureAwait(false);
+        // 编号在库里是大写；用户手抄常写成小写，比较前统一归一化，
+        // 否则"编号没错却登不进去"会变成最难排查的一类问题。
+        var username = AccountNumber.Normalize(message.Username);
+        var user = await store.FindByUsernameAsync(username, cancellationToken).ConfigureAwait(false);
 
         // 时序对齐：没有用户就对着一次性生成的 dummy 串算同样的 PBKDF2，
         // 两条路径的算力开销一致，响应时间不再泄露「用户是否存在」。

@@ -42,15 +42,14 @@ const SERVER_PORT = Number(SERVER_BIND.split(':').pop())
 
 const STAMP = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
 /**
- * 账号名与昵称按"真实用户"取：截图会出现在交付文档里，
- * `shotb20261205021218` 这种脚手架名字一眼就露馅。
- * 后缀只为避免重复注册（服务端用户名唯一），看起来仍像正常账号。
+ * 昵称按"真实用户"取：截图会出现在交付文档里，`shotb2026...` 这种脚手架名字一眼就露馅。
+ * **账号编号不在这里**——它由服务端分配（`U-2026-0001`），注册后从成功横幅里读。
  */
-const SUFFIX = STAMP.slice(-4)
-const USER_A = `linzhiyuan${SUFFIX}`
-const USER_B = `chenmo${SUFFIX}`
-const USER_C = `zhouyu${SUFFIX}`
 const PASS = 'Passw0rd!2026'
+let USER_A = ''
+let USER_B = ''
+let USER_C = ''
+const SUFFIX = STAMP.slice(-4)
 const NICK_A = '林知远'
 const NICK_B = '陈默'
 const NICK_C = '周予'
@@ -406,7 +405,7 @@ async function closeClient(client) {  try {
 /* 页面动作                                                                    */
 /* ========================================================================== */
 
-async function fillAuth(cdp, tab, username, password, nickname) {
+async function fillAuth(cdp, tab, account, password, nickname) {
   // 登录卡片的 DOM 到位比 `.card` 稍晚：字段没渲染完就取 label 会拿到 null，
   // 之后 setter.call(null) 报的是一句没头没脑的 Illegal invocation。
   await cdp.waitFor(`document.querySelectorAll('.form .field').length >= 3`, 15000)
@@ -416,15 +415,26 @@ async function fillAuth(cdp, tab, username, password, nickname) {
     return true
   })()`)
   await sleep(320)
-  await cdp.eval(`(() => {
-    const H = window.__shot
-    H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
-    H.fill(H.byLabel('用户名'), ${JSON.stringify(username)})
-    H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
-    const nick = H.byLabel('昵称')
-    if (nick && ${JSON.stringify(nickname)} !== '') H.fill(nick, ${JSON.stringify(nickname)})
-    return true
-  })()`)
+
+  if (tab === '注册') {
+    // 注册页没有用户名：编号由服务端分配，用户只决定昵称与密码
+    await cdp.eval(`(() => {
+      const H = window.__shot
+      H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
+      H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
+      H.fill(H.byLabel('确认密码'), ${JSON.stringify(password)})
+      H.fill(H.byLabel('昵称'), ${JSON.stringify(nickname)})
+      return true
+    })()`)
+  } else {
+    await cdp.eval(`(() => {
+      const H = window.__shot
+      H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
+      H.fill(H.byLabel('账号编号'), ${JSON.stringify(account)})
+      H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
+      return true
+    })()`)
+  }
   await sleep(180)
 }
 
@@ -434,14 +444,16 @@ async function submitAuth(cdp) {
   )
 }
 
-async function registerAndLogin(cdp, username, nickname) {
-  await fillAuth(cdp, '注册', username, PASS, nickname)
+async function registerAndLogin(cdp, nickname) {
+  await fillAuth(cdp, '注册', '', PASS, nickname)
   await submitAuth(cdp)
-  await sleep(1600)
-  await fillAuth(cdp, '登录', username, PASS, '')
+  const account = await cdp.waitFor(`window.__shot.text('.banner code.account')`, 20000)
+  if (!account) throw new Error(`[${cdp.tag}] 注册后没拿到账号编号`)
+  await fillAuth(cdp, '登录', account, PASS, '')
   await submitAuth(cdp)
   const ok = await cdp.waitFor(`!!document.querySelector('nav.rail')`, 25000)
   if (!ok) throw new Error(`[${cdp.tag}] 注册/登录后没进主界面`)
+  return account
 }
 
 async function openCompose(cdp) {
@@ -672,24 +684,27 @@ try {
   await A.cdp.eval(`(() => {
     const H = window.__shot
     H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
-    H.fill(H.byLabel('用户名'), ${JSON.stringify(USER_A)})
+    H.fill(H.byLabel('账号编号'), 'U-2026-0001')
     H.fill(H.byLabel('密码'), ${JSON.stringify(PASS)})
     return true
   })()`)
   await A.cdp.shot('01-login-dark')
 
-  await fillAuth(A.cdp, '注册', USER_A, PASS, NICK_A)
+  // 注册页截图：只有昵称与密码（编号由服务端分配）
+  await fillAuth(A.cdp, '注册', '', PASS, NICK_A)
   await A.cdp.shot('02-register-dark')
   await submitAuth(A.cdp)
-  await sleep(1600)
+  USER_A = await A.cdp.waitFor(`window.__shot.text('.banner code.account')`, 20000)
+  check('A 注册拿到编号', /^U-\d{4}-\d{4,}$/.test(USER_A), String(USER_A))
+
   await fillAuth(A.cdp, '登录', USER_A, PASS, '')
   await submitAuth(A.cdp)
   check('A 登录进主界面', !!(await A.cdp.waitFor(`!!document.querySelector('nav.rail')`, 25000)))
 
   B = await newClient('m5b', 9712)
-  await registerAndLogin(B.cdp, USER_B, NICK_B)
+  USER_B = await registerAndLogin(B.cdp, NICK_B)
   C = await newClient('m5c', 9713)
-  await registerAndLogin(C.cdp, USER_C, NICK_C)
+  USER_C = await registerAndLogin(C.cdp, NICK_C)
 
   /* ---------- 04 加好友：搜索结果 ---------- */
   // 先让丙给甲发一条申请，甲侧才有"待处理 + 红点"可截

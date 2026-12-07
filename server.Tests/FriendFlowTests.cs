@@ -21,18 +21,18 @@ public sealed class FriendFlowTests
     public async Task 对方在线_收到申请推送_申请方只收到结果帧()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "flow_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "flow_bob", "鲍勃");
+        var alice = await RegisterAsync(store, TestAccounts.Number("flow_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("flow_bob"), "鲍勃");
 
         await using var harness = await TestServerHarness.StartAsync(store);
 
         // 先让 bob 上线，申请到达时他才在目录里。
         await using var bobSsl = await harness.ConnectAsync();
-        var bobLogin = await LoginAsync(bobSsl, harness, "flow_bob");
+        var bobLogin = await LoginAsync(bobSsl, harness, TestAccounts.Number("flow_bob"));
         Assert.Equal(bob.UserId, bobLogin.UserId);
 
         await using var aliceSsl = await harness.ConnectAsync();
-        var aliceLogin = await LoginAsync(aliceSsl, harness, "flow_alice");
+        var aliceLogin = await LoginAsync(aliceSsl, harness, TestAccounts.Number("flow_alice"));
         Assert.Equal(alice.UserId, aliceLogin.UserId);
 
         // alice 发申请。
@@ -63,14 +63,14 @@ public sealed class FriendFlowTests
     public async Task 对方离线_申请仍成功()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "off_alice", "离线申请者");
-        var bob = await RegisterAsync(store, "off_bob", "不在线的人");
+        var alice = await RegisterAsync(store, TestAccounts.Number("off_alice"), "离线申请者");
+        var bob = await RegisterAsync(store, TestAccounts.Number("off_bob"), "不在线的人");
         var friends = new FakeFriendStore();
 
         await using var harness = await TestServerHarness.StartAsync(store, friends: friends);
 
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "off_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("off_alice"));
 
         await TlsTestClient.SendAsync(aliceSsl, new FriendAdd(bob.UserId), harness.Token);
 
@@ -87,16 +87,16 @@ public sealed class FriendFlowTests
     public async Task 申请到同意_双方各收到一条好友通知()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "loop_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "loop_bob", "鲍勃");
+        var alice = await RegisterAsync(store, TestAccounts.Number("loop_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("loop_bob"), "鲍勃");
 
         await using var harness = await TestServerHarness.StartAsync(store);
 
         await using var bobSsl = await harness.ConnectAsync();
-        var bobLogin = await LoginAsync(bobSsl, harness, "loop_bob");
+        var bobLogin = await LoginAsync(bobSsl, harness, TestAccounts.Number("loop_bob"));
 
         await using var aliceSsl = await harness.ConnectAsync();
-        var aliceLogin = await LoginAsync(aliceSsl, harness, "loop_alice");
+        var aliceLogin = await LoginAsync(aliceSsl, harness, TestAccounts.Number("loop_alice"));
 
         // alice 发申请：自己拿结果，bob 拿推送。
         await TlsTestClient.SendAsync(aliceSsl, new FriendAdd(bob.UserId, "求加"), harness.Token);
@@ -144,16 +144,16 @@ public sealed class FriendFlowTests
     public async Task 拒绝后_申请方收不到任何通知()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "rej_alice", "被拒的人");
-        var bob = await RegisterAsync(store, "rej_bob", "拒绝的人");
+        var alice = await RegisterAsync(store, TestAccounts.Number("rej_alice"), "被拒的人");
+        var bob = await RegisterAsync(store, TestAccounts.Number("rej_bob"), "拒绝的人");
 
         await using var harness = await TestServerHarness.StartAsync(store);
 
         await using var bobSsl = await harness.ConnectAsync();
-        await LoginAsync(bobSsl, harness, "rej_bob");
+        await LoginAsync(bobSsl, harness, TestAccounts.Number("rej_bob"));
 
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "rej_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("rej_alice"));
 
         await TlsTestClient.SendAsync(aliceSsl, new FriendAdd(bob.UserId), harness.Token);
         _ = await TlsTestClient.ReceiveAsync(aliceSsl, harness.Token);   // 结果帧

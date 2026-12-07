@@ -23,8 +23,8 @@ public sealed class ProfileFlowTests
     public async Task 改资料_本人收到71_在线好友收到66()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "prf_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "prf_bob", "鲍勃");
+        var alice = await RegisterAsync(store, TestAccounts.Number("prf_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("prf_bob"), "鲍勃");
 
         var friends = new FakeFriendStore();
         friends.AddFriend(alice.UserId, bob.UserId);
@@ -32,10 +32,10 @@ public sealed class ProfileFlowTests
         await using var harness = await TestServerHarness.StartAsync(store, friends: friends);
 
         await using var bobSsl = await harness.ConnectAsync();
-        await LoginAsync(bobSsl, harness, "prf_bob");
+        await LoginAsync(bobSsl, harness, TestAccounts.Number("prf_bob"));
 
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "prf_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("prf_alice"));
 
         // A 登录会让 B 收到 PRESENCE{A, true}，先消费掉，别让它顶掉后面要断言的 FRIEND_PROFILE。
         var (presenceHeader, _) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);
@@ -69,8 +69,8 @@ public sealed class ProfileFlowTests
     public async Task 非好友在线_不收到资料推送()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "prf2_alice", "爱丽丝");
-        var mallory = await RegisterAsync(store, "prf2_mallory", "陌生人");
+        var alice = await RegisterAsync(store, TestAccounts.Number("prf2_alice"), "爱丽丝");
+        var mallory = await RegisterAsync(store, TestAccounts.Number("prf2_mallory"), "陌生人");
 
         // mallory 谁的好友都不是。
         var friends = new FakeFriendStore();
@@ -78,10 +78,10 @@ public sealed class ProfileFlowTests
         await using var harness = await TestServerHarness.StartAsync(store, friends: friends);
 
         await using var mallorySsl = await harness.ConnectAsync();
-        await LoginAsync(mallorySsl, harness, "prf2_mallory");
+        await LoginAsync(mallorySsl, harness, TestAccounts.Number("prf2_mallory"));
 
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "prf2_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("prf2_alice"));
 
         await TlsTestClient.SendAsync(
             aliceSsl,
@@ -98,8 +98,8 @@ public sealed class ProfileFlowTests
     public async Task 好友离线_不推送但上线后拉到新值()
     {
         var store = new FakeUserStore();
-        var alice = await RegisterAsync(store, "prf3_alice", "爱丽丝");
-        var bob = await RegisterAsync(store, "prf3_bob", "鲍勃");
+        var alice = await RegisterAsync(store, TestAccounts.Number("prf3_alice"), "爱丽丝");
+        var bob = await RegisterAsync(store, TestAccounts.Number("prf3_bob"), "鲍勃");
 
         var friends = new FakeFriendStore();
         friends.AddFriend(alice.UserId, bob.UserId);
@@ -108,7 +108,7 @@ public sealed class ProfileFlowTests
 
         // 只有 A 在线，B 离线：保存必须成功（推送失败不该影响本人）。
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "prf3_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("prf3_alice"));
 
         await TlsTestClient.SendAsync(aliceSsl, new ProfileUpdate(Nickname: "爱丽丝二号"), harness.Token);
 
@@ -118,7 +118,7 @@ public sealed class ProfileFlowTests
 
         // B 上线拉列表：不推送 ≠ 拿不到，昵称必须是新值。
         await using var bobSsl = await harness.ConnectAsync();
-        await LoginAsync(bobSsl, harness, "prf3_bob");
+        await LoginAsync(bobSsl, harness, TestAccounts.Number("prf3_bob"));
 
         await TlsTestClient.SendAsync(bobSsl, new FriendListReq(), harness.Token);
         var (listHeader, listBody) = await TlsTestClient.ReceiveAsync(bobSsl, harness.Token);

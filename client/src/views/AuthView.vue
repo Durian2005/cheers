@@ -23,26 +23,35 @@ type Tab = 'login' | 'register'
 const tab = ref<Tab>('login')
 
 const serverAddr = ref(conn.addr)
+/** 登录用的账号编号（服务端分配，如 `U-2026-0001`）。注册时不需要它。 */
 const username = ref('')
 const password = ref('')
+const confirmPassword = ref('')
 const nickname = ref('')
 
-type FieldError = 'username' | 'password' | 'nickname'
+type FieldError = 'username' | 'password' | 'confirm' | 'nickname'
 const fieldErrors = ref<Partial<Record<FieldError, string>>>({})
 
-/** 与 Rust 侧 / 服务端同一套规则（FR-A1）。 */
-const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/
-
+/**
+ * 校验规则（与 Rust 侧 `validate_login` / `validate_registration` 同一口径）：
+ * - 账号只要求**非空**：编号由服务端分配，客户端按"3–20 位字母数字"卡格式只会误伤
+ *   编号体系上线前的历史账号，且格式本来就该由服务端判定（不区分「不存在」与「密码错」）；
+ * - 密码 ≥ 8 位；注册时还要两次一致；
+ * - 昵称 trim 后 1–24 字符。
+ */
 function validateFields(): boolean {
   const errors: Partial<Record<FieldError, string>> = {}
 
-  if (!USERNAME_RE.test(username.value.trim())) {
-    errors.username = '用户名需为 3–20 位字母、数字或下划线'
+  if (tab.value === 'login' && username.value.trim().length === 0) {
+    errors.username = '请输入账号编号'
   }
   if (password.value.length < 8) {
     errors.password = '密码至少 8 位'
   }
   if (tab.value === 'register') {
+    if (confirmPassword.value !== password.value) {
+      errors.confirm = '两次输入的密码不一致'
+    }
     const trimmed = nickname.value.trim()
     if (trimmed.length < 1 || trimmed.length > 24) {
       errors.nickname = '昵称需为 1–24 个字符'
@@ -67,10 +76,25 @@ watch(tab, () => {
   fieldErrors.value = {}
 })
 
-// 注册成功回到登录页：预填用户名 + 一条成功提示
+// 注册成功回到登录页：预填账号编号 + 一条成功提示（编号必须让他记下，这是唯一的登录凭据）
 const registerNotice = computed(() =>
-  auth.registeredUsername ? `注册成功，请登录：${auth.registeredUsername}` : null,
+  auth.registeredUsername ? `注册成功，你的账号编号：${auth.registeredUsername}` : null,
 )
+
+/** 复制编号：编号是一串带连字符的字符，手抄容易错位，给他一键复制。 */
+const copied = ref(false)
+async function copyAccount(): Promise<void> {
+  const value = auth.registeredUsername
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    copied.value = true
+    window.setTimeout(() => (copied.value = false), 1500)
+  } catch {
+    // 剪贴板被拒（权限/非安全上下文）时不做兜底弹窗：编号已经在页面上，手动选中即可。
+    copied.value = false
+  }
+}
 
 /** 服务端拒绝码 → 文案。message 原文已友好，code 只做兜底。 */
 function serverErrorMessage(code: string | undefined, message: string | undefined): string {
@@ -83,8 +107,8 @@ function serverErrorMessage(code: string | undefined, message: string | undefine
       return message ?? '输入格式不正确'
     case '1003':
       return '该连接已绑定其他身份，请重新打开应用'
-    case 'invalid_username':
-      return '用户名需为 3–20 位字母、数字或下划线'
+    case 'invalid_account':
+      return '请输入服务端分配的账号编号'
     case 'invalid_password':
       return '密码至少 8 位'
     case 'invalid_nickname':
@@ -130,20 +154,17 @@ async function submitLogin(): Promise<void> {
 async function submitRegister(): Promise<void> {
   if (!validateFields()) return
 
-  const outcome = await auth.register(
-    serverAddr.value.trim(),
-    username.value.trim(),
-    password.value,
-    nickname.value,
-  )
+  // 只提交昵称与密码：账号编号由服务端分配（protocol §3.3）。
+  const outcome = await auth.register(serverAddr.value.trim(), password.value, nickname.value)
 
   if (outcome.ok) {
-    // 回登录页；用户名已由 store 记下并预填，密码清掉
+    // 回登录页；编号已由 store 记下并预填，密码与确认密码清掉
     tab.value = 'login'
     password.value = ''
+    confirmPassword.value = ''
     nickname.value = ''
     fieldErrors.value = {}
-    username.value = auth.registeredUsername ?? username.value
+    username.value = auth.registeredUsername ?? ''
   } else {
     // 服务端拒绝挂在表单级；字段级错误保留现有逻辑
     fieldErrors.value = {}
@@ -154,7 +175,7 @@ async function submitRegister(): Promise<void> {
 /**
  * 注册错误在重新输入 / 切 tab 时清掉，避免挂着旧错误吓人。
  */
-watch([username, password, nickname, serverAddr], () => {
+watch([username, password, confirmPassword, nickname, serverAddr], () => {
   formServerError.value = null
 })
 watch(tab, () => {
@@ -244,7 +265,17 @@ function onSubmit(): void {
           <div v-if="auth.securityError" key="sec" class="banner danger" role="alert">
             {{ auth.securityError }}
           </div>
-          <div v-else-if="registerNotice" key="reg" class="banner ok">{{ registerNotice }}</div>
+          <!-- 注册成功：编号是唯一的登录凭据，必须原样摆出来、允许一键复制 -->
+          <div v-else-if="registerNotice" key="reg" class="banner ok">
+            <div>注册成功，你的账号编号</div>
+            <div class="account-row">
+              <code class="account">{{ auth.registeredUsername }}</code>
+              <button type="button" class="copy" @click="copyAccount()">
+                {{ copied ? '已复制' : '复制' }}
+              </button>
+            </div>
+            <div class="banner-hint">已填入下方登录框。请记下它 —— 登录用的就是这串编号。</div>
+          </div>
         </Transition>
 
         <form class="form" novalidate @submit.prevent="onSubmit">
@@ -259,19 +290,23 @@ function onSubmit(): void {
             />
           </label>
 
-          <label class="field">
-            <span class="label">用户名</span>
-            <input
-              v-model="username"
-              class="input mono"
-              :class="{ invalid: fieldErrors.username }"
-              type="text"
-              spellcheck="false"
-              autocomplete="username"
-              @input="clearError('username')"
-            />
-            <span v-if="fieldErrors.username" class="field-error">{{ fieldErrors.username }}</span>
-          </label>
+          <!-- 账号编号只在登录时填；注册时由服务端分配，不该让用户自己起名 -->
+          <Transition name="grow">
+            <label v-if="tab === 'login'" class="field">
+              <span class="label">账号编号</span>
+              <input
+                v-model="username"
+                class="input mono"
+                :class="{ invalid: fieldErrors.username }"
+                type="text"
+                spellcheck="false"
+                autocomplete="username"
+                placeholder="U-2026-0001"
+                @input="clearError('username')"
+              />
+              <span v-if="fieldErrors.username" class="field-error">{{ fieldErrors.username }}</span>
+            </label>
+          </Transition>
 
           <label class="field">
             <span class="label">密码</span>
@@ -280,11 +315,26 @@ function onSubmit(): void {
               class="input mono"
               :class="{ invalid: fieldErrors.password }"
               type="password"
-              autocomplete="current-password"
+              :autocomplete="tab === 'login' ? 'current-password' : 'new-password'"
               @input="clearError('password')"
             />
             <span v-if="fieldErrors.password" class="field-error">{{ fieldErrors.password }}</span>
           </label>
+
+          <Transition name="grow">
+            <label v-if="tab === 'register'" class="field">
+              <span class="label">确认密码</span>
+              <input
+                v-model="confirmPassword"
+                class="input mono"
+                :class="{ invalid: fieldErrors.confirm }"
+                type="password"
+                autocomplete="new-password"
+                @input="clearError('confirm')"
+              />
+              <span v-if="fieldErrors.confirm" class="field-error">{{ fieldErrors.confirm }}</span>
+            </label>
+          </Transition>
 
           <Transition name="grow">
             <label v-if="tab === 'register'" class="field">
@@ -295,6 +345,7 @@ function onSubmit(): void {
                 :class="{ invalid: fieldErrors.nickname }"
                 type="text"
                 :maxlength="24"
+                placeholder="别人看到的名字，可重名、可随时改"
                 @input="clearError('nickname')"
               />
               <span v-if="fieldErrors.nickname" class="field-error">{{ fieldErrors.nickname }}</span>
@@ -457,6 +508,52 @@ function onSubmit(): void {
 .banner.ok {
   color: var(--ok);
   background: var(--ok-soft);
+}
+
+/* 注册成功横幅里的编号：等宽 + 全选，手抄时不会漏字符 */
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+.account {
+  flex: 1;
+  padding: 4px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: var(--fs-md);
+  letter-spacing: 0.06em;
+  color: var(--text);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.copy {
+  flex: none;
+  height: 26px;
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  transition:
+    color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+.copy:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.banner-hint {
+  margin-top: var(--sp-1);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
 }
 
 .form {

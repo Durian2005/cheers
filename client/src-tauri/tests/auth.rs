@@ -15,12 +15,12 @@
 use std::sync::{Arc, Mutex as StdMutex};
 
 use peerline_client_lib::auth::{
-    derive_salt, derive_stage1, load_last_username, register_once, save_last_username,
-    validate_login, validate_registration,
+    derive_salt, derive_stage1, load_last_username, normalize_account, register_once,
+    save_last_username, validate_login, validate_registration,
 };
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
-use peerline_protocol::msg::{ControlMsg, Register, RegisterResult};
+use peerline_protocol::msg::{AllocAccountOk, ControlMsg, Register, RegisterResult};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -85,27 +85,27 @@ fn 登录校验_正例通过() {
 }
 
 #[test]
-fn 登录校验_用户名反例不发网络() {
-    // 太短（2 位）
-    assert_eq!(
-        validate_login("ab", "longenough1"),
-        Some("invalid_username")
-    );
-    // 太长（21 位）
-    assert_eq!(
-        validate_login("a".repeat(21).as_str(), "longenough1"),
-        Some("invalid_username")
-    );
-    // 非法字符
-    assert_eq!(
-        validate_login("demo-a", "longenough1"),
-        Some("invalid_username")
-    );
-    // 中文用户名
-    assert_eq!(
-        validate_login("演示甲", "longenough1"),
-        Some("invalid_username")
-    );
+fn 登录校验_账号为空不发网络() {
+    // 编号由服务端分配，客户端不再按"3–20 位字母数字"卡格式；这里只剩"必须填"。
+    assert_eq!(validate_login("", "longenough1"), Some("invalid_account"));
+    assert_eq!(validate_login("   ", "longenough1"), Some("invalid_account"));
+
+    // 编号形态与小写抄写都放行（归一化在 auth_login 里做）
+    assert_eq!(validate_login("U-2026-0001", "longenough1"), None);
+    assert_eq!(validate_login("u-2026-0001", "longenough1"), None);
+
+    // 历史账号（编号体系上线前注册的 demo_a）同样放行：
+    // 客户端若按编号格式拦，老账号就永远登不进来——格式判定交给服务端。
+    assert_eq!(validate_login("demo_a", "longenough1"), None);
+}
+
+#[test]
+fn 登录校验_编号大小写归一化() {
+    // 编号：小写抄成大写，登录才查得到
+    assert_eq!(normalize_account(" u-2026-0001 "), "U-2026-0001");
+
+    // 非编号形态保持原样，不能把 demo_a 改成 DEMO_A
+    assert_eq!(normalize_account("demo_a"), "demo_a");
 }
 
 #[test]
@@ -121,21 +121,21 @@ fn 登录校验_密码反例不发网络() {
 fn 注册校验_昵称规则与服务端一致() {
     // 空 / 全空白
     assert_eq!(
-        validate_registration("demo_a", "longenough1", "   "),
+        validate_registration("longenough1", "   "),
         Some("invalid_nickname")
     );
     // 24 字符合法（服务端上限）
     let ok_24 = "昵".repeat(24);
-    assert_eq!(validate_registration("demo_a", "longenough1", &ok_24), None);
+    assert_eq!(validate_registration("longenough1", &ok_24), None);
     // 25 字符拒绝
     let bad_25 = "昵".repeat(25);
     assert_eq!(
-        validate_registration("demo_a", "longenough1", &bad_25),
+        validate_registration("longenough1", &bad_25),
         Some("invalid_nickname")
     );
     // trim 后非空即合法
     assert_eq!(
-        validate_registration("demo_a", "longenough1", " 演示甲 "),
+        validate_registration("longenough1", " 演示甲 "),
         None
     );
 }
@@ -177,6 +177,11 @@ fn session文件_损坏或为空_一律返回None且不报错() {
 
 /// 起一个只服务一次注册往返的 TLS 服务端：
 /// 读一帧 REGISTER（记入 `seen`）→ 回指定的 REGISTER_RESULT → 关闭。
+/// 测试服务端「分配」给客户端的固定编号。
+///
+/// 客户端不再自选用户名（protocol §3.3），注册的第一帧是取号，第二帧才带这个编号。
+const TEST_ACCOUNT: &str = "U-2026-0001";
+
 async fn spawn_register_server(
     identity: &Identity,
     reply: RegisterResult,
@@ -192,6 +197,22 @@ async fn spawn_register_server(
             Ok(stream) => stream,
             Err(_) => return,
         };
+
+        // 第一帧必须是取号请求：客户端算 stage1 需要编号，顺序反了说明协议实现漂移。
+        if let Ok((header, payload)) = read_frame(&mut stream).await {
+            match ControlMsg::decode(header.ty, &payload) {
+                Ok(Some(ControlMsg::AllocAccount(_))) => {
+                    let allocated = ControlMsg::AllocAccountOk(AllocAccountOk {
+                        username: TEST_ACCOUNT.to_owned(),
+                    });
+                    if let Ok(body) = allocated.encode() {
+                        let header = Header::new(allocated.ty(), body.len() as u32);
+                        let _ = write_frame(&mut stream, header, &body).await;
+                    }
+                }
+                _ => return,
+            }
+        }
 
         if let Ok((header, payload)) = read_frame(&mut stream).await {
             if let Ok(Some(ControlMsg::Register(reg))) = ControlMsg::decode(header.ty, &payload) {
@@ -220,18 +241,17 @@ async fn 注册_端到端_被拒_回协议错误码1002() {
         RegisterResult {
             ok: false,
             code: Some(1002),
-            message: Some("用户名已被占用".to_owned()),
+            message: Some("编号已被占用".to_owned()),
         },
         seen.clone(),
     )
     .await;
 
-    let stage1 = derive_stage1("new_user", DEMO_PASSWORD);
+    let stage1 = derive_stage1(TEST_ACCOUNT, DEMO_PASSWORD);
     let outcome = register_once(
         &addr,
         &dir.path().join("known_hosts.json"),
-        "new_user",
-        &stage1,
+        DEMO_PASSWORD,
         "新用户",
     )
     .await
@@ -240,12 +260,14 @@ async fn 注册_端到端_被拒_回协议错误码1002() {
     assert!(!outcome.ok);
     // 服务端错误码转字符串透传，前端按它映射文案
     assert_eq!(outcome.code.as_deref(), Some("1002"));
-    assert_eq!(outcome.message.as_deref(), Some("用户名已被占用"));
+    assert_eq!(outcome.message.as_deref(), Some("编号已被占用"));
+    // 号码已分配但注册没成：也带回编号，前端才能说清"这个号没建成"
+    assert_eq!(outcome.username.as_deref(), Some(TEST_ACCOUNT));
 
     // 服务端视角：帧内容原样到达
     let seen = seen.lock().expect("seen 锁中毒");
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].username, "new_user");
+    assert_eq!(seen[0].username, TEST_ACCOUNT);
     assert_eq!(seen[0].nickname, "新用户");
     assert_eq!(
         seen[0].password_hash, stage1,
@@ -270,12 +292,10 @@ async fn 注册_端到端_成功() {
     )
     .await;
 
-    let stage1 = derive_stage1("fresh_user", DEMO_PASSWORD);
     let outcome = register_once(
         &addr,
         &dir.path().join("known_hosts.json"),
-        "fresh_user",
-        &stage1,
+        DEMO_PASSWORD,
         "新人",
     )
     .await
@@ -283,6 +303,8 @@ async fn 注册_端到端_成功() {
 
     assert!(outcome.ok);
     assert_eq!(outcome.code, None);
+    // 注册成功的标志之一：服务端分配的编号原样回到前端，供登录页预填
+    assert_eq!(outcome.username.as_deref(), Some(TEST_ACCOUNT));
     assert_eq!(seen.lock().expect("seen 锁中毒").len(), 1);
 }
 
@@ -296,8 +318,7 @@ async fn 注册_服务端不可达_返回结构化网络错误() {
     let err = register_once(
         "127.0.0.1:1",
         &dir.path().join("known_hosts.json"),
-        "demo_a",
-        "pbkdf2$x$y$z",
+        DEMO_PASSWORD,
         "甲",
     )
     .await

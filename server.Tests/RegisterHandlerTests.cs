@@ -15,6 +15,16 @@ internal sealed class FakeUserStore : IUserStore
 {
     private readonly Dictionary<string, UserRecord> _users = [];
 
+    /// <summary>按年分段的内存计数器，模拟 `counters` 集合的 `$inc`。</summary>
+    private readonly Dictionary<int, long> _sequences = [];
+
+    /// <summary>分配序号：与真库同一段语义——按年独立、从 1 起、只增不减。</summary>
+    public Task<long> NextUserSequenceAsync(int year, CancellationToken cancellationToken = default)
+    {
+        _sequences[year] = _sequences.TryGetValue(year, out var current) ? current + 1 : 1;
+        return Task.FromResult(_sequences[year]);
+    }
+
     public int InsertCalls { get; private set; }
 
     public int TouchCalls { get; private set; }
@@ -22,9 +32,31 @@ internal sealed class FakeUserStore : IUserStore
     public Task<UserRecord?> FindByUsernameAsync(string username, CancellationToken cancellationToken = default)
         => Task.FromResult(_users.TryGetValue(username, out var user) ? user : null);
 
+    /// <summary>按 id 查的次数。用来断言「格式非法/未改密码」这类请求根本没碰库。</summary>
+    public int FindByIdCalls { get; private set; }
+
     /// <summary>按 id 查：遍历值即可，fake 只装几十个账号。</summary>
     public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
-        => Task.FromResult(_users.Values.FirstOrDefault(u => string.Equals(u.UserId, userId, StringComparison.Ordinal)));
+    {
+        FindByIdCalls++;
+        return Task.FromResult(_users.Values.FirstOrDefault(u => string.Equals(u.UserId, userId, StringComparison.Ordinal)));
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> UpdatePasswordAsync(
+        string userId,
+        string passwordHash,
+        CancellationToken cancellationToken = default)
+    {
+        var user = _users.Values.FirstOrDefault(u => string.Equals(u.UserId, userId, StringComparison.Ordinal));
+        if (user is null)
+        {
+            return Task.FromResult(false);
+        }
+
+        user.PasswordHash = passwordHash;
+        return Task.FromResult(true);
+    }
 
     /// <inheritdoc/>
     public Task<IReadOnlyList<UserRecord>> FindByIdsAsync(
@@ -125,21 +157,25 @@ public sealed class RegisterHandlerTests
     private const string TestPassword = "Test#12345";
 
     private static Register NewRegister(string username, string nickname = "测试昵称", string? stage1 = null)
-        => new(username, stage1 ?? PasswordHasherTests.DeriveStage1(username, TestPassword), nickname);
+    {
+        // 注册只接受编号形态，用例里的可读名在这里统一换成编号（同一名字同一编号）。
+        var account = TestAccounts.Number(username);
+        return new(account, stage1 ?? PasswordHasherTests.DeriveStage1(account, TestPassword), nickname);
+    }
 
     [Fact]
     public async Task 注册成功_落库为二次哈希且可验证()
     {
         var store = new FakeUserStore();
-        var stage1 = PasswordHasherTests.DeriveStage1("alice_1", TestPassword);
+        var stage1 = PasswordHasherTests.DeriveStage1(TestAccounts.Number("alice_1"), TestPassword);
 
-        var result = await RegisterHandler.HandleAsync(store, NewRegister("alice_1", stage1: stage1));
+        var result = await RegisterHandler.HandleAsync(store, NewRegister(TestAccounts.Number("alice_1"), stage1: stage1));
 
         Assert.True(result.Ok);
         Assert.Null(result.Code);
         Assert.Null(result.Message);
 
-        var stored = await store.FindByUsernameAsync("alice_1");
+        var stored = await store.FindByUsernameAsync(TestAccounts.Number("alice_1"));
         Assert.NotNull(stored);
         // 落库的绝不是客户端发来的原串（data-model §5：拿到库也换不到登录态）。
         Assert.NotEqual(stage1, stored!.PasswordHash);
@@ -155,9 +191,9 @@ public sealed class RegisterHandlerTests
     {
         var store = new FakeUserStore();
 
-        _ = await RegisterHandler.HandleAsync(store, NewRegister("bob_1", nickname: "  鲍勃  "));
+        _ = await RegisterHandler.HandleAsync(store, NewRegister(TestAccounts.Number("bob_1"), nickname: "  鲍勃  "));
 
-        var stored = await store.FindByUsernameAsync("bob_1");
+        var stored = await store.FindByUsernameAsync(TestAccounts.Number("bob_1"));
         Assert.Equal("鲍勃", stored!.Nickname);
     }
 
@@ -165,9 +201,9 @@ public sealed class RegisterHandlerTests
     public async Task 重名_回1002_友好路径不发起插入()
     {
         var store = new FakeUserStore();
-        _ = await RegisterHandler.HandleAsync(store, NewRegister("carol_1"));
+        _ = await RegisterHandler.HandleAsync(store, NewRegister(TestAccounts.Number("carol_1")));
 
-        var result = await RegisterHandler.HandleAsync(store, NewRegister("carol_1"));
+        var result = await RegisterHandler.HandleAsync(store, NewRegister(TestAccounts.Number("carol_1")));
 
         Assert.False(result.Ok);
         Assert.Equal(ErrorCodes.UsernameTaken, result.Code);
@@ -182,7 +218,7 @@ public sealed class RegisterHandlerTests
         var store = new FakeUserStore();
         await store.InsertAsync(new UserRecord
         {
-            Username = "dave_1",
+            Username = TestAccounts.Number("dave_1"),
             PasswordHash = "pbkdf2$10000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8=",
             Nickname = "先到者",
             CreatedAt = DateTime.UtcNow,
@@ -191,7 +227,7 @@ public sealed class RegisterHandlerTests
         var handlerStore = new OverwritingStore(store);
 
         var result = await RegisterHandler.HandleAsync(
-            handlerStore, NewRegister("dave_1", stage1: PasswordHasherTests.DeriveStage1("dave_1", TestPassword)));
+            handlerStore, NewRegister(TestAccounts.Number("dave_1"), stage1: PasswordHasherTests.DeriveStage1(TestAccounts.Number("dave_1"), TestPassword)));
 
         Assert.False(result.Ok);
         Assert.Equal(ErrorCodes.UsernameTaken, result.Code);
@@ -207,7 +243,8 @@ public sealed class RegisterHandlerTests
     {
         var store = new FakeUserStore();
 
-        var result = await RegisterHandler.HandleAsync(store, NewRegister(username));
+        var result = await RegisterHandler.HandleAsync(store, new Register(
+            username, PasswordHasherTests.DeriveStage1(username, TestPassword), "测试昵称"));
 
         Assert.False(result.Ok);
         Assert.Equal(ErrorCodes.InvalidInput, result.Code);
@@ -222,7 +259,7 @@ public sealed class RegisterHandlerTests
     {
         var store = new FakeUserStore();
 
-        var result = await RegisterHandler.HandleAsync(store, NewRegister("erin_1", nickname: nickname));
+        var result = await RegisterHandler.HandleAsync(store, NewRegister(TestAccounts.Number("erin_1"), nickname: nickname));
 
         Assert.False(result.Ok);
         Assert.Equal(ErrorCodes.InvalidInput, result.Code);
@@ -237,7 +274,7 @@ public sealed class RegisterHandlerTests
     {
         var store = new FakeUserStore();
 
-        var result = await RegisterHandler.HandleAsync(store, NewRegister("frank_1", stage1: stage1));
+        var result = await RegisterHandler.HandleAsync(store, NewRegister(TestAccounts.Number("frank_1"), stage1: stage1));
 
         Assert.False(result.Ok);
         Assert.Equal(ErrorCodes.InvalidInput, result.Code);
@@ -256,6 +293,10 @@ public sealed class RegisterHandlerTests
         public Task InsertAsync(UserRecord user, CancellationToken cancellationToken = default)
             => inner.InsertAsync(user, cancellationToken);
 
+        /// <summary>取号与并发注册窗口无关，直接委托。</summary>
+        public Task<long> NextUserSequenceAsync(int year, CancellationToken cancellationToken = default)
+            => inner.NextUserSequenceAsync(year, cancellationToken);
+
         public Task TouchLastLoginAsync(string username, DateTime at, CancellationToken cancellationToken = default)
             => inner.TouchLastLoginAsync(username, at, cancellationToken);
 
@@ -269,6 +310,11 @@ public sealed class RegisterHandlerTests
         /// <inheritdoc/>
         public Task<UserRecord?> FindByUserIdAsync(string userId, CancellationToken cancellationToken = default)
             => inner.FindByUserIdAsync(userId, cancellationToken);
+
+        /// <summary>改密码与并发注册窗口无关，直接委托。</summary>
+        public Task<bool> UpdatePasswordAsync(
+            string userId, string passwordHash, CancellationToken cancellationToken = default)
+            => inner.UpdatePasswordAsync(userId, passwordHash, cancellationToken);
 
         /// <inheritdoc/>
         public Task<IReadOnlyList<UserRecord>> FindByIdsAsync(

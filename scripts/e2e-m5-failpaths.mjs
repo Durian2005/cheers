@@ -45,8 +45,9 @@ const SERVER_ADDR = SERVER_BIND
 const SERVER_PORT = Number(SERVER_BIND.split(':').pop())
 
 const STAMP = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-const USER_A = `m5a${STAMP}`
-const USER_B = `m5b${STAMP}`
+// 账号编号由服务端分配（protocol §3.3）：注册后才拿得到，这里只留空变量。
+let USER_A = ''
+let USER_B = ''
 const PASS = 'Passw0rd!2026'
 const NICK_A = '甲'
 const NICK_B = '乙'
@@ -372,7 +373,7 @@ function launch(tag, port, filesDir) {
     env: {
       ...process.env,
       WEBVIEW2_USER_DATA_FOLDER: webDir,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --no-sandbox`,
       PEERLINE_PROFILE: tag,
       // 落盘重定向到临时区：「接收目录里有没有残留」才是可断言的命题，也不污染真实数据
       PEERLINE_FILES_DIR: filesDir,
@@ -409,28 +410,49 @@ async function closeClient(client) {
 /* 页面动作                                                                    */
 /* ========================================================================== */
 
-async function submitForm(cdp, tab, username, password, nickname) {
+/**
+ * 切 tab、填字段、提交。
+ *
+ * 注册时**没有用户名可言**：账号编号由服务端分配（protocol §3.3），
+ * 所以这里填「密码 + 确认密码 + 昵称」，提交后从成功横幅里读回编号并返回。
+ * 登录时第一个参数就是那串编号。
+ */
+async function submitForm(cdp, tab, account, password, nickname) {
   await cdp.eval(`(() => {
     const t = [...document.querySelectorAll('.tabs .tab')].find(x => x.textContent.trim() === ${JSON.stringify(tab)})
     if (t) t.click()
     return true
   })()`)
   await sleep(300)
-  // 切 tab / 首屏渲染的竞态：字段没挂载就 fill 会 Illegal invocation，先等字段真的在
-  await cdp.waitFor(`!!window.__m5.byLabel('服务端地址')`, 10000)
+  if (tab === '注册') {
+    await cdp.eval(`(() => {
+      const H = window.__m5
+      H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
+      H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
+      H.fill(H.byLabel('确认密码'), ${JSON.stringify(password)})
+      H.fill(H.byLabel('昵称'), ${JSON.stringify(nickname)})
+      return true
+    })()`)
+    await sleep(150)
+    await cdp.eval(`document.querySelector('form.form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); true`)
+    const assigned = await cdp.waitFor(`window.__m5.text('.banner code.account')`, 15000)
+    if (!assigned) {
+      const why = await cdp.eval(`window.__m5.text('.banner, .form-error, .field-error')`)
+      throw new Error(`[${cdp.tag}] 注册后没拿到账号编号：${why}`)
+    }
+    return assigned
+  }
+
   await cdp.eval(`(() => {
     const H = window.__m5
     H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
-    H.fill(H.byLabel('用户名'), ${JSON.stringify(username)})
+    H.fill(H.byLabel('账号编号'), ${JSON.stringify(account)})
     H.fill(H.byLabel('密码'), ${JSON.stringify(password)})
-    const nick = H.byLabel('昵称')
-    if (nick) H.fill(nick, ${JSON.stringify(nickname)})
     return true
   })()`)
   await sleep(150)
-  await cdp.eval(
-    `document.querySelector('form.form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); true`,
-  )
+  await cdp.eval(`document.querySelector('form.form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); true`)
+  return account
 }
 
 /** 等登录页出现表单级错误并返回文案。 */
@@ -570,9 +592,9 @@ async function main() {
     A = await newClient('a', 9601)
 
     // 未注册账号：服务端明确拒绝，且错误落在表单级错误行里。
-    // 用户名必须是合法格式（3–20 位字母数字下划线），否则本地校验先拦，
+    // 编号必须是合法形态（U-年份-序号），否则本地校验先拦，
     // 测的就不是"服务端拒绝未注册者"了。
-    await submitForm(A.cdp, '登录', 'nobodyherex9', 'Whatever123', null)
+    await submitForm(A.cdp, '登录', 'U-2026-999999', 'Whatever123', null)
     const unknownErr = await waitFormError(A.cdp, 15000)
     check(
       '未注册账号登录被拒（有错误提示）',
@@ -581,7 +603,7 @@ async function main() {
     )
 
     // 注册 A，随后用错密码登录（切 tab 会清掉上一条表单级错误，提示不会互相污染）
-    await submitForm(A.cdp, '注册', USER_A, PASS, NICK_A)
+    USER_A = await submitForm(A.cdp, '注册', '', PASS, NICK_A)
     await sleep(1500)
     await submitForm(A.cdp, '登录', USER_A, 'WrongPass999', null)
     const badErr = await waitFormError(A.cdp)
@@ -598,14 +620,14 @@ async function main() {
 
     /* ===== 链二：好友失败路径 ===== */
     B = await newClient('b', 9602)
-    await submitForm(B.cdp, '注册', USER_B, PASS, NICK_B)
+    USER_B = await submitForm(B.cdp, '注册', '', PASS, NICK_B)
     await sleep(1200)
     await submitForm(B.cdp, '登录', USER_B, PASS, null)
     await B.cdp.waitFor(`!!window.__m5.nav('联系人')`, 15000)
     check('B 注册并登录', true)
 
     // 搜未注册用户：结果为空，且不报错
-    const empty = await searchUser(A.cdp, 'nobodyherex9', null)
+    const empty = await searchUser(A.cdp, 'U-2026-999999', null)
     check('搜未注册用户结果为空', Array.isArray(empty) && empty.length === 0, JSON.stringify(empty))
 
     // 搜自己：服务端结果**永远排除自己**（FR-F1），UI 层的防呆是"根本搜不到自己"

@@ -24,6 +24,21 @@ public sealed class LoginHandlerIntegrationTests
         {
             var stage1 = PasswordHasherTests.DeriveStage1("demo_a", "Demo#2026");
 
+            // 演示账号是编号体系上线**之前**的历史账号（`demo_a` 不是 `U-年份-序号` 形态）。
+            // 这里自己播种而不是依赖 init-db.js 跑过：测试不该依赖外部脚本的执行次序；
+            // 顺带把「旧账号名仍能登录」这条兼容性钉住——归一化只对编号形态转大写，
+            // 若哪天改成一律 ToUpperInvariant，`demo_a` 会变成 `DEMO_A` 查不到，这条立刻红。
+            if (await store.FindByUsernameAsync("demo_a") is null)
+            {
+                await store.InsertAsync(new UserRecord
+                {
+                    Username = "demo_a",
+                    Nickname = "演示甲",
+                    PasswordHash = PasswordHasher.SecondHash(stage1),
+                    CreatedAt = DateTime.UtcNow,
+                });
+            }
+
             var result = await LoginHandler.HandleAsync(store, issuer, new Login("demo_a", stage1));
 
             var ok = Assert.IsType<LoginOk>(result);
@@ -43,7 +58,7 @@ public sealed class LoginHandlerIntegrationTests
         var database = await MongoTestSupport.RequireMongoAsync();
         var store = new MongoUserStore(database.ServerDb);
         var issuer = new TokenIssuer();
-        var username = MongoTestSupport.UniqueUsername();
+        var username = MongoTestSupport.UniqueAccountNumber();
         try
         {
             var registerResult = await RegisterHandler.HandleAsync(store, new Register(

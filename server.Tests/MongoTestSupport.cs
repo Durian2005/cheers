@@ -31,6 +31,13 @@ internal static class MongoTestSupport
         }
     }
 
-    /// <summary>随机用户名：不与演示账号冲突、不留下可预测的测试垃圾。</summary>
-    public static string UniqueUsername() => "t_" + Guid.NewGuid().ToString("N")[..12];
+    /// <summary>
+    /// 随机账号编号：形如 `U-2026-384729`（序号取 6 位随机数）。
+    /// </summary>
+    /// <remarks>
+    /// 用编号而不是可读名：注册现在只接受服务端分配的编号形态（`U-年份-序号`）。
+    /// 序号落在 100000+ 段，不与真实分配（从 0001 递增）重叠，也不会留下可预测的测试垃圾。
+    /// </remarks>
+    public static string UniqueAccountNumber()
+        => AccountNumber.Format(2026, Random.Shared.Next(100_000, 999_999));
 }

@@ -29,15 +29,15 @@ public sealed class SessionEvictionTests
     {
         var users = new FakeUserStore();
         var presence = new RecordingPresence();
-        await RegisterAsync(users, "evict_alice", "爱丽丝");
+        await RegisterAsync(users, TestAccounts.Number("evict_alice"), "爱丽丝");
 
         await using var harness = await TestServerHarness.StartAsync(users, presence: presence);
 
         var first = await harness.ConnectAsync();
-        var firstLogin = await LoginAsync(first, harness, "evict_alice");
+        var firstLogin = await LoginAsync(first, harness, TestAccounts.Number("evict_alice"));
 
         var second = await harness.ConnectAsync();
-        var secondLogin = await LoginAsync(second, harness, "evict_alice");
+        var secondLogin = await LoginAsync(second, harness, TestAccounts.Number("evict_alice"));
         Assert.Equal(firstLogin.UserId, secondLogin.UserId);
 
         // 等旧连接真的被服务端关掉：能读到断开，说明它那条 finally 已经跑过。

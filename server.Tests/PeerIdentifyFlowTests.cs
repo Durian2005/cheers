@@ -28,8 +28,8 @@ public sealed class PeerIdentifyFlowTests
     {
         var users = new FakeUserStore();
         var friends = new FakeFriendStore();
-        var alice = await RegisterAsync(users, "id_alice", "爱丽丝");
-        var bob = await RegisterAsync(users, "id_bob", "鲍勃");
+        var alice = await RegisterAsync(users, TestAccounts.Number("id_alice"), "爱丽丝");
+        var bob = await RegisterAsync(users, TestAccounts.Number("id_bob"), "鲍勃");
         friends.AddFriend(alice.UserId, bob.UserId);
 
         await using var harness = await TestServerHarness.StartAsync(users, friends);
@@ -37,13 +37,13 @@ public sealed class PeerIdentifyFlowTests
         // A 上报自己的 P2P 端点与证书指纹。
         const string fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "id_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("id_alice"));
         await TlsTestClient.SendAsync(
             aliceSsl, new Endpoint((ushort)51234, fingerprint, "10.0.0.7"), harness.Token);
 
         // B 是 A 的好友：他拿同一张指纹反查，必须得到 A 的 userId。
         await using var bobSsl = await harness.ConnectAsync();
-        await LoginAsync(bobSsl, harness, "id_bob");
+        await LoginAsync(bobSsl, harness, TestAccounts.Number("id_bob"));
 
         var result = await IdentifyAsync(bobSsl, harness, fingerprint);
         Assert.Equal(alice.UserId, result.UserId);
@@ -54,20 +54,20 @@ public sealed class PeerIdentifyFlowTests
     {
         var users = new FakeUserStore();
         var friends = new FakeFriendStore();
-        var alice = await RegisterAsync(users, "id2_alice", "爱丽丝");
-        var eve = await RegisterAsync(users, "id2_eve", "路人");
+        var alice = await RegisterAsync(users, TestAccounts.Number("id2_alice"), "爱丽丝");
+        var eve = await RegisterAsync(users, TestAccounts.Number("id2_eve"), "路人");
 
         // 注意：这里没有 AddFriend —— 两人毫无关系。
         await using var harness = await TestServerHarness.StartAsync(users, friends);
 
         const string fingerprint = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         await using var aliceSsl = await harness.ConnectAsync();
-        await LoginAsync(aliceSsl, harness, "id2_alice");
+        await LoginAsync(aliceSsl, harness, TestAccounts.Number("id2_alice"));
         await TlsTestClient.SendAsync(
             aliceSsl, new Endpoint((ushort)51234, fingerprint, "10.0.0.7"), harness.Token);
 
         await using var eveSsl = await harness.ConnectAsync();
-        await LoginAsync(eveSsl, harness, "id2_eve");
+        await LoginAsync(eveSsl, harness, TestAccounts.Number("id2_eve"));
 
         // 指纹是真实存在的（A 刚上报），但 Eve 不是 A 的好友。
         // 结果必须与"这张指纹根本不存在"逐字节相同，否则这个接口就成了映射器。

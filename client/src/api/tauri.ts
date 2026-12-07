@@ -96,22 +96,30 @@ export interface AuthOutcome {
   ok: boolean
   /**
    * 失败原因码（稳定，界面按它选文案）：
-   * - 本地校验：`invalid_username` / `invalid_password` / `invalid_nickname`；
+   * - 本地校验：`invalid_account` / `invalid_password` / `invalid_nickname`；
    * - 网络与信任层：`network` / `timeout` / `tls_fingerprint_mismatch` / `trust_storage` / …；
    * - 服务端拒绝：协议错误码字符串（`"1002"` 等，见 protocol.md §5）。
    */
   code?: string
   message?: string
+  /**
+   * **注册时服务端分配的账号编号**（`U-2026-0001`）。
+   *
+   * 这是用户唯一能用来登录的东西——注册页不再让他自选用户名。
+   * 注册失败时也可能带回（号已分配、但注册被拒，会跳号），界面要据此说清。
+   */
+  username?: string
 }
 
 /**
- * 注册新账号。本地校验（用户名 3–20 位 `[a-zA-Z0-9_]`、密码 ≥8、昵称 ≤24）
- * 不通过时返回 `ok:false`，不会发起任何网络请求。
+ * 注册新账号。只需昵称与密码——**账号编号由服务端分配**（`ALLOC_ACCOUNT(72)`）。
+ *
+ * 返回的 `username` 是分配到的编号，界面必须醒目展示并可复制：用户忘了它就没法登录。
+ * 本地校验（密码 ≥8、昵称 1–24）不通过时返回 `ok:false`，不会发起任何网络请求。
  * 密码明文只经此参数传给 Rust 做 PBKDF2，不落盘、不进日志。
  */
 export async function authRegister(
   addr: string,
-  username: string,
   password: string,
   nickname: string,
 ): Promise<AuthOutcome> {
@@ -119,7 +127,7 @@ export async function authRegister(
     return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行，无法注册' }
   }
 
-  return invoke<AuthOutcome>('auth_register', { addr, username, password, nickname })
+  return invoke<AuthOutcome>('auth_register', { addr, password, nickname })
 }
 
 /**
