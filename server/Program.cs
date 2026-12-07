@@ -28,8 +28,18 @@ internal static class Program
         var bind = Environment.GetEnvironmentVariable("PEERLINE_BIND") ?? DefaultBind;
         if (!TryParseBind(bind, out var address, out var port))
         {
+            // 端口都没解析出来，日志名只能退回通用名；这一步要在写错误之前，
+            // 否则「配置非法」这条最需要被看到的消息反而只留在看不见的控制台里。
+            ServerLog.Attach(0);
             Console.Error.WriteLine($"[peerline] 监听地址非法：{bind}（期望 ip:port，例如 0.0.0.0:9000）");
             return 2;
+        }
+
+        // 端口确定后立刻挂日志文件：后续任何失败（身份不可用、库不可达、绑定失败）都要落盘。
+        ServerLog.Attach(port);
+        if (ServerLog.LogFile is { } logFile)
+        {
+            Console.WriteLine($"[peerline] 日志 {logFile}");
         }
 
         // 身份是 TLS 的根：先加载再开端口，证书坏了就别假装能提供服务。

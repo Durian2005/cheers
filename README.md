@@ -152,6 +152,47 @@ dotnet run --project server
 cd client && npm install && npm run tauri dev
 ```
 
+### 装成本机应用（双击即用）
+
+```powershell
+# 发布服务端 + 拷贝客户端与启动器到 %LOCALAPPDATA%\PeerLine + 重建桌面快捷方式
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desktop.ps1
+
+# 改了前端或 Rust 之后重跑，并顺带重编 release 客户端（约 2 分钟）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desktop.ps1 -Rebuild
+```
+
+装完双击桌面图标即可。图标指向 `launch.vbs`，它按顺序做三件事：
+
+1. MongoDB 服务是否在跑（不在就尝试启动，失败只记日志——库不可达只影响注册登录）；
+2. 信令服务端是否在跑（按 9000 端口判活，没跑就后台拉起并等端口就绪，25 秒超时后弹窗提示日志路径）；
+3. 打开一个客户端窗口（**再点一次就再开一个**，见下节）。
+
+**为什么要这一层**：服务端是独立进程（C/S 架构），双击只起客户端必然「连接不上服务」。启动器把这两步合成一次点击。
+**服务端侧是幂等的**——按 9000 端口判活，开几个窗口都只起一份；窗口之间不会互相干扰，因为每个窗口有独立的本地档案。
+
+服务端是无窗口后台进程，**关掉客户端窗口它仍在监听 9000**。要彻底收起，运行 `%LOCALAPPDATA%\PeerLine\stop.vbs`（先优雅关客户端，再停服务端）。
+
+日志：`%LOCALAPPDATA%\PeerLineData\launcher.log`（启动/停止过程）、`server-9000.log`（服务端输出，**由服务端自己落盘**，每次启动覆盖，文件名带端口以区分验收脚本自起的 9100/9200 实例）。
+
+> 实测（2026-12-07）：冷启动到可登录 3.1–3.4 秒；服务端始终只起一份；杀掉服务端后再点图标只重启服务端、窗口不重开。
+
+### 同机登录多个账号（多窗口）
+
+桌面上只有一个图标，**每点一次就开一个窗口**：第一次是主窗口，之后依次分配独立档案
+（`w1`、`w2`…，上限为主窗口 + 5 个）。每个窗口登录一个账号，可以自测两端、也可以演示。
+新窗口会自动向右下错开 40 px，不会盖住前一个；想回到已有窗口从任务栏切。关掉某个窗口后再点，
+会复用它的档案——历史还在。达到上限时再点只把已有窗口提到前台。
+
+每个档案在 `%LOCALAPPDATA%\PeerLineData` 下有**各自独立的**本地库（`im_client_w1`）、客户端证书
+（`certs-w1`）、信任存储（`client-w1`）、文件目录（`profiles\w1\files`）与 WebView2 用户数据目录
+（`webview2\w1`）。共用任何一项后果都很具体：共库会串会话，共证书会让服务端的「证书→用户」索引
+互相覆盖（表现为好友在线却连不上，日志里是 `identity_mismatch`），共 WebView2 目录会白屏。
+
+`stop.vbs` 会关掉全部窗口与服务端。
+
+> 档案名刻意从 `w1` 起：`a`/`b`/`c` 被验收脚本占用，撞上会在新窗口里看到测试账号留下的会话。
+
 ## 已知限制
 
 | 限制 | 原因 |
@@ -171,6 +212,7 @@ cd client && npm install && npm run tauri dev
 | `npm audit` 的告警只复核等级、未升级 | 告警集中在构建期依赖（Vite 生态的传递依赖），不进入产物、不接触运行时数据；升级需重跑整条构建与打包链，按"先复核可利用性、再决定升级时机"处理 |
 | 多窗口（"在新窗口打开"）未实现 | 多份 Pinia 状态与会话事件会被重复消费，需要窗口间同步，属独立一轮工作 |
 | 已读回执（`READ(24)`）协议号已留、收发未接线 | 不影响当前功能闭环，留作后续 |
+| 一键启动依赖 Windows 脚本宿主与 PowerShell | 桌面图标经 `wscript.exe` 调 `launch.ps1`；被组策略禁用脚本时退回命令行：先 `dotnet run --project server` 再双击 `PeerLine.exe` |
 
 ## 路线图
 

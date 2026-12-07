@@ -15,6 +15,30 @@ pub mod net;
 pub mod store;
 pub mod trust;
 
+use tauri::Manager;
+
+/// 同机多开时把窗口错开 40 px × 档位。
+///
+/// 每个窗口都按 `tauri.conf.json` 的 `center: true` 落屏，不错开就完全重叠：
+/// 用户在桌面上连点图标时，看到的是"什么都没发生"，只会继续点。
+/// 主窗口（无档案）档位为 0，位置不动；移出屏幕也不致命（窗口还能用任务栏找回）。
+fn shift_window(app: &tauri::AppHandle) {
+    let index = config::window_index();
+    if index <= 0 {
+        return;
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(position) = window.outer_position() {
+            let delta = 40 * index;
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                position.x + delta,
+                position.y + delta,
+            ));
+        }
+    }
+}
+
 /// 启动应用。`main.rs` 只调用它，业务逻辑留在 lib 里便于测试与复用。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -25,6 +49,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::AppState::new(trust_path))
+        // 窗口创建完再挪：此时 center 已生效，读到的是真实位置。
+        .setup(|app| {
+            shift_window(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::ping_server,
             commands::friend_search,

@@ -178,6 +178,57 @@ PEERLINE_PROFILE=b \
 **注意**：`tauri.conf.json` 里 `devUrl` 固定 5173，两个 `tauri dev` 会抢端口 —— 多实例请用
 `npx tauri build --debug --no-bundle` 出来的 exe，不要用 `dev`。
 
+### 本机安装（桌面图标）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desktop.ps1           # 同步已有产物
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desktop.ps1 -Rebuild  # 顺带重编 release
+```
+
+`scripts/desktop/` 四个文件，源码在仓库、运行时副本在 `%LOCALAPPDATA%\PeerLine\`：
+
+| 文件 | 职责 |
+|---|---|
+| `install-desktop.ps1` | `dotnet publish` 服务端 → 拷客户端/图标/启动器 → 用 `WScript.Shell` 重建桌面快捷方式（**只有一个** `PeerLine`，并清掉早期版本留下的「PeerLine 新窗口」）；跑前要求没进程在运行，否则 exe 被锁 |
+| `launch.ps1` | 判 MongoDB → 按 9000 判服务端（没跑就后台起、等端口、25s 超时弹窗）→ 开**一个**客户端窗口；命名互斥量串行化。第一次是主窗口，之后按 `w1`…`w5` 分配独立档案（`PEERLINE_PROFILE` + `WEBVIEW2_USER_DATA_FOLDER`），pid 记在 `window-<tag>.pid`；档案用满只激活已有窗口 |
+| `stop.ps1` | 先 `CloseMainWindow` 关客户端（多窗口全关），再硬停服务端（它无窗口、不持有待落盘状态），顺手清 `window-*.pid` |
+| `launch.vbs` / `stop.vbs` | 纯外壳，让双击不闪黑窗；改成 `wscript.exe` + 参数，不依赖 `.vbs` 文件关联 |
+
+窗口错开由客户端自己做（`client/src-tauri/src/lib.rs` 的 `shift_window` + `config::window_index`）：
+每个窗口都按 `tauri.conf.json` 的 `center: true` 落屏，不错开就完全重叠，用户点图标后看不出「又开了一个」。
+
+三个**实测踩过**的坑，改这几个文件时别重踩：
+
+1. **不要用 `Start-Process` 启动子进程。** PowerShell 5.1 的它会把 `$env` 逐条 `Add` 进一个
+   大小写不敏感的 `StringDictionary`；机器上同时存在 `PATH` 与 `Path`、`SystemRoot` 与 `SYSTEMROOT`
+   这类同名变量时（JetBrains 系工具注入的环境很常见），第二条就抛「已添加项。字典中的关键字…」，
+   启动流程当场结束。`launch.ps1` 的 `Start-Hidden` 改用 `ProcessStartInfo`（`UseShellExecute=$false`
+   + `CreateNoWindow=$true`），由系统直接继承父环境，不经过那份字典。
+2. **更不要为了绕开第 1 条去「清理」环境变量。** Windows 环境变量名本身不区分大小写，
+   `SetEnvironmentVariable('Path', $null, 'Process')` 会把 `PATH` 一起删掉；进程随即找不到系统目录与
+   DLL，后续任何 .NET 调用都炸，报「无法加载或初始化请求的服务提供程序」。2026-12-07 就是这么踩的。
+3. **服务端日志由它自己写**（`server/ServerLog.cs` → `%LOCALAPPDATA%\PeerLineData\server-<port>.log`），
+   启动器不重定向任何流。原因是重定向只能经过 `Start-Process`，正是第 1 条的雷；
+   而且 stdout 与 stderr 也**不能**重定向到同一个文件（`Start-Process` 直接报错）。
+   文件打不开时服务端静默退回纯 stdio，不影响启动。
+
+`.vbs` 必须**纯 ASCII + CRLF + 无 BOM**（BOM 让首行解析失败、脚本静默退出，现象是「点了没反应」）；
+`.ps1` 相反，**必须带 UTF-8 BOM**，否则 5.1 按 GBK 读，中文日志乱码。改完用
+`open(f,'rb').read()` 复核 `bareLF`/`bareCR` 都为 0。
+
+另外两条 PowerShell 5.1 的硬约束（都实测踩过）：
+
+4. **不能对索引器属性赋值**：`$psi.EnvironmentVariables['X'] = 'v'` 报「无法对 Null 数组进行索引」。
+   给子进程单独设环境变量只能「临时改 `$env:` → 启动 → `finally` 里还原」（子进程启动瞬间拷贝环境）。
+5. **弹窗必须带超时**：WinForms 的 `MessageBox` 是模态且无超时，一次失败后没人点确定，就会永久占住
+   命名互斥量，之后每次双击都被挡回「另一个启动流程仍在进行」。现在优先用 `WScript.Shell.Popup`
+   （第二个参数 30 秒），且 `catch` 里**先放锁再弹窗**。
+
+验证「双击真的能用」不要只看进程：查 `%LOCALAPPDATA%\PeerLineData\launcher.log` 有没有走到「客户端已启动」、
+9000 是否 LISTENING、`server-9000.log` 里有没有 `监听 0.0.0.0:9000`。用 `os.startfile` 或真实双击；
+`Invoke-Item` 拉起的孙进程可能被回收，不能用来判定。**别在 Bash 里跑带 `powershell.exe` / `wscript` 字样的命令串**
+（安全策略会当成 LOLBin 直接拦截），也别用 PowerShell 的 `New-Object -ComObject WScript.Shell`（COM 实例化被拦）。
+
 ## 9. 验收（Definition of Done）
 
 - [x] 干净环境三步跑通：起 Mongo → 起 server（`dotnet run --project server`，0.0.0.0:9000）→ 双击客户端

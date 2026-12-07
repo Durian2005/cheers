@@ -109,6 +109,18 @@ pub fn files_dir() -> std::path::PathBuf {
     }
 }
 
+/// 当前窗口的错开档位：`w1` → 1、`w2` → 2，主窗口（无档案）→ 0。
+///
+/// 用途只有一个：同机多开时把窗口挪开。没有它时每个窗口都按 tauri.conf 的
+/// `center: true` 落在屏幕正中，完全重叠——用户点一下图标看不出「又开了一个」，
+/// 只会继续点，堆出一屏一模一样的窗口。
+pub fn window_index() -> i32 {
+    match profile() {
+        Some(tag) if tag.starts_with('w') => tag[1..].parse::<i32>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
