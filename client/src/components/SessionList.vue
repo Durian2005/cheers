@@ -34,6 +34,50 @@ interface Row {
   unread: number
 }
 
+// ---------------------------------------------------------------------------
+// 删除会话（本机副本）：右键会话 → 底部确认条 → 执行
+// ---------------------------------------------------------------------------
+
+/** 等待确认删除的会话；非空即显示确认条。 */
+const pendingPeer = ref<string | null>(null)
+const deleting = ref(false)
+const deleteError = ref<string | null>(null)
+
+const pendingName = computed(
+  () => rows.value.find((row) => row.peerId === pendingPeer.value)?.nickname ?? '这个会话',
+)
+
+function askDelete(peerId: string): void {
+  pendingPeer.value = peerId
+  deleteError.value = null
+}
+
+function cancelDelete(): void {
+  if (deleting.value) return
+  pendingPeer.value = null
+  deleteError.value = null
+}
+
+async function confirmDelete(): Promise<void> {
+  const peerId = pendingPeer.value
+  if (!peerId || deleting.value) return
+
+  deleting.value = true
+  deleteError.value = null
+  try {
+    const reply = await chat.deleteConversation(peerId)
+    if (reply.ok) {
+      pendingPeer.value = null
+    } else {
+      deleteError.value = reply.message ?? '删除失败'
+    }
+  } catch (err) {
+    deleteError.value = String(err)
+  } finally {
+    deleting.value = false
+  }
+}
+
 const rows = computed<Row[]>(() => {
   const byId = new Map(friend.friends.map((item) => [item.userId, item]))
   const query = keyword.value.trim().toLowerCase()
@@ -124,6 +168,7 @@ function pad(value: number): string {
         role="listitem"
         :data-peer="row.peerId"
         @click="chat.open(row.peerId)"
+        @contextmenu.prevent="askDelete(row.peerId)"
       >
         <span class="avatar" aria-hidden="true">
           <AvatarBadge :avatar="row.avatar" :name="row.nickname" :size="36" />
@@ -180,6 +225,18 @@ function pad(value: number): string {
         </svg>
       </template>
     </EmptyState>
+    <div v-if="pendingPeer" class="confirm" role="alertdialog" aria-label="确认删除会话">
+      <p class="confirm-title">删除与「{{ pendingName }}」的聊天记录？</p>
+      <p class="confirm-note">只删本机这一份，对方设备上的记录仍然保留。</p>
+      <div class="confirm-actions">
+        <button class="danger" type="button" :disabled="deleting" @click="confirmDelete">
+          {{ deleting ? '删除中…' : '删除' }}
+        </button>
+        <button type="button" :disabled="deleting" @click="cancelDelete">取消</button>
+      </div>
+      <p v-if="deleteError" class="confirm-error">{{ deleteError }}</p>
+    </div>
+
   </aside>
 </template>
 
@@ -375,4 +432,64 @@ function pad(value: number): string {
   line-height: 1.5;
 }
 
+/* ---------- 删除确认条 ----------
+   刻意做成列表底部的一条，而不是模态弹窗：删除只需要一次确认，
+   弹窗会把整个界面挡住，反而像是"出了大事"。 */
+.confirm {
+  margin-top: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+}
+
+.confirm-title {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.confirm-note {
+  margin: var(--sp-1) 0 0;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.confirm-actions {
+  display: flex;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+.confirm-actions button {
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.confirm-actions button.danger {
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.confirm-actions button.danger:hover:not(:disabled) {
+  background: var(--danger-active);
+}
+
+.confirm-actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.confirm-error {
+  margin: var(--sp-1) 0 0;
+  color: var(--danger);
+  font-size: var(--fs-xs);
+}
 </style>

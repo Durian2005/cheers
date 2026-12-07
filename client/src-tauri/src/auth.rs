@@ -29,12 +29,12 @@ use tokio::time::timeout;
 
 use peerline_protocol::frame::{read_frame, write_frame, Header};
 use peerline_protocol::identity::Identity;
-use peerline_protocol::msg::{ControlMsg, Register, RegisterResult};
+use peerline_protocol::msg::{ChangePassword, ControlMsg, Empty, Register, RegisterResult};
 use tokio::io::AsyncWriteExt;
 
 use crate::net::ctrl::{establish_tls, CtrlError};
 use crate::net::ctrl_session::LOGIN_TIMEOUT;
-use crate::net::ctrl_session::{Credentials, CtrlResolver, CtrlSession, EndpointInfo};
+use crate::net::ctrl_session::{Credentials, CtrlResolver, CtrlSession, EndpointInfo, Expect};
 use crate::net::p2p::{P2pEvent, P2pListener};
 use crate::store::LocalStore;
 use crate::trust::TrustStore;
@@ -476,6 +476,100 @@ pub async fn auth_logout(state: tauri::State<'_, crate::commands::AppState>) -> 
         session.logout();
     }
     Ok(())
+}
+
+/// 改密码命令的返回。
+///
+/// 与 [`AuthOutcome`] 分开：那边是"登录/注册成不成"，这边成功还意味着**登录态已失效**，
+/// 前端要据此回登录页，语义不同，混用会诱使调用方把两者当成一回事。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangePasswordOutcome {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl ChangePasswordOutcome {
+    fn ok() -> Self {
+        Self {
+            ok: true,
+            code: None,
+            message: None,
+        }
+    }
+
+    fn fail(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.into()),
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// 修改密码（`CHANGE_PASSWORD(74)`）。
+///
+/// 走常驻控制通道而不是一次性 TLS：改密码要求已登录，而 token 只存在于会话任务里。
+/// 成功后服务端会撤销该用户的 token，所以这里**主动收掉本地会话与 P2P 身份**——
+/// 不主动清理的话，用户的下一次操作会撞上 `1003`，看起来像"改完就坏了"。
+#[tauri::command]
+pub async fn auth_change_password(
+    state: tauri::State<'_, crate::commands::AppState>,
+    old_password: String,
+    new_password: String,
+) -> Result<ChangePasswordOutcome, String> {
+    // 本地先挡一遍：密码规则与注册一致，新旧相同直接拒。
+    // 服务端也会拒这两种，但那是两次 PBKDF2（各 10 万轮）的往返，没必要。
+    if new_password.chars().count() < PASSWORD_MIN {
+        return Ok(ChangePasswordOutcome::fail("invalid_password", "新密码至少 8 位"));
+    }
+    if old_password == new_password {
+        return Ok(ChangePasswordOutcome::fail(
+            "same_password",
+            "新密码不能与旧密码相同",
+        ));
+    }
+
+    // 盐由账号编号派生，所以必须知道登的是哪个账号；session.json 是唯一来源。
+    let account = load_last_username(&session_file_path())
+        .ok_or_else(|| "尚未登录，无法修改密码".to_owned())?;
+
+    let old_stage1 = derive_stage1(&account, &old_password);
+    let new_stage1 = derive_stage1(&account, &new_password);
+
+    let session = crate::commands::session_handle(&state)?;
+    let request = ControlMsg::ChangePassword(ChangePassword {
+        old_stage1,
+        new_stage1,
+    });
+
+    let reply = session
+        .request(request, Expect::ChangePassword)
+        .await
+        .map_err(crate::commands::request_error_message)?;
+
+    let result = match reply {
+        ControlMsg::ChangePasswordResult(result) => result,
+        _ => return Err("服务端应答类型不符".to_owned()),
+    };
+
+    if !result.ok {
+        return Ok(ChangePasswordOutcome {
+            ok: false,
+            code: result.code.map(|code| code.to_string()),
+            message: result.message,
+        });
+    }
+
+    // 与 auth_logout 同一套收尾：P2P 身份先清，再收回会话句柄。
+    *state.profile.write().await = None;
+    if let Some(session) = state.session.lock().expect("会话槽位锁中毒").take() {
+        session.logout();
+    }
+
+    Ok(ChangePasswordOutcome::ok())
 }
 
 /// 登录页预填用的用户名（FR-A5）。没有记录返回 `None`。

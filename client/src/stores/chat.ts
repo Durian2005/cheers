@@ -16,7 +16,10 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import {
+  clearAllMessages as apiClearAllMessages,
   conversations,
+  deleteConversation as apiDeleteConversation,
+  deleteMessage as apiDeleteMessage,
   ensureP2pSession,
   history,
   markRead,
@@ -25,6 +28,7 @@ import {
   sendText,
   sendTyping,
   type ConversationSummary,
+  type DeleteReply,
   type MessageKind,
   type MessageStatus,
   type StoredMessage,
@@ -125,6 +129,23 @@ export const useChatStore = defineStore('chat', () => {
   const listSorted = computed<ConversationSummary[]>(() =>
     [...list.value].sort((a, b) => b.lastMsgAt - a.lastMsgAt),
   )
+
+  /**
+   * 强制以服务端为准重载列表。
+   *
+   * 删除类操作必须走这条，不能走 [`loadConversations`]：那边为了「消息事件先到、拉取后到」
+   * 按 `lastMsgAt` 取较大者合并，而删除会让 `lastMsgAt` **倒退**——
+   * 合并时旧的（已被删掉的）摘要反而赢，界面就会继续显示已删内容，像没删干净。
+   */
+  async function reloadConversations(): Promise<void> {
+    listLoading.value = true
+    try {
+      const reply = await conversations()
+      if (reply.ok) list.value = reply.items
+    } finally {
+      listLoading.value = false
+    }
+  }
 
   async function loadConversations(): Promise<void> {
     listLoading.value = true
@@ -397,6 +418,48 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /** 登出 / 被踢回登录页时清空。换账号不得看到上一个账号的会话（FR-A3）。 */
+  /**
+   * 删除一条消息（本机副本）。
+   *
+   * 成功后**就地**从缓存里摘掉，不重拉整段历史：重拉会让滚动位置跳到顶部，
+   * 而用户此刻只是删了眼前这一条。会话摘要仍由后端重算，所以列表要刷新一次。
+   */
+  async function deleteMessage(peerId: string, msgId: string): Promise<DeleteReply> {
+    const reply = await apiDeleteMessage(msgId)
+    if (reply.ok) {
+      const items = messages.value[peerId]
+      if (items) {
+        messages.value[peerId] = items.filter((item) => item.msgId !== msgId)
+      }
+      await reloadConversations()
+    }
+    return reply
+  }
+
+  /** 删除整个会话（本机副本）：缓存、当前会话与列表摘要一起清。 */
+  async function deleteConversation(peerId: string): Promise<DeleteReply> {
+    const reply = await apiDeleteConversation(peerId)
+    if (reply.ok) {
+      delete messages.value[peerId]
+      if (activeId.value === peerId) {
+        close()
+      }
+      await reloadConversations()
+    }
+    return reply
+  }
+
+  /** 清空本机全部聊天记录。好友与设置不受影响。 */
+  async function clearAllMessages(): Promise<DeleteReply> {
+    const reply = await apiClearAllMessages()
+    if (reply.ok) {
+      messages.value = {}
+      close()
+      await reloadConversations()
+    }
+    return reply
+  }
+
   function clear(): void {
     // 登出/掉线：所有定时器都要停，否则 3 秒后那份回调还会往空列表里写状态。
     for (const handle of Object.values(typingExpiry)) clearTimeout(handle)
@@ -614,6 +677,9 @@ export const useChatStore = defineStore('chat', () => {
     appendLocalFile,
     resend,
     refreshQueued,
+    deleteMessage,
+    deleteConversation,
+    clearAllMessages,
     clear,
   }
 })

@@ -93,6 +93,47 @@ interface Bubble extends StoredMessage {
   showTime: boolean
 }
 
+// ---------------------------------------------------------------------------
+// 删除单条消息（本机副本）：右键消息 → 确认条 → 执行
+// ---------------------------------------------------------------------------
+
+/** 等待确认删除的消息；非空即显示确认条。 */
+const pendingMessage = ref<StoredMessage | null>(null)
+const deletingMessage = ref(false)
+const deleteMessageError = ref<string | null>(null)
+
+function askDeleteMessage(message: StoredMessage): void {
+  pendingMessage.value = message
+  deleteMessageError.value = null
+}
+
+function cancelDeleteMessage(): void {
+  if (deletingMessage.value) return
+  pendingMessage.value = null
+  deleteMessageError.value = null
+}
+
+async function confirmDeleteMessage(): Promise<void> {
+  const message = pendingMessage.value
+  const peerId = chat.activeId
+  if (!message || !peerId || deletingMessage.value) return
+
+  deletingMessage.value = true
+  deleteMessageError.value = null
+  try {
+    const reply = await chat.deleteMessage(peerId, message.msgId)
+    if (reply.ok) {
+      pendingMessage.value = null
+    } else {
+      deleteMessageError.value = reply.message ?? '删除失败'
+    }
+  } catch (err) {
+    deleteMessageError.value = String(err)
+  } finally {
+    deletingMessage.value = false
+  }
+}
+
 const bubbles = computed<Bubble[]>(() => {
   const items = chat.activeMessages
   const result: Bubble[] = []
@@ -371,7 +412,11 @@ watch(
         <template v-for="message in bubbles" :key="message.msgId">
           <p v-if="message.showTime" class="stamp">{{ formatTime(message.ts) }}</p>
 
-          <div class="line" :class="message.direction === 'out' ? 'out' : 'in'">
+          <div
+            class="line"
+            :class="message.direction === 'out' ? 'out' : 'in'"
+            @contextmenu.prevent="askDeleteMessage(message)"
+          >
             <!-- 闪照 → 四态气泡；文件/图片 → 卡片；其余 → 文本气泡。 -->
             <div v-if="message.burnMeta" class="bubble file-bubble">
               <BurnBubble :message="message" />
@@ -443,6 +488,18 @@ watch(
             </span>
           </div>
         </template>
+      </div>
+
+      <div v-if="pendingMessage" class="confirm" role="alertdialog" aria-label="确认删除消息">
+        <p class="confirm-title">删除这条消息？</p>
+        <p class="confirm-note">只删本机这一份，对方设备上的记录仍然保留。</p>
+        <div class="confirm-actions">
+          <button class="danger" type="button" :disabled="deletingMessage" @click="confirmDeleteMessage">
+            {{ deletingMessage ? '删除中…' : '删除' }}
+          </button>
+          <button type="button" :disabled="deletingMessage" @click="cancelDeleteMessage">取消</button>
+        </div>
+        <p v-if="deleteMessageError" class="confirm-error">{{ deleteMessageError }}</p>
       </div>
 
       <footer class="composer">
@@ -947,5 +1004,64 @@ watch(
 
 .counter.over {
   color: var(--danger);
+}
+
+/* ---------- 删除确认条（与会话列表同一套语言） ---------- */
+.confirm {
+  margin: 0 var(--sp-4) var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+}
+
+.confirm-title {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.confirm-note {
+  margin: var(--sp-1) 0 0;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.confirm-actions {
+  display: flex;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+.confirm-actions button {
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.confirm-actions button.danger {
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.confirm-actions button.danger:hover:not(:disabled) {
+  background: var(--danger-active);
+}
+
+.confirm-actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.confirm-error {
+  margin: var(--sp-1) 0 0;
+  color: var(--danger);
+  font-size: var(--fs-xs);
 }
 </style>

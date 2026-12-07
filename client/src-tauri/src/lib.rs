@@ -66,6 +66,9 @@ pub fn run() {
             commands::send_text,
             commands::send_typing,
             commands::history,
+            commands::delete_message,
+            commands::delete_conversation,
+            commands::clear_all_messages,
             commands::conversations,
             commands::mark_read,
             commands::queued_count,
@@ -86,6 +89,7 @@ pub fn run() {
             auth::auth_register,
             auth::auth_login,
             auth::auth_logout,
+            auth::auth_change_password,
             auth::auth_last_username
         ])
         .run(tauri::generate_context!())

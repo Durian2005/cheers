@@ -115,8 +115,13 @@ internal static class PasswordHasher
     public static string Format(int iterations, byte[] salt, byte[] hash)
         => $"pbkdf2${iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
 
-    /// <summary>宽松检查：只判断「长得像不像 stage1」，不作为凭据合法性判定。</summary>
-    private static bool IsWellFormed(string value)
+    /// <summary>
+    /// 只判断「长得像不像 stage1」，不作为凭据合法性判定。
+    /// </summary>
+    /// <remarks>
+    /// 公开是给改密码处理器用：它要在查库之前把垃圾输入挡掉，又不该重复一遍 try/catch。
+    /// </remarks>
+    public static bool IsWellFormed(string value)
     {
         try
         {

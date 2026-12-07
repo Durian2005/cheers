@@ -301,6 +301,114 @@ impl LocalStore {
         Ok(())
     }
 
+    /// 删除一条消息（本机副本）。
+    ///
+    /// 用**软删除**而不是 `delete_one`：P2P 有 ACK 补发，硬删之后同一条重传会重新插进来
+    /// （唯一索引只挡"已存在"，挡不住"已删除"）。`deleted: true` 让 `history` 过滤掉它，
+    /// 同时保留 `msgId` 继续拒重复帧；正文与附件元数据一并清空，库里不留内容。
+    ///
+    /// 返回该消息所属会话（`convId`），供前端刷新列表；消息本来就不存在时返回 `None`。
+    pub async fn delete_message(
+        &self,
+        owner_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        // `find_one_and_update` 一次往返拿到"删除前"的文档：set 之后 convId 还在，
+        // 但用返回值读更直接，也避免中间被别的写入改掉。
+        let removed = self
+            .messages()
+            .find_one_and_update(
+                doc! { "ownerId": owner_id, "msgId": msg_id, "deleted": false },
+                delete_mark(),
+            )
+            .await?;
+
+        let Some(document) = removed else {
+            return Ok(None);
+        };
+
+        let conv_id = document.get_str("convId").unwrap_or_default().to_owned();
+        self.rebuild_conversation(owner_id, &conv_id).await?;
+        Ok(Some(conv_id))
+    }
+
+    /// 删除整个会话（本机副本）：消息软删、摘要删除。
+    ///
+    /// 返回被删掉的消息条数——界面用它给出"已删除 N 条"，也让"删了个空会话"看起来不像失败。
+    pub async fn delete_conversation(
+        &self,
+        owner_id: &str,
+        peer_id: &str,
+    ) -> Result<u64, StoreError> {
+        let result = self
+            .messages()
+            .update_many(
+                doc! { "ownerId": owner_id, "convId": peer_id, "deleted": false },
+                delete_mark(),
+            )
+            .await?;
+
+        self.conversations()
+            .delete_one(doc! { "ownerId": owner_id, "peerId": peer_id })
+            .await?;
+
+        Ok(result.modified_count)
+    }
+
+    /// 清空本机全部聊天记录：所有消息软删，会话摘要全删。
+    ///
+    /// 不动账号、好友、设置，也**不动磁盘上的文件**——"清空聊天"不该顺手删掉用户存的文件。
+    pub async fn clear_all_messages(&self, owner_id: &str) -> Result<u64, StoreError> {
+        let result = self
+            .messages()
+            .update_many(doc! { "ownerId": owner_id, "deleted": false }, delete_mark())
+            .await?;
+
+        self.conversations()
+            .delete_many(doc! { "ownerId": owner_id })
+            .await?;
+
+        Ok(result.modified_count)
+    }
+
+    /// 重算某会话的摘要。
+    ///
+    /// 删消息后必须做：摘要里的 `lastPreview` / `lastMsgAt` 还指着被删的那条时，
+    /// 列表会继续显示已经删掉的内容——用户只会认为"没删干净"。
+    /// 剩余为空就删掉摘要本身，会话随之从列表消失。
+    async fn rebuild_conversation(&self, owner_id: &str, conv_id: &str) -> Result<(), StoreError> {
+        let mut cursor = self
+            .messages()
+            .find(doc! { "ownerId": owner_id, "convId": conv_id, "deleted": false })
+            .sort(doc! { "ts": -1 })
+            .limit(1)
+            .await?;
+
+        if cursor.advance().await? {
+            let document = cursor.deserialize_current()?;
+            let ts = document
+                .get_datetime("ts")
+                .map(|value| value.timestamp_millis())
+                .unwrap_or_default();
+
+            self.conversations()
+                .update_one(
+                    doc! { "ownerId": owner_id, "peerId": conv_id },
+                    doc! { "$set": {
+                        "lastMsgAt": mongodb::bson::DateTime::from_millis(ts),
+                        "lastPreview": preview_of_document(&document),
+                    } },
+                )
+                .await?;
+        } else {
+            self.conversations()
+                .delete_one(doc! { "ownerId": owner_id, "peerId": conv_id })
+                .await?;
+        }
+
+        Ok(())
+    }
+
     /// 进入会话时清零未读。
     pub async fn clear_unread(&self, owner_id: &str, peer_id: &str) -> Result<(), StoreError> {
         self.conversations()
@@ -824,6 +932,40 @@ fn enc_from_bson(document: &Document) -> Option<EncBlob> {
 }
 
 /// [`FileMeta`] → BSON 子文档。字段名与 data-model §3.1 逐字一致（驼峰）。
+/// 软删除的更新文档：打标记 + 清空一切内容字段。
+///
+/// 保留 `msgId` / `convId` / `ts`：前两个维持幂等（同一条重传仍然"已存在"），
+/// `ts` 让摘要重算与排序照常工作——删掉时间戳会让剩下的消息顺序错乱。
+fn delete_mark() -> Document {
+    doc! {
+        "$set": { "deleted": true, "content": "" },
+        "$unset": {
+            "enc": "",
+            "fileMeta": "",
+            "burnedAt": "",
+            "revealSec": "",
+        },
+    }
+}
+
+/// 从消息文档重建列表预览。
+///
+/// 口径与发送时的 `preview_of` 一致（取 40 字、换行压成空格），文件与闪照另加前缀——
+/// 文件消息的 `content` 是空串，不特殊处理的话预览会变成一个空白行。
+fn preview_of_document(document: &Document) -> String {
+    if let Ok(meta) = document.get_document("fileMeta") {
+        let name = meta.get_str("name").unwrap_or("文件");
+        return format!("[文件] {name}");
+    }
+
+    if document.get_bool("burn").unwrap_or(false) {
+        return "[闪照]".to_owned();
+    }
+
+    let content = document.get_str("content").unwrap_or_default();
+    content.chars().take(40).collect::<String>().replace('\n', " ")
+}
+
 fn file_meta_to_bson(meta: &FileMeta) -> Document {
     let mut document = doc! {
         "name": &meta.name,

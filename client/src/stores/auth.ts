@@ -13,7 +13,15 @@
 
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
-import { authLastUsername, authLogin, authLogout, authRegister, onPeerlineEvent } from '../api/tauri'
+import {
+  authChangePassword,
+  authLastUsername,
+  authLogin,
+  authLogout,
+  authRegister,
+  onPeerlineEvent,
+} from '../api/tauri'
+import type { ChangePasswordOutcome } from '../api/tauri'
 
 export type AuthPhase = 'guest' | 'authed'
 
@@ -193,6 +201,27 @@ export const useAuthStore = defineStore('auth', () => {
     securityError.value = null
   }
 
+  /**
+   * 改密码。
+   *
+   * 成功后服务端已作废本账号的 token，Rust 侧同时收掉了会话与 P2P 身份，
+   * 所以这里只需把状态机推回 guest——界面会自动回登录页（`lastUsername` 保留，编号仍在）。
+   * **不要**在这里再调 `authLogout()`：连接已经断了，多发一次只会白等。
+   */
+  async function changePassword(
+    oldPassword: string,
+    newPassword: string,
+  ): Promise<ChangePasswordOutcome> {
+    const outcome = await authChangePassword(oldPassword, newPassword)
+    if (outcome.ok) {
+      backToGuest()
+      clearIdentity()
+      loginError.value = null
+      securityError.value = null
+    }
+    return outcome
+  }
+
   return {
     phase,
     userId,
@@ -208,6 +237,7 @@ export const useAuthStore = defineStore('auth', () => {
     login,
     register,
     logout,
+    changePassword,
     applyProfile,
   }
 })

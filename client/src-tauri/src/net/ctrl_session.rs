@@ -171,6 +171,11 @@ pub enum Expect {
     /// 资料更新是**带应答**的：成功才更新本地身份，失败必须让用户看到原因
     /// （比如昵称被服务端判为超长），不能"点了保存就当作改了"。
     ProfileUpdate,
+    /// 发出 [`ControlMsg::ChangePassword`]，等 `ChangePasswordResult`。
+    ///
+    /// 成功之后服务端已撤销 token，本会话随后的业务帧会被 `1003` 拒绝——
+    /// 命令层必须在收到 `ok` 后主动收掉会话，否则用户下一次操作像是"突然断了"。
+    ChangePassword,
 }
 
 impl Expect {
@@ -186,6 +191,7 @@ impl Expect {
                 | (Expect::Identify, ControlMsg::PeerIdentify(_))
                 | (Expect::PeerQuery, ControlMsg::PeerEndpoint(_))
                 | (Expect::ProfileUpdate, ControlMsg::ProfileUpdated(_))
+                | (Expect::ChangePassword, ControlMsg::ChangePasswordResult(_))
         )
     }
 }

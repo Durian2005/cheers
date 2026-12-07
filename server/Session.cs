@@ -233,6 +233,45 @@ internal sealed class Session : IDisposable
                 break;
             }
 
+            case AllocAccount:
+            {
+                // 年份用服务端 UTC 时间：客户端的时钟不可信，而且同一套服务端必须给出同一套编号。
+                var allocated = await AllocAccountHandler
+                    .HandleAsync(_userStore, DateTime.UtcNow, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await SendAsync(allocated, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+
+            case ChangePassword change:
+            {
+                // 守卫已保证 UserId 非空：74 不在白名单里，未登录连接走不到这条分支。
+                var userId = UserId;
+                if (userId is null)
+                {
+                    break;
+                }
+
+                var outcome = await ChangePasswordHandler
+                    .HandleAsync(_userStore, userId, change, cancellationToken)
+                    .ConfigureAwait(false);
+
+                // 先回应答再撤销 token：撤销不影响已写出的帧，但顺序反过来会让
+                // "改成功了却没收到结果"变成可能，客户端只会报一句登录失效。
+                await SendAsync(outcome, cancellationToken).ConfigureAwait(false);
+
+                if (outcome.Ok)
+                {
+                    // 改密码的语义就是"旧凭据立即作废"。撤销后本连接再发业务帧会被 1003 拒绝，
+                    // 客户端据此回登录页用新密码重登（协议 §3.3）。
+                    _tokenIssuer.RevokeUser(userId);
+                    Console.WriteLine($"[peerline] 账号 {userId} 已改密码，token 已撤销，本连接随后失效");
+                }
+
+                break;
+            }
+
             case FriendSearch search:
             {
                 // 守卫已保证 UserId 非空；这里用局部变量而不是 `!`，避免将来守卫改动后

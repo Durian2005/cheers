@@ -92,6 +92,29 @@ public sealed class TokenIssuerTests
     }
 
     [Fact]
+    public void 按用户撤销_只影响该用户()
+    {
+        var issuer = new TokenIssuer();
+        var first = issuer.Issue("u1");
+        var second = issuer.Issue("u2");
+
+        var revoked = issuer.RevokeUser("u1");
+
+        Assert.Equal(first, revoked);
+        Assert.False(issuer.Validate(first));
+        // 另一个账号的凭据不该被连带清掉：改密码只关乎自己。
+        Assert.True(issuer.Validate(second));
+        Assert.Equal(1, issuer.Count);
+    }
+
+    [Fact]
+    public void 按用户撤销_没有有效token时返回null()
+    {
+        var issuer = new TokenIssuer();
+        Assert.Null(issuer.RevokeUser("u1"));
+    }
+
+    [Fact]
     public void 超出容量_淘汰最早签发()
     {
         var issuer = new TokenIssuer(TimeSpan.FromHours(1), 3);

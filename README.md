@@ -132,10 +132,13 @@ peerline/
 
 > 现在能跑的：注册 → 登录 → 搜人 → 加好友 → 对方同意 → 双方列表同步 → **互发消息**
 > （对方离线时排队，上线自动送达）→ 传文件 / 图片 → 改设置与主题 → 发闪照 →
+> **改密码**（验旧密码；改完服务端作废 token，各端需重新登录）、
+> **删除聊天记录**（单条 / 整个会话 / 全部清空，仅删本机副本）→
 > 关掉客户端再开，历史与设置都还在。
 > 自动化测试：`cargo test -p peerline-protocol`、`cargo test -p peerline-client`、`dotnet test server.Tests`；
 > 界面级验收：`node scripts/e2e-m2-friends.mjs`（好友域）、`node scripts/e2e-m3-chat.mjs`（消息域）、
-> `node scripts/e2e-m4-files.mjs`（文件 / 图片 / 闪照 / 正在输入，脚本自己起服务端）。
+> `node scripts/e2e-m4-files.mjs`（文件 / 图片 / 闪照 / 正在输入）、
+> `node scripts/e2e-m6-account.mjs`（删除聊天记录 + 改密码，21 条断言，需服务端在跑）。
 > 前置工具：除 MongoDB Server 外还要装 **mongosh**（官方 zip 解压即可，Server 安装包不含它）。
 
 预期步骤（不会变）：

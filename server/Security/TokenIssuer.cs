@@ -147,6 +147,29 @@ internal sealed class TokenIssuer
         }
     }
 
+    /// <summary>
+    /// 撤销某账号当前有效的 token，返回被撤销的那个（没有则 <c>null</c>）。
+    /// </summary>
+    /// <remarks>
+    /// 改密码后必须调用：不撤销的话，泄露出去的旧凭据还能一直用到过期（默认 24 小时），
+    /// 用户改了密码却什么都没挡住。单用户单 token 让这件事只需删一处映射。
+    /// </remarks>
+    public string? RevokeUser(string userId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+
+        lock (_gate)
+        {
+            if (!_current.TryRemove(userId, out var token))
+            {
+                return null;
+            }
+
+            _entries.TryRemove(token, out _);
+            return token;
+        }
+    }
+
     private bool TryGetEntry(string token, out TokenEntry entry)
     {
         if (!_entries.TryGetValue(token, out entry))

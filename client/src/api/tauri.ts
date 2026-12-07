@@ -153,10 +153,70 @@ export async function authLogout(): Promise<void> {
   await invoke('auth_logout')
 }
 
+/** 删除类命令的返回。字段与 Rust 侧 `DeleteReply` 一一对应。 */
+export interface DeleteReply {
+  ok: boolean
+  code?: string
+  message?: string
+  /** 受影响的会话（对方 userId）；只有删单条会带回它。 */
+  convId?: string
+  /** 删除条数。 */
+  deleted: number
+}
+
+/** 删除一条消息（仅本机副本，对方设备不受影响）。 */
+export async function deleteMessage(msgId: string): Promise<DeleteReply> {
+  if (!inTauri()) {
+    return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行', deleted: 0 }
+  }
+  return invoke<DeleteReply>('delete_message', { msgId })
+}
+
+/** 删除整个会话（仅本机副本）：消息与本机会话摘要一起清掉。 */
+export async function deleteConversation(friendId: string): Promise<DeleteReply> {
+  if (!inTauri()) {
+    return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行', deleted: 0 }
+  }
+  return invoke<DeleteReply>('delete_conversation', { friendId })
+}
+
+/** 清空本机全部聊天记录（好友、账号、设置与磁盘文件都不动）。 */
+export async function clearAllMessages(): Promise<DeleteReply> {
+  if (!inTauri()) {
+    return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行', deleted: 0 }
+  }
+  return invoke<DeleteReply>('clear_all_messages')
+}
+
 /** 登录页预填用的用户名（FR-A5 记住用户名）。没有记录时为 null。 */
 export async function authLastUsername(): Promise<string | null> {
   if (!inTauri()) return null
   return invoke<string | null>('auth_last_username')
+}
+
+/** 改密码命令的返回。字段与 Rust 侧 `ChangePasswordOutcome` 一一对应。 */
+export interface ChangePasswordOutcome {
+  ok: boolean
+  /**
+   * 失败原因码：本地校验（`invalid_password` / `same_password`）、
+   * 服务端协议码（`1001` 旧密码错 / `1007` 格式非法 / `1003` 登录失效）。
+   */
+  code?: string
+  message?: string
+}
+
+/**
+ * 修改密码。成功后服务端会作废该账号的 token，Rust 侧已顺手收掉本地会话，
+ * 因此调用方应把界面切回登录页（`auth` store 会把 phase 置 guest）。
+ */
+export async function authChangePassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<ChangePasswordOutcome> {
+  if (!inTauri()) {
+    return { ok: false, code: 'not_in_tauri', message: '当前不在桌面外壳内运行，无法修改密码' }
+  }
+  return invoke<ChangePasswordOutcome>('auth_change_password', { oldPassword, newPassword })
 }
 
 // ---------------------------------------------------------------------------

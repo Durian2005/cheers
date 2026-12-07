@@ -242,7 +242,7 @@ pub struct FriendListReply {
 ///
 /// 必须在锁内 `clone` 然后立刻放锁：`request()` 要 `.await`，
 /// 而 `std::Mutex` 的 guard 不能跨 await——拿着句柄在锁外等应答，锁早就还了。
-fn session_handle(state: &AppState) -> Result<CtrlSession, String> {
+pub(crate) fn session_handle(state: &AppState) -> Result<CtrlSession, String> {
     let slot = state.session.lock().expect("会话槽位锁中毒");
     slot.as_ref()
         .cloned()
@@ -253,7 +253,7 @@ fn session_handle(state: &AppState) -> Result<CtrlSession, String> {
 ///
 /// 超时的文案不写「网络慢」：超时发生时服务端侧已经把连接断开重建，
 /// 用户重试一次就会走新连接，说「请重试」比说「网络慢」更接近真相。
-fn request_error_message(err: RequestError) -> String {
+pub(crate) fn request_error_message(err: RequestError) -> String {
     match err {
         RequestError::NoSession => "尚未登录，无法执行好友操作".to_owned(),
         RequestError::Timeout => "请求超时，请重试".to_owned(),
@@ -769,6 +769,126 @@ pub struct HistoryReply {
 
     /// 按时间升序的消息。
     pub items: Vec<StoredMessage>,
+}
+
+/// 删除类命令的统一返回。
+///
+/// 不用 `Result<(), String>`：界面要区分"删掉了 N 条"和"本来就没有"，
+/// 而 `Err(String)` 又会被当成异常弹在控制台里。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteReply {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// 受影响的会话（对方 userId）；只有删单条会带回它，前端据此刷新那一个会话。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    /// 删除条数：单条恒为 1，会话级与清空是实际条数。
+    pub deleted: u64,
+}
+
+impl DeleteReply {
+    fn failure(code: &str, message: &str) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.to_owned()),
+            message: Some(message.to_owned()),
+            conv_id: None,
+            deleted: 0,
+        }
+    }
+}
+
+/// 删除一条消息（**仅本机副本**，对方设备上的记录不受影响）。
+#[tauri::command]
+pub async fn delete_message(state: State<'_, AppState>, msg_id: String) -> Result<DeleteReply, String> {
+    let Some(store) = state.local_store().await else {
+        return Ok(DeleteReply::failure(
+            "storage_unavailable",
+            "本地库不可用，暂时无法删除",
+        ));
+    };
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(DeleteReply::failure("not_logged_in", "尚未登录"));
+    };
+
+    match store.delete_message(&owner, msg_id.trim()).await {
+        Ok(Some(conv_id)) => Ok(DeleteReply {
+            ok: true,
+            code: None,
+            message: None,
+            conv_id: Some(conv_id),
+            deleted: 1,
+        }),
+        // 已经删过 / 从来不存在：对用户是同一件事，不必区分。
+        Ok(None) => Ok(DeleteReply::failure("not_found", "这条消息已经不在了")),
+        Err(err) => Ok(DeleteReply::failure(
+            "storage_error",
+            &format!("删除失败：{err}"),
+        )),
+    }
+}
+
+/// 删除整个会话（**仅本机副本**）：消息与会话摘要一起清掉。
+#[tauri::command]
+pub async fn delete_conversation(
+    state: State<'_, AppState>,
+    friend_id: String,
+) -> Result<DeleteReply, String> {
+    let Some(store) = state.local_store().await else {
+        return Ok(DeleteReply::failure(
+            "storage_unavailable",
+            "本地库不可用，暂时无法删除",
+        ));
+    };
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(DeleteReply::failure("not_logged_in", "尚未登录"));
+    };
+
+    match store.delete_conversation(&owner, friend_id.trim()).await {
+        Ok(deleted) => Ok(DeleteReply {
+            ok: true,
+            code: None,
+            message: None,
+            conv_id: Some(friend_id),
+            deleted,
+        }),
+        Err(err) => Ok(DeleteReply::failure(
+            "storage_error",
+            &format!("删除失败：{err}"),
+        )),
+    }
+}
+
+/// 清空本机全部聊天记录（消息 + 会话摘要）。好友、账号、设置与磁盘文件都不动。
+#[tauri::command]
+pub async fn clear_all_messages(state: State<'_, AppState>) -> Result<DeleteReply, String> {
+    let Some(store) = state.local_store().await else {
+        return Ok(DeleteReply::failure(
+            "storage_unavailable",
+            "本地库不可用，暂时无法清空",
+        ));
+    };
+    let Some(owner) = state.hub.owner_id().await else {
+        return Ok(DeleteReply::failure("not_logged_in", "尚未登录"));
+    };
+
+    match store.clear_all_messages(&owner).await {
+        Ok(deleted) => Ok(DeleteReply {
+            ok: true,
+            code: None,
+            message: None,
+            conv_id: None,
+            deleted,
+        }),
+        Err(err) => Ok(DeleteReply::failure(
+            "storage_error",
+            &format!("清空失败：{err}"),
+        )),
+    }
 }
 
 /// 会话列表（T3.6）。

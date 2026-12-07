@@ -1,9 +1,11 @@
 <script setup lang="ts">
 /**
- * 设置页（T4.6）：个人资料 / 外观 / 消息 / 关于。
+ * 设置页（T4.6）：个人资料 / 账号安全 / 外观 / 消息 / 关于。
  *
- * 四个分组的边界：
+ * 五个分组的边界：
  * - **个人资料**走服务端（`PROFILE_UPDATE` 70/71），影响好友看到的样子；
+ * - **账号安全**改密码走服务端（`CHANGE_PASSWORD` 74/75）：成功后服务端作废 token，
+ *   界面回登录页——这不是"保存失败"，而是本来就该重新登录；
  * - **外观与消息**只存本地 `settings` 集合（决策 D10），只影响这台机器；
  * - **关于**是只读信息，其中证书指纹来自 Rust（`identity_fingerprint`），前端不自己算。
  *
@@ -19,6 +21,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { appVersion, identityFingerprint, profileUpdate } from '../api/tauri'
 import { playNotify } from '../audio'
 import { useAuthStore } from '../stores/auth'
+import { useChatStore } from '../stores/chat'
 import { BASE_FONT_SIZE, useSettingsStore } from '../stores/settings'
 import AvatarBadge from '../components/AvatarBadge.vue'
 
@@ -26,13 +29,15 @@ const emit = defineEmits<{ back: [] }>()
 
 const auth = useAuthStore()
 const settings = useSettingsStore()
+const chat = useChatStore()
 
-type TabKey = 'profile' | 'appearance' | 'message' | 'about'
+type TabKey = 'profile' | 'security' | 'appearance' | 'message' | 'about'
 
 const tab = ref<TabKey>('profile')
 
 const groups: { key: TabKey; label: string; hint: string }[] = [
   { key: 'profile', label: '个人资料', hint: '昵称、签名与头像，好友能看到' },
+  { key: 'security', label: '账号安全', hint: '修改登录密码' },
   { key: 'appearance', label: '外观', hint: '主题、字号与聊天背景' },
   { key: 'message', label: '消息', hint: '提示音与发送键' },
   { key: 'about', label: '关于', hint: '版本、架构与本机证书' },
@@ -140,6 +145,76 @@ watch(
 )
 
 // ---------------------------------------------------------------------------
+// 账号安全：改密码（74/75）
+// ---------------------------------------------------------------------------
+
+const oldPassword = ref('')
+const newPassword = ref('')
+const confirmPassword = ref('')
+const changingPassword = ref(false)
+const passwordError = ref<string | null>(null)
+
+const newPasswordTooShort = computed(
+  () => newPassword.value.length > 0 && newPassword.value.length < 8,
+)
+
+const confirmMismatch = computed(
+  () => confirmPassword.value.length > 0 && confirmPassword.value !== newPassword.value,
+)
+
+/** 三个字段都合规才放开按钮：让用户先看到红字提示，而不是点了才被拒。 */
+const canChangePassword = computed(
+  () =>
+    !changingPassword.value &&
+    oldPassword.value.length > 0 &&
+    newPassword.value.length >= 8 &&
+    confirmPassword.value === newPassword.value &&
+    newPassword.value !== oldPassword.value,
+)
+
+/** 原因码 → 文案。本地校验码与服务端协议码共用这一张表，界面只有一处改文案。 */
+function passwordErrorMessage(code?: string, fallback?: string): string {
+  switch (code) {
+    case 'invalid_password':
+      return '新密码至少 8 位'
+    case 'same_password':
+      return '新密码不能与旧密码相同'
+    case '1001':
+      return '当前密码不正确'
+    case '1007':
+      return fallback ?? '密码格式不合法'
+    case '1003':
+      return '登录已失效，请重新登录'
+    case 'network':
+    case 'timeout':
+    case 'connection_lost':
+      return '连接不可用，请确认服务端在运行后重试'
+    default:
+      return fallback ?? '修改失败，请稍后再试'
+  }
+}
+
+async function submitPassword(): Promise<void> {
+  if (!canChangePassword.value) return
+
+  changingPassword.value = true
+  passwordError.value = null
+
+  try {
+    const outcome = await auth.changePassword(oldPassword.value, newPassword.value)
+    if (outcome.ok) {
+      // auth.phase 已切成 guest：App.vue 会把整块界面换成登录页，这里不必再 emit('back')。
+      return
+    }
+    passwordError.value = passwordErrorMessage(outcome.code, outcome.message)
+  } catch (err) {
+    passwordError.value = String(err)
+  } finally {
+    changingPassword.value = false
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 外观 / 消息（本地设置）
 // ---------------------------------------------------------------------------
 
@@ -194,6 +269,56 @@ async function applySendKey(sendKey: 'Enter' | 'Ctrl+Enter'): Promise<void> {
   settingsError.value = ''
   const result = await settings.update({ sendKey })
   if (!result.ok) settingsError.value = result.message ?? '设置保存失败'
+}
+
+// ---------------------------------------------------------------------------
+// 清空全部聊天记录（本机）
+// ---------------------------------------------------------------------------
+
+const clearingAll = ref(false)
+/** 第一次点击只是"进入待确认"，5 秒内再点一次才真的清空。 */
+const clearArmed = ref(false)
+const clearDone = ref(false)
+const clearError = ref<string | null>(null)
+let disarmTimer: number | undefined
+
+function onClearAll(): void {
+  if (clearingAll.value) return
+
+  if (!clearArmed.value) {
+    clearArmed.value = true
+    clearError.value = null
+    window.clearTimeout(disarmTimer)
+    // 5 秒内没再点就撤销，避免"以为点了一次是取消"，回头发现按钮还举着。
+    disarmTimer = window.setTimeout(() => {
+      clearArmed.value = false
+    }, 5000)
+    return
+  }
+
+  window.clearTimeout(disarmTimer)
+  void runClearAll()
+}
+
+async function runClearAll(): Promise<void> {
+  clearingAll.value = true
+  clearError.value = null
+  try {
+    const reply = await chat.clearAllMessages()
+    if (reply.ok) {
+      clearArmed.value = false
+      clearDone.value = true
+      window.setTimeout(() => {
+        clearDone.value = false
+      }, 1800)
+    } else {
+      clearError.value = reply.message ?? '清空失败'
+    }
+  } catch (err) {
+    clearError.value = String(err)
+  } finally {
+    clearingAll.value = false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +478,64 @@ onMounted(async () => {
           </div>
         </template>
 
+        <!-- ---------- 账号安全 ---------- -->
+        <template v-else-if="tab === 'security'">
+          <div class="block">
+            <label class="label" for="pw-old">当前密码</label>
+            <input
+              id="pw-old"
+              v-model="oldPassword"
+              class="field"
+              type="password"
+              autocomplete="current-password"
+            />
+          </div>
+
+          <div class="block">
+            <label class="label" for="pw-new">新密码</label>
+            <input
+              id="pw-new"
+              v-model="newPassword"
+              class="field"
+              type="password"
+              autocomplete="new-password"
+            />
+            <p class="hint" :class="{ bad: newPasswordTooShort }">
+              <template v-if="newPasswordTooShort">新密码至少 8 位</template>
+              <template v-else>至少 8 位</template>
+            </p>
+          </div>
+
+          <div class="block">
+            <label class="label" for="pw-confirm">确认新密码</label>
+            <input
+              id="pw-confirm"
+              v-model="confirmPassword"
+              class="field"
+              type="password"
+              autocomplete="new-password"
+            />
+            <p v-if="confirmMismatch" class="hint bad">两次输入不一致</p>
+          </div>
+
+          <div class="actions">
+            <button
+              class="btn primary"
+              type="button"
+              :disabled="!canChangePassword"
+              @click="submitPassword"
+            >
+              {{ changingPassword ? '修改中…' : '修改密码' }}
+            </button>
+            <span v-if="passwordError" class="error">{{ passwordError }}</span>
+          </div>
+
+          <p class="hint">
+            改完会用新密码重新登录：服务端会立即作废当前登录凭据，
+            这样即使旧密码已经泄露，对方手上那次登录也会被踢掉。
+          </p>
+        </template>
+
         <!-- ---------- 外观 ---------- -->
         <template v-else-if="tab === 'appearance'">
           <div class="block">
@@ -470,6 +653,26 @@ onMounted(async () => {
               </button>
             </div>
             <p class="hint">中文输入法组词时按 Enter 始终是选词，不会被当成发送。</p>
+          </div>
+
+          <div class="block">
+            <p class="label">聊天记录</p>
+            <p class="hint">
+              清空本机全部消息与会话列表。好友、账号、设置，以及已经存到磁盘上的文件都不动。
+            </p>
+            <div class="actions">
+              <button
+                class="btn"
+                :class="{ danger: clearArmed }"
+                type="button"
+                :disabled="clearingAll"
+                @click="onClearAll"
+              >
+                {{ clearingAll ? '清空中…' : clearArmed ? '确认清空全部' : '清空全部聊天记录' }}
+              </button>
+              <span v-if="clearDone" class="flash">已清空</span>
+              <span v-if="clearError" class="error">{{ clearError }}</span>
+            </div>
           </div>
 
           <p v-if="settingsError" class="error block-error">{{ settingsError }}</p>
@@ -947,6 +1150,16 @@ onMounted(async () => {
 
 .btn:hover:not(:disabled) {
   background: var(--panel-hover);
+}
+
+.btn.danger {
+  border-color: transparent;
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: var(--danger-active);
 }
 
 .btn.primary {
