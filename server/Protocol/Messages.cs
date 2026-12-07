@@ -459,6 +459,53 @@ public sealed record Pong : IMessage
     public MessageType Type => MessageType.Pong;
 }
 
+/// <summary>申请账号编号（type 72），无负载。</summary>
+/// <remarks>
+/// 注册前必须先取号：stage1 的盐由用户名确定性派生（data-model §5），
+/// 客户端在注册那一刻还没有编号，算不出 stage1。取号不等于注册成功——号码可能作废（跳号），
+/// 只保证唯一、不保证连续。
+/// </remarks>
+public sealed record AllocAccount : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.AllocAccount;
+}
+
+/// <summary>账号编号分配结果（type 73）：形如 <c>U-2026-0001</c>。</summary>
+public sealed record AllocAccountOk(
+    [property: JsonPropertyName("username")] string Username) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.AllocAccountOk;
+}
+
+/// <summary>修改密码（type 74）：客户端传新旧两段 stage1，服务端验旧、落新。</summary>
+/// <remarks>
+/// 两段都由客户端派生，盐取自账号编号（<c>SHA-256("peerline:" + username)</c>）：
+/// 编号不变则盐不变，所以改密码不需要先重登、也不需要服务端下发盐。
+/// </remarks>
+public sealed record ChangePassword(
+    [property: JsonPropertyName("oldStage1")] string OldStage1,
+    [property: JsonPropertyName("newStage1")] string NewStage1) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.ChangePassword;
+}
+
+/// <summary>修改密码结果（type 75）。成功后该用户的 token 已作废，需用新密码重登。</summary>
+public sealed record ChangePasswordResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("code")] ushort? Code = null,
+    [property: JsonPropertyName("message")] string? Message = null) : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.ChangePasswordResult;
+}
+
 // ---------------------------------------------------------------------------
 // P2P 通道（客户端 ↔ 客户端，type 20–49）
 // ---------------------------------------------------------------------------

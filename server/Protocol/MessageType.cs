@@ -107,6 +107,18 @@ public enum MessageType : byte
     /// <summary>71 · 资料更新结果（S→C）。</summary>
     ProfileUpdated = 71,
 
+    /// <summary>72 · 申请账号编号（C→S）。注册前必须取号，见协议 §3.3。</summary>
+    AllocAccount = 72,
+
+    /// <summary>73 · 账号编号分配结果（S→C）。</summary>
+    AllocAccountOk = 73,
+
+    /// <summary>74 · 修改密码（C→S）。要求已登录，不在守卫白名单里。</summary>
+    ChangePassword = 74,
+
+    /// <summary>75 · 修改密码结果（S→C）。成功后该用户的 token 已作废。</summary>
+    ChangePasswordResult = 75,
+
     /// <summary>20 · 建连后声明身份（P2P）。</summary>
     Hello = 20,
 

@@ -363,6 +363,46 @@ pub struct ProfileUpdated {
     pub user: Option<ProfileUser>,
 }
 
+/// 账号编号分配结果（type 73）。
+///
+/// 注册必须**先取号**：stage1 的盐是 `SHA-256("peerline:" + username)` 的确定性派生
+/// （data-model §5），客户端在注册那一刻还没有编号，算不出 stage1。
+/// 所以 `ALLOC_ACCOUNT(72)` 拿号 → 本地派生 → 再发 `REGISTER(4)`。
+/// 取号不等于注册成功：昵称校验失败或用户关窗，该号作废（跳号），编号只保证唯一不保证连续。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllocAccountOk {
+    /// 形如 `U-2026-0001`，大写；登录时用它当 `username`。
+    pub username: String,
+}
+
+/// 修改密码请求（type 74）。
+///
+/// 两段 stage1 都由客户端派生：盐取自账号编号 `SHA-256("peerline:" + username)`，
+/// 编号在改密码前后不变，所以既不需要服务端下发盐，也不需要先重登一次才能改。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePassword {
+    /// 当前密码派生的 stage1，服务端用它验证"确实是本人在改"。
+    pub old_stage1: String,
+    /// 新密码派生的 stage1，服务端会再套一层第二段哈希后落库。
+    pub new_stage1: String,
+}
+
+/// 修改密码结果（type 75）。失败时 `code` / `message` 才有值。
+///
+/// 成功之后该用户的 token 已被服务端撤销，客户端应回登录页用新密码重登——
+/// 否则下一条业务帧会被 `1003` 拒绝，看起来像"改完就断了"。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<u16>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // P2P 通道负载（客户端 ↔ 客户端）
 // ---------------------------------------------------------------------------
@@ -568,6 +608,12 @@ msg_set!(
         // 资料更新属于账号域，另开一段（协议 §3.3、§6）。
         (70, "更新个人资料", ProfileUpdate, ProfileUpdate),
         (71, "资料更新结果", ProfileUpdated, ProfileUpdated),
+        // 72/73 与 70/71 同段：都是账号域、都在未认证/已认证的控制通道上出现。
+        (72, "申请账号编号", AllocAccount, Empty),
+        (73, "账号编号分配结果", AllocAccountOk, AllocAccountOk),
+        // 74/75 同属账号域，但要求已登录（不在守卫白名单里）。
+        (74, "修改密码", ChangePassword, ChangePassword),
+        (75, "修改密码结果", ChangePasswordResult, ChangePasswordResult),
     ]
 );
 
@@ -789,6 +835,21 @@ mod tests {
                 message: Some("昵称长度非法".into()),
                 user: None,
             }),
+            // 取号两帧：请求是空体，应答只有编号。
+            ControlMsg::AllocAccount(Empty {}),
+            ControlMsg::AllocAccountOk(AllocAccountOk {
+                username: "U-2026-0001".into(),
+            }),
+            // 改密码两帧：请求带新旧两段 stage1，应答是纯结果。
+            ControlMsg::ChangePassword(ChangePassword {
+                old_stage1: "pbkdf2$100000$b2xkLXNhbHQtMDAwMDAwMQ==$b2xkLWhhc2gtMDAwMDAwMDAwMDAwMDAwMDAwMDAwMQ==".into(),
+                new_stage1: "pbkdf2$100000$bmV3LXNhbHQtMDAwMDAwMQ==$bmV3LWhhc2gtMDAwMDAwMDAwMDAwMDAwMDAwMDAwMQ==".into(),
+            }),
+            ControlMsg::ChangePasswordResult(ChangePasswordResult {
+                ok: false,
+                code: Some(1001),
+                message: Some("旧密码不正确".into()),
+            }),
         ]
     }
 
@@ -849,9 +910,9 @@ mod tests {
     #[test]
     fn control_roundtrip_all_types() {
         let samples = control_samples();
-        // 数量断言：§3 基础段 19 + §3.2 反查 2 + §3.1 好友域扩展 7 + §3.3 账号扩展 2 = 30 种，
+        // 数量断言：§3 基础段 19 + §3.2 反查 2 + §3.1 好友域扩展 7 + §3.3 账号扩展 6 = 34 种，
         // 少了或多了一个都会暴露。
-        assert_eq!(ControlMsg::ALL_TYPES.len(), 30);
+        assert_eq!(ControlMsg::ALL_TYPES.len(), 34);
 
         // 同一个 type 允许多份样本（成功/失败、带字段/缺省），所以按 ty 去重后
         // 再与宏生成的类型清单逐个对齐——比"样本条数 == 类型条数"更准确。

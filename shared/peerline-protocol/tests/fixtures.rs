@@ -45,7 +45,7 @@ fn strip_nulls(value: &Value) -> Value {
 ///
 /// 控制通道的编号**不连续**：1–19 是基础段，20–49 属于 P2P，50–59 是 P2P 身份反查，
 /// 60–69 是好友域扩展，70–79 是账号扩展（见 `docs/protocol.md` §3.2 / §3.3 与 §6 的编号分段落约定）。
-/// 所以这里必须按段落判断 —— 写成 `ty <= 19` 会把 50/51 与 60–71 误送进 P2P 解码器直接失败。
+/// 所以这里必须按段落判断 —— 写成 `ty <= 19` 会把 50/51 与 60–73 误送进 P2P 解码器直接失败。
 /// C# 侧的 `ContractTests` 用同样的段落划分，两处注释互相指认。
 fn is_control(ty: u8) -> bool {
     ty <= 19 || (50..=59).contains(&ty) || (60..=69).contains(&ty) || (70..=79).contains(&ty)
@@ -118,8 +118,8 @@ fn check(dir_name: &str, expected_types: &[u8]) {
 fn control_fixtures_roundtrip() {
     assert_eq!(
         ControlMsg::ALL_TYPES.len(),
-        30,
-        "协议 §3 应有 30 种控制消息（19 基础段 + 2 身份反查 + 7 好友域扩展段 + 2 账号扩展段）"
+        34,
+        "协议 §3 应有 34 种控制消息（19 基础段 + 2 身份反查 + 7 好友域扩展段 + 6 账号扩展段）"
     );
     check("control", ControlMsg::ALL_TYPES);
 }

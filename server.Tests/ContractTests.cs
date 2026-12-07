@@ -18,12 +18,12 @@ public sealed class ContractTests
     /// 控制通道样本：基础段 1–19 + 反查 50–59 + 好友域 60–69 + 账号扩展 70–79（同一目录、同一连接）。
     /// </summary>
     /// <remarks>
-    /// <c>expectedCount</c> 数的是**去重后的 type 数**（30），不是文件数（31）：
+    /// <c>expectedCount</c> 数的是**去重后的 type 数**（34），不是文件数（36）：
     /// 71 有成功与失败两份样本，覆盖 <c>user</c> 有值与缺省两种形态。
     /// </remarks>
     [Fact]
     public void ControlFixturesRoundTrip() =>
-        CheckFixtures("control", new[] { (1, 19), (50, 59), (60, 69), (70, 79) }, expectedCount: 30);
+        CheckFixtures("control", new[] { (1, 19), (50, 59), (60, 69), (70, 79) }, expectedCount: 34);
 
     [Fact]
     public void P2pFixturesRoundTrip() => CheckFixtures("p2p", new[] { (20, 49) }, expectedCount: 11);

@@ -63,7 +63,7 @@ loop:
 | 1 | C→S | `LOGIN` | `{username, passwordHash}` |
 | 2 | S→C | `LOGIN_OK` | `{userId, token, nickname, avatar, signature}` |
 | 3 | S→C | `LOGIN_ERR` | `{code, message}` |
-| 4 | C→S | `REGISTER` | `{username, passwordHash, nickname}` |
+| 4 | C→S | `REGISTER` | `{username, passwordHash, nickname}`；`username` 必须是 `73` 刚分配到的编号 |
 | 5 | S→C | `REGISTER_RESULT` | `{ok, code, message}` |
 | 6 | C→S | `ENDPOINT` | `{listenPort, lanIp, certFingerprint}` |
 | 7 | C→S | `FRIEND_LIST_REQ` | `{}` |
@@ -123,9 +123,9 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 
 `FRIEND_PENDING.items[].ts` 是 `createdAt` 的 Unix 秒。
 
-### 3.3 账号扩展段（type 70–79，资料更新）
+### 3.3 账号扩展段（type 70–79，编号分配与资料更新）
 
-1–19 的账号域已占满，资料编辑（FR-A4 / FR-S1）需要新帧，因此新开 **70–79** 段。
+1–19 的账号域已占满，编号分配与资料编辑（FR-A4 / FR-S1）需要新帧，因此新开 **70–79** 段。
 "资料变更推给好友"那一帧放在好友域（`66 FRIEND_PROFILE`），因为它沿用好友可见性规则，
 与 `PRESENCE` 同一条路径。
 
@@ -133,8 +133,42 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 |---|---|---|---|---|
 | 70 | C→S | `PROFILE_UPDATE` | `{nickname?, signature?, avatar?}` | 改昵称 / 签名 / 内置头像 |
 | 71 | S→C | `PROFILE_UPDATED` | `{ok, code?, message?, user?}` | 告知结果，并回传落库后的完整资料 |
+| 72 | C→S | `ALLOC_ACCOUNT` | `{}` | 注册前必须先拿到编号，见下 |
+| 73 | S→C | `ALLOC_ACCOUNT_OK` | `{username}` | 分配到的账号编号，形如 `U-2026-0001` |
+| 74 | C→S | `CHANGE_PASSWORD` | `{oldStage1, newStage1}` | 已登录用户改密码，先验旧密码 |
+| 75 | S→C | `CHANGE_PASSWORD_RESULT` | `{ok, code?, message?}` | 告知结果；成功后该用户的 token 作废 |
+
+**为什么注册要两步（72 → 73 → 4）**：账号编号由服务端分配，而 stage1 的盐是
+`SHA-256("peerline:" + username)` 的确定性派生（§7.1、data-model §5）。客户端在按下
+"创建账号"的那一刻手里还没有编号，就算不出 stage1，因此必须先取号、再派生、再提交。
+反过来把盐改成随机或依赖昵称都不行：随机盐要求服务端下发盐（等于再加一帧且改存储模型），
+昵称可改且允许重名（用户明确要求昵称可重复），一旦改了昵称就再也登不进去。
 
 约定：
+
+- `72` 与 `LOGIN`/`REGISTER`/`PING` 同属"未认证连接允许出现的帧"（§3 守卫白名单），
+  否则新客户端连号都取不到。
+- 服务端用 `counters` 集合的 `$inc` 原子分配，格式 `U-<四位年>-<四位序号>`（超过 9999 自然变五位），
+  序号**按年重置**。并发取号不会撞号，这正是不能用"查 count 再 +1"的原因。
+- **取号不等于注册成功**：分配后昵称/密码校验失败、或用户直接关窗，该号作废（跳号）。
+  编号不要求连续，只要求唯一；为此把"分配"与"落库"拆开，比让注册帧先占位再回滚干净。
+- `REGISTER` 只接受 `U-\d{4}-\d{4,}` 形态的 `username`，自选用户名一律 `1007`——
+  编号的唯一性与"按编号加好友"的语义都依赖这条。
+- `ALLOC_ACCOUNT` 无应答超时重试：客户端失败即整体失败，重试会白拿一个号。
+
+**改密码（74 → 75）**：
+
+- **必须已登录**，不在守卫白名单（§3 的 `PING`/`LOGIN`/`REGISTER`/`ALLOC_ACCOUNT` 之外都要 token）。
+  服务端用连接绑定的 `userId` 定位账号，payload 里没有任何身份字段可供伪造。
+- 两段 stage1 都由客户端派生，盐仍是 `SHA-256("peerline:" + username)`：编号不变、盐不变，
+  所以改密码不影响任何派生参数，也不需要重发 `LOGIN`（那是新会话的事）。
+- 旧密码用 `PasswordHasher.Verify` 比对，不匹配回 `1001`——与登录失败同码，
+  避免让"已登录状态下的猜测"变成一次账号存在性探测。
+- `oldStage1` / `newStage1` 任一不是合法的 `pbkdf2$…` 串回 `1007`，不去碰库。
+- `newStage1 == oldStage1`（即新旧密码相同）回 `1007`：放行等于让用户以为改了。
+- 成功顺序：**先更新 `passwordHash` → 再撤销该用户全部 token → 回 `75`**。
+  撤销之后本连接再发业务帧会被 `1003` 拒绝，所以客户端收到 `ok` 就应回登录页用新密码重登。
+  这正是"密码泄露后改密码能踢掉对方已登录会话"的实现点，不能省。
 
 - **只发改动字段**，缺省表示"这一项不动"；三项全缺省是客户端 bug，回 `1007`，不当作 no-op。
 - 校验：昵称 1–24 字符、签名 ≤ 60 字符、`avatar` 取 `a1`…`a12`（自定义头像上传本期未实现）。
@@ -258,13 +292,13 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 
 | code | 含义 | 出现场景 |
 |---|---|---|
-| `1001` | 用户名或密码错误 | `LOGIN_ERR` |
-| `1002` | 用户名已存在 | `REGISTER_RESULT` |
+| `1001` | 账号编号或密码错误 | `LOGIN_ERR` / `CHANGE_PASSWORD_RESULT`（旧密码不对时用它，与登录失败同码） |
+| `1002` | 编号已被占用 | `REGISTER_RESULT`；编号由服务端原子分配，正常路径不会出现，留作并发/脏数据兜底 |
 | `1003` | token 无效或过期 | 任意 C→S 帧 |
 | `1004` | 用户不存在 | `FRIEND_ADD`（`PEER_QUERY` 不占这个码，见下） |
 | `1005` | 已经是好友 / 已有待处理申请 | `FRIEND_ADD` |
 | `1006` | 对方不在线，无法直连 | `PEER_ENDPOINT` 返回 `online=false` 后由客户端**本地**映射为提示文案，不占用线上字段 |
-| `1007` | 输入格式非法 | `REGISTER_RESULT`（username / nickname / passwordHash 任一不符合格式约束）；`FRIEND_ADD_RESULT`（加自己为好友、验证消息超 100 字符）；`PROFILE_UPDATED`（昵称/签名/头像非法，或三项全缺省） |
+| `1007` | 输入格式非法 | `REGISTER_RESULT`（username 不是 `U-\d{4}-\d{4,}` 形态 / nickname 超长 / passwordHash 格式错）；`FRIEND_ADD_RESULT`（加自己为好友、验证消息超 100 字符）；`PROFILE_UPDATED`（昵称/签名/头像非法，或三项全缺省） |
 | `2001` | 文件校验失败 | `FILE_ERROR{reason:"sha256_mismatch"}` 的语义编号；**帧里只有 `reason`，不出现这个码** |
 | `2002` | 磁盘空间不足 | `FILE_ERROR{reason:"disk_full"}` 的语义编号；同上 |
 
@@ -278,7 +312,8 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 - 新增消息类型：分配未占用的 `type`，旧端按"未知类型丢弃"处理。
 - **编号分段**（新增消息时先看这里）：`1–19` 基础控制段（已满）、`20–49` P2P、
   `50–59` 控制通道反查（`50` `PEER_IDENTIFY_REQ` / `51` `PEER_IDENTIFY`，见 §3.2）、
-  `60–69` 好友域扩展（`60–66` 已占用）、`70–79` 账号扩展段（`70` `PROFILE_UPDATE` / `71` `PROFILE_UPDATED`，见 §3.3）、
+  `60–69` 好友域扩展（`60–66` 已占用）、`70–79` 账号扩展段（`70` `PROFILE_UPDATE` / `71` `PROFILE_UPDATED` /
+  `72` `ALLOC_ACCOUNT` / `73` `ALLOC_ACCOUNT_OK`，见 §3.3）、
   `80+` 未分配。
   新消息只能落在本段边界内，不得跨段插空号复用。
 - 破坏性变更（字段语义变化、删除字段）：`ver` 递增，握手时校验，不匹配直接断开并提示升级。

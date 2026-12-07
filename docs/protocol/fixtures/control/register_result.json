@@ -3,6 +3,6 @@
   "body": {
     "ok": false,
     "code": 1002,
-    "message": "用户名已存在"
+    "message": "编号已被占用"
   }
 }

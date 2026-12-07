@@ -1,7 +1,7 @@
 {
   "type": 4,
   "body": {
-    "username": "bob",
+    "username": "U-2026-0001",
     "passwordHash": "pbkdf2$120000$c2FsdA==$aGFzaA==",
     "nickname": "Bob"
   }

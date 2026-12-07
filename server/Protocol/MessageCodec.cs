@@ -71,6 +71,10 @@ public static class MessageCodec
         // 70–79：账号扩展段（协议 §3.3）。同样跑在控制通道上，不是 P2P 消息。
         MessageType.ProfileUpdate => Read<ProfileUpdate>(body),
         MessageType.ProfileUpdated => Read<ProfileUpdated>(body),
+        MessageType.AllocAccount => Read<AllocAccount>(body),
+        MessageType.AllocAccountOk => Read<AllocAccountOk>(body),
+        MessageType.ChangePassword => Read<ChangePassword>(body),
+        MessageType.ChangePasswordResult => Read<ChangePasswordResult>(body),
 
         MessageType.Hello => Read<Hello>(body),
         MessageType.Text => Read<Text>(body),

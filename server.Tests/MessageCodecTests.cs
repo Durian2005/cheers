@@ -49,7 +49,7 @@ public sealed class MessageCodecTests
         Assert.Equal(19, all.Count(t => (byte)t is >= 1 and <= 19));
         Assert.Equal(2, all.Count(t => (byte)t is >= 50 and <= 59));
         Assert.Equal(7, all.Count(t => (byte)t is >= 60 and <= 69));
-        Assert.Equal(2, all.Count(t => (byte)t is >= 70 and <= 79));
+        Assert.Equal(6, all.Count(t => (byte)t is >= 70 and <= 79));  // 70/71 资料 + 72/73 取号 + 74/75 改密码
         Assert.Equal(11, all.Count(t => (byte)t is >= 20 and <= 49 && t != MessageType.FileChunk));
     }
 
@@ -112,10 +112,10 @@ public sealed class MessageCodecTests
     /// <summary>每种消息各一个样本。新增类型时这里必须同步补，否则 switch 不完备、编译失败。</summary>
     private static IMessage Sample(MessageType type) => type switch
     {
-        MessageType.Login => new Login("alice", "pbkdf2$1$c2FsdA==$aGFzaA=="),
+        MessageType.Login => new Login(TestAccounts.Number("alice"), "pbkdf2$1$c2FsdA==$aGFzaA=="),
         MessageType.LoginOk => new LoginOk("u1", "token-1", "一号", "a1"),
         MessageType.LoginErr => new LoginErr(1001, "用户名或密码错误"),
-        MessageType.Register => new Register("bob", "hash", "三号"),
+        MessageType.Register => new Register(TestAccounts.Number("bob"), "hash", "三号"),
         MessageType.RegisterResult => new RegisterResult(false, 1002, "用户名已存在"),
         MessageType.Endpoint => new Endpoint(51234, new string('a', 64), "192.168.1.5"),
         MessageType.FriendListReq => new FriendListReq(),
@@ -146,6 +146,10 @@ public sealed class MessageCodecTests
 
         MessageType.ProfileUpdate => new ProfileUpdate("新昵称", "新签名", "a4"),
         MessageType.ProfileUpdated => new ProfileUpdated(true, null, null, new ProfileUser("新昵称", "a4", "新签名")),
+        MessageType.AllocAccount => new AllocAccount(),
+        MessageType.AllocAccountOk => new AllocAccountOk("U-2026-0001"),
+        MessageType.ChangePassword => new ChangePassword("pbkdf2$100000$c2FsdA==$aGFzaA==", "pbkdf2$100000$c2FsdA==$aGFzaA=="),
+        MessageType.ChangePasswordResult => new ChangePasswordResult(false, 1001, "旧密码不正确"),
 
         MessageType.Hello => new Hello("u1", "一号", 1_730_000_000_000, "a1", "sign"),
         MessageType.Text => new Text("m1", 1_730_000_000_000, "你好", true, 5),
