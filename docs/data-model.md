@@ -29,7 +29,7 @@
 | `username` | string | 是 | 唯一，`U-<四位年>-<四位以上序号>` | 账号编号，**由服务端分配**，是登录名 |
 | `passwordHash` | string | 是 | — | `pbkdf2$<iter>$<salt_b64>$<hash_b64>` |
 | `nickname` | string | 是 | 1–24 字符 | 显示名 |
-| `avatar` | string | 否 | — | 内置头像 id（`a1`…`a12`）或 `f:<fileId>` |
+| `avatar` | string | 否 | `a1`…`a12`，或 `data:image/{jpeg,png,webp};base64,…` 且 ≤ 48 KB | 内置头像 id，或自定义头像的内嵌图片（protocol §3.3） |
 | `signature` | string | 否 | ≤ 60 字符 | 个性签名 |
 | `createdAt` | Date | 是 | — | — |
 | `lastLoginAt` | Date | 否 | — | — |

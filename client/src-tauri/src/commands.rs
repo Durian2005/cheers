@@ -1517,10 +1517,55 @@ impl ProfileUpdateReply {
     }
 }
 
-/// 内置头像 id：`a1`…`a12`（PRD D7：本期不做自定义头像上传）。
+/// 内置头像 id：`a1`…`a12`。
 const AVATAR_IDS: [&str; 12] = [
     "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12",
 ];
+
+/// 自定义头像 data URI 的前缀白名单（protocol §3.3）。
+///
+/// **不含 `image/svg+xml`**：SVG 可以内嵌脚本，前端用 `<img src>` 渲染头像，
+/// 放行等于给自己开一条存储型 XSS。服务端也挡了这一种，两边口径一致。
+const AVATAR_DATA_PREFIXES: [&str; 3] = [
+    "data:image/jpeg;base64,",
+    "data:image/png;base64,",
+    "data:image/webp;base64,",
+];
+
+/// 自定义头像整串长度上限（48 KB），与服务端 `MaxAvatarLength` 一致。
+const MAX_AVATAR_LEN: usize = 48 * 1024;
+
+/// 头像取值是否合法：内置编号，或长度合规、载荷为 base64 字母表的 data URI。
+///
+/// 口径必须与 `ProfileHandler.IsValidAvatar` 逐条对齐，**不能比服务端宽松**：
+/// 本地放行而服务端拒绝，用户看到的就是「点了保存、过一会儿说格式不对」。
+/// 反过来（本地更严）只是少一次往返，可以接受。
+fn is_valid_avatar(value: &str) -> bool {
+    if AVATAR_IDS.contains(&value) {
+        return true;
+    }
+
+    if value.len() > MAX_AVATAR_LEN {
+        return false;
+    }
+
+    let Some(payload) = AVATAR_DATA_PREFIXES
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+    else {
+        return false;
+    };
+
+    // padding 只允许出现在末尾且最多 2 个；中间的 '=' 会让服务端正则拒掉。
+    let body = payload.trim_end_matches('=');
+    let padding = payload.len() - body.len();
+    if body.is_empty() || padding > 2 {
+        return false;
+    }
+
+    body.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+}
 
 /// 改个人资料（T4.6，FR-S1）。
 ///
@@ -1528,7 +1573,7 @@ const AVATAR_IDS: [&str; 12] = [
 /// 在本地拦下能省一次往返，也让界面拿到统一的 `empty_patch` 语义。
 ///
 /// 本地校验口径与协议 §3.3 一致：昵称 1–24 字符（按码点，不按字节）、
-/// 签名 ≤ 60 字符、头像只能是内置 id。字符数按 `chars().count()` 数——
+/// 签名 ≤ 60 字符、头像为内置 id 或 jpeg/png/webp 的 data URI。字符数按 `chars().count()` 数——
 /// 用 `len()` 会把"张三"算成 6 个字符，用户看到「已超出」却只打了两个字。
 #[tauri::command]
 pub async fn profile_update(
@@ -1570,8 +1615,11 @@ pub async fn profile_update(
     }
 
     if let Some(value) = &avatar {
-        if !AVATAR_IDS.contains(&value.as_str()) {
-            return Ok(ProfileUpdateReply::fail("invalid_avatar", "请选择内置头像"));
+        if !is_valid_avatar(value) {
+            return Ok(ProfileUpdateReply::fail(
+                "invalid_avatar",
+                "头像格式不支持（内置头像，或 jpeg/png/webp 图片）",
+            ));
         }
     }
 
@@ -2189,4 +2237,69 @@ pub async fn identity_fingerprint() -> Result<String, String> {
     })
     .await
     .map_err(|err| format!("读取本机证书失败：{err}"))?
+}
+
+#[cfg(test)]
+mod avatar_validation_tests {
+    use super::{is_valid_avatar, MAX_AVATAR_LEN};
+
+    const JPEG: &str = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==";
+
+    #[test]
+    fn 内置头像编号_通过() {
+        assert!(is_valid_avatar("a1"));
+        assert!(is_valid_avatar("a12"));
+    }
+
+    #[test]
+    fn 三种白名单格式_通过() {
+        assert!(is_valid_avatar(JPEG));
+        assert!(is_valid_avatar("data:image/png;base64,iVBORw0KGgo="));
+        assert!(is_valid_avatar("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBE="));
+    }
+
+    /// 最重要的一条：SVG 能内嵌脚本，渲染即 XSS，必须与服务端一起拒掉。
+    #[test]
+    fn svg_被拒() {
+        assert!(!is_valid_avatar("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="));
+        assert!(!is_valid_avatar("data:image/svg+xml,<svg onload=alert(1)></svg>"));
+    }
+
+    #[test]
+    fn 其它非白名单格式_被拒() {
+        assert!(!is_valid_avatar("data:image/gif;base64,R0lGODlhAQABAAAAACw="));
+        assert!(!is_valid_avatar("data:image/bmp;base64,Qk1v"));
+        assert!(!is_valid_avatar("https://example.com/a.png"));
+        assert!(!is_valid_avatar("avatar.jpg"));
+        assert!(!is_valid_avatar(""));
+    }
+
+    #[test]
+    fn 载荷非法_被拒() {
+        assert!(!is_valid_avatar("data:image/jpeg;base64,"));
+        assert!(!is_valid_avatar("data:image/jpeg;base64,!!!"));
+        assert!(!is_valid_avatar("data:image/jpeg;base64,abc def"));
+        assert!(!is_valid_avatar("data:image/jpeg;base64,<script>"));
+    }
+
+    /// padding 只允许末尾、最多两个；中间的 '=' 服务端也会拒。
+    #[test]
+    fn padding_规则与服务端一致() {
+        assert!(is_valid_avatar("data:image/jpeg;base64,QUJD"));
+        assert!(is_valid_avatar("data:image/jpeg;base64,QUJDRQ=="));
+        assert!(!is_valid_avatar("data:image/jpeg;base64,QUJD==="));
+        assert!(!is_valid_avatar("data:image/jpeg;base64,QU=JD"));
+    }
+
+    #[test]
+    fn 超过长度上限_被拒() {
+        let oversized = format!("data:image/jpeg;base64,{}", "A".repeat(MAX_AVATAR_LEN));
+        assert!(!is_valid_avatar(&oversized));
+
+        // 恰好在上限内应当通过：上限的语义是「不超过」。
+        let prefix = "data:image/jpeg;base64,";
+        let exact = format!("{prefix}{}", "A".repeat(MAX_AVATAR_LEN - prefix.len()));
+        assert_eq!(exact.len(), MAX_AVATAR_LEN);
+        assert!(is_valid_avatar(&exact));
+    }
 }

@@ -49,12 +49,106 @@ const activeGroup = computed(() => groups.find((item) => item.key === tab.value)
 // 个人资料
 // ---------------------------------------------------------------------------
 
-/** 12 款内置头像 id（PRD D7：本期不做自定义头像上传）。 */
+/** 12 款内置头像 id（与上传照片并存，见 ADR-013）。 */
 const AVATAR_IDS = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', 'a11', 'a12']
+
+/** 自定义头像的输出边长（px）。界面最大只显示约 72 px，160 够 2× DPI。 */
+const AVATAR_PX = 160
+/** 首选 JPEG 质量；超限时逐档下调，而不是直接拒绝。 */
+const AVATAR_QUALITIES = [0.78, 0.7, 0.62, 0.5]
+/** 与服务端 `MaxAvatarLength`、Rust 侧 `MAX_AVATAR_LEN` 同口径（48 KB）。 */
+const AVATAR_MAX_LEN = 48 * 1024
+/** 原图大小上限：再大只是白等 canvas 解码，压缩后反正只有十几 KB。 */
+const PHOTO_MAX_BYTES = 20 * 1024 * 1024
 
 const nickname = ref(auth.nickname ?? '')
 const signature = ref(auth.signature ?? '')
 const avatar = ref(auth.avatar ?? '')
+
+const fileInput = ref<HTMLInputElement | null>(null)
+const processingPhoto = ref(false)
+/** 选图/压缩失败的内联提示，与 `profileError` 分开：一个说"这张图不行"，一个说"保存失败"。 */
+const photoError = ref('')
+
+function pickPhoto(): void {
+  if (processingPhoto.value) return
+  photoError.value = ''
+  fileInput.value?.click()
+}
+
+async function onPhotoPicked(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  // 立刻清空：否则用户第二次选同一个文件不会触发 change，看起来像"点了没反应"。
+  input.value = ''
+  if (!file) return
+
+  photoError.value = ''
+  processingPhoto.value = true
+  try {
+    avatar.value = await compressPhoto(file)
+  } catch (err) {
+    photoError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    processingPhoto.value = false
+  }
+}
+
+/**
+ * 把用户选的照片压成正方形 data URI。
+ *
+ * 两个刻意的选择：
+ * 1. **居中裁正方形**而不是拉伸——头像容器是 `object-fit: cover`，拉伸会把人脸压扁；
+ * 2. 超限时**逐档降质量**而不是拒绝。用户看到的应该是"头像糊一点"，
+ *    而不是"这张照片不能用"，后者会让人反复换图却不知道问题在哪。
+ *
+ * 输出固定 JPEG：服务端白名单里还有 png/webp，但照片转 JPEG 体积最小，
+ * 且避免把带透明通道的 png 变成黑底。
+ */
+async function compressPhoto(file: File): Promise<string> {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type)) {
+    throw new Error('只支持 jpg / png / webp 图片')
+  }
+  if (file.size > PHOTO_MAX_BYTES) {
+    throw new Error('图片超过 20 MB，请先裁剪或压缩')
+  }
+
+  const bitmap = await createImageBitmap(file)
+  try {
+    const side = Math.min(bitmap.width, bitmap.height)
+    if (side < 32) {
+      throw new Error('图片太小，至少需要 32×32')
+    }
+
+    const canvas = document.createElement('canvas')
+    canvas.width = AVATAR_PX
+    canvas.height = AVATAR_PX
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('当前环境不支持图片处理')
+
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(
+      bitmap,
+      (bitmap.width - side) / 2,
+      (bitmap.height - side) / 2,
+      side,
+      side,
+      0,
+      0,
+      AVATAR_PX,
+      AVATAR_PX,
+    )
+
+    for (const quality of AVATAR_QUALITIES) {
+      const url = canvas.toDataURL('image/jpeg', quality)
+      if (url.length <= AVATAR_MAX_LEN) return url
+    }
+    throw new Error('图片细节过多，换一张试试')
+  } finally {
+    bitmap.close?.()
+  }
+}
 
 const savingProfile = ref(false)
 /** 保存失败的内联提示。 */
@@ -414,6 +508,27 @@ onMounted(async () => {
         <template v-if="tab === 'profile'">
           <div class="block">
             <p class="label">头像</p>
+
+            <!-- 当前头像 + 上传：先让人看到「现在是什么样」，再决定换不换 -->
+            <div class="avatar-current">
+              <AvatarBadge :avatar="avatar" :name="nickname || '?'" :size="64" />
+              <div class="avatar-current-side">
+                <button class="btn" type="button" :disabled="processingPhoto" @click="pickPhoto">
+                  {{ processingPhoto ? '处理中…' : '上传照片' }}
+                </button>
+                <p class="hint">jpg / png / webp，自动居中裁成正方形</p>
+                <p v-if="photoError" class="hint bad" role="alert">{{ photoError }}</p>
+              </div>
+              <input
+                ref="fileInput"
+                class="file-input"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                @change="onPhotoPicked"
+              />
+            </div>
+
+            <p class="label sub">内置头像</p>
             <div class="avatar-grid">
               <button
                 v-for="id in AVATAR_IDS"
@@ -427,7 +542,7 @@ onMounted(async () => {
                 <AvatarBadge :avatar="id" :name="nickname || '?'" :size="38" />
               </button>
             </div>
-            <p class="hint">12 款内置头像。自定义头像上传不在本期范围。</p>
+            <p class="hint">点色块换回内置头像；上传的照片会直接替换当前头像，保存后好友可见。</p>
           </div>
 
           <div class="block">
@@ -945,6 +1060,40 @@ onMounted(async () => {
   display: grid;
   grid-template-columns: repeat(6, 46px);
   gap: var(--sp-2);
+}
+
+/* ---------- 当前头像 + 上传 ----------
+   照片入口放在色块上方：色块是「换个样式」，照片是「换成我自己」，
+   后者更需要被先看到。 */
+.avatar-current {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
+
+.avatar-current-side {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.avatar-current-side .hint {
+  margin-top: 0;
+}
+
+/* 用 CSS 隐藏而不是 hidden 属性：某些 WebView 版本对 hidden 的 input
+   仍然会把焦点留在不可见元素上，键盘 Tab 会"跳进"一个看不见的控件。 */
+.file-input {
+  display: none;
+}
+
+.label.sub {
+  margin-bottom: var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--text-dim);
 }
 
 .avatar-pick {

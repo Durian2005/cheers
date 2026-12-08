@@ -38,9 +38,51 @@ internal static partial class ProfileHandler
     /// <summary>签名长度上限（data-model §2.1）。</summary>
     private const int MaxSignatureLength = 60;
 
-    /// <summary>内置头像编号：<c>a1</c>…<c>a12</c>。自定义头像上传本期未实现（M4 决策）。</summary>
+    /// <summary>
+    /// 自定义头像 data URI 的长度上限（48 KB，含前缀）。
+    /// </summary>
+    /// <remarks>
+    /// 客户端压到 160×160 JPEG 后约 10–14 KB，这里留的是余量与防滥用空间。
+    /// 上限的意义不只是数据库体积：头像会随 <c>FRIEND_LIST</c> / <c>FRIEND_PENDING</c>
+    /// 等列表帧逐条下发，单条放大十倍就等于列表放大十倍。
+    /// </remarks>
+    private const int MaxAvatarLength = 48 * 1024;
+
+    /// <summary>内置头像编号：<c>a1</c>…<c>a12</c>。</summary>
     [GeneratedRegex("^a([1-9]|1[0-2])$")]
     private static partial Regex AvatarRegex();
+
+    /// <summary>
+    /// 自定义头像：<c>data:image/{jpeg|png|webp};base64,&lt;payload&gt;</c>。
+    /// </summary>
+    /// <remarks>
+    /// 白名单只列这三种格式，**不含 <c>image/svg+xml</c>**：SVG 可以内嵌脚本，
+    /// 而客户端用 <c>&lt;img src&gt;</c> 渲染头像，放行等于把「换头像」变成一条存储型 XSS 路径。
+    /// 这条不能只靠客户端过滤——绕过前端直接发帧是可行的。
+    /// <para>
+    /// 字符集也一并限死（base64 字母表 + 末尾 padding）：服务端不解码图片，
+    /// 但至少要保证存进库里的东西长得像一张图，而不是一段任意文本。
+    /// </para>
+    /// </remarks>
+    [GeneratedRegex("^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$")]
+    private static partial Regex CustomAvatarRegex();
+
+    /// <summary>
+    /// 头像取值是否合法：内置编号，或长度合规的自定义图片 data URI。
+    /// </summary>
+    /// <remarks>
+    /// **先判长度再跑正则**：超长输入是最容易构造的滥用方式，挡在便宜的那一步，
+    /// 不让正则去啃一个几 MB 的字符串。
+    /// </remarks>
+    private static bool IsValidAvatar(string avatar)
+    {
+        if (AvatarRegex().IsMatch(avatar))
+        {
+            return true;
+        }
+
+        return avatar.Length <= MaxAvatarLength && CustomAvatarRegex().IsMatch(avatar);
+    }
 
     /// <summary>处理一条资料更新请求。</summary>
     /// <param name="users">账号存储。</param>
@@ -84,9 +126,9 @@ internal static partial class ProfileHandler
             return Fail(ErrorCodes.InvalidInput, $"签名过长（不超过 {MaxSignatureLength} 字符）");
         }
 
-        if (avatar is not null && !AvatarRegex().IsMatch(avatar))
+        if (avatar is not null && !IsValidAvatar(avatar))
         {
-            return Fail(ErrorCodes.InvalidInput, "头像取值非法（内置头像 a1–a12）");
+            return Fail(ErrorCodes.InvalidInput, "头像取值非法（内置头像 a1–a12，或 jpeg/png/webp 图片）");
         }
 
         var updated = await users
