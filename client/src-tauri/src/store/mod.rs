@@ -60,7 +60,7 @@ impl LocalStore {
             .await
             .map_err(|err| StoreError::Unavailable(err.to_string()))?;
 
-        options.app_name = Some("PeerLine".to_owned());
+        options.app_name = Some("Cheers".to_owned());
         options.server_selection_timeout = Some(Duration::from_secs(2));
         options.connect_timeout = Some(Duration::from_secs(2));
 

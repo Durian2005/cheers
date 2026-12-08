@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PeerLine 桌面客户端（Tauri v2 外壳）"
+description = "Cheers 桌面客户端（Tauri v2 外壳）"
 
 [lib]
 # Tauri v2 的约定：业务逻辑放 lib，main 只做入口。

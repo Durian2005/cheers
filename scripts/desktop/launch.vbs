@@ -21,7 +21,7 @@ root = fso.GetParentFolderName(WScript.ScriptFullName)
 ps1 = fso.BuildPath(root, "launch.ps1")
 
 If Not fso.FileExists(ps1) Then
-  MsgBox "launch.ps1 not found:" & vbCrLf & ps1, 16, "PeerLine"
+  MsgBox "launch.ps1 not found:" & vbCrLf & ps1, 16, "Cheers"
   WScript.Quit 1
 End If
 

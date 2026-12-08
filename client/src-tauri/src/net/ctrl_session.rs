@@ -337,13 +337,13 @@ async fn report_endpoint(stream: &mut super::ctrl::TlsStream, endpoint: &Endpoin
     let body = match msg.encode() {
         Ok(body) => body,
         Err(err) => {
-            eprintln!("[peerline] 端点帧编码失败：{err}");
+            eprintln!("[cheers] 端点帧编码失败：{err}");
             return;
         }
     };
 
     if let Err(err) = write_frame(stream, Header::new(msg.ty(), body.len() as u32), &body).await {
-        eprintln!("[peerline] 上报 P2P 端点失败：{err}");
+        eprintln!("[cheers] 上报 P2P 端点失败：{err}");
     }
 }
 
@@ -519,7 +519,7 @@ async fn run(
                 return;
             }
             Attempt::Network(err) => {
-                eprintln!("[peerline] 连接失败，{RECONNECT_INTERVAL:?} 后重试：{err}");
+                eprintln!("[cheers] 连接失败，{RECONNECT_INTERVAL:?} 后重试：{err}");
                 let _ = events.send(SessionEvent::State(ConnState::Reconnecting));
             }
         }

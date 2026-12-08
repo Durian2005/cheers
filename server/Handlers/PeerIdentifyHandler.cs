@@ -61,7 +61,7 @@ internal static class PeerIdentifyHandler
 
         if (!limiter.TryAcquire())
         {
-            Console.WriteLine($"[peerline] 反查被限流（viewer={viewerId}）");
+            Console.WriteLine($"[cheers] 反查被限流（viewer={viewerId}）");
             return Unknown();
         }
 
@@ -71,7 +71,7 @@ internal static class PeerIdentifyHandler
 
         if (string.IsNullOrEmpty(fingerprint))
         {
-            Console.WriteLine($"[peerline] 反查缺参数：指纹为空（viewer={viewerId}）");
+            Console.WriteLine($"[cheers] 反查缺参数：指纹为空（viewer={viewerId}）");
             return Unknown();
         }
 
@@ -81,7 +81,7 @@ internal static class PeerIdentifyHandler
         if (ownerId is null || string.Equals(ownerId, viewerId, StringComparison.Ordinal))
         {
             Console.WriteLine(
-                $"[peerline] 反查未命中（viewer={viewerId}, fp={Prefix(fingerprint)}）");
+                $"[cheers] 反查未命中（viewer={viewerId}, fp={Prefix(fingerprint)}）");
             return Unknown();
         }
 
@@ -94,12 +94,12 @@ internal static class PeerIdentifyHandler
         {
             // 指纹存在但关系不成立：对外与"查不到"逐字节相同。
             Console.WriteLine(
-                $"[peerline] 反查拒绝：非好友（viewer={viewerId}, fp={Prefix(fingerprint)}）");
+                $"[cheers] 反查拒绝：非好友（viewer={viewerId}, fp={Prefix(fingerprint)}）");
             return Unknown();
         }
 
         Console.WriteLine(
-            $"[peerline] 反查命中（viewer={viewerId}, peer={ownerId}, fp={Prefix(fingerprint)}）");
+            $"[cheers] 反查命中（viewer={viewerId}, peer={ownerId}, fp={Prefix(fingerprint)}）");
 
         return new PeerIdentify(ownerId);
     }

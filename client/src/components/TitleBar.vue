@@ -9,6 +9,8 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { windowApi } from '../api/tauri'
 import { STAGE } from '../stage'
+// 标题栏的品牌图标与窗口/任务栏图标同源，换图标时只需替换 assets/logo.png。
+import logoUrl from '../assets/logo.png'
 
 /** 只影响按钮图标；真正的最大化状态由系统持有，这里是被动同步。 */
 const maximized = ref(false)
@@ -32,19 +34,8 @@ onUnmounted(() => {
 <template>
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
-      <span class="mark" aria-hidden="true">
-        <svg viewBox="0 0 16 16" width="15" height="15">
-          <path
-            d="M4.4 6.1 8 3.5l3.6 2.6v5L8 13.7 4.4 11.1z"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.25"
-            stroke-linejoin="round"
-          />
-          <circle cx="8" cy="8" r="1.4" fill="currentColor" />
-        </svg>
-      </span>
-      <span class="name" data-tauri-drag-region>PeerLine</span>
+      <img class="mark" :src="logoUrl" alt="" aria-hidden="true" />
+      <span class="name" data-tauri-drag-region>Cheers</span>
       <span class="stage" data-tauri-drag-region :title="`当前里程碑：${STAGE.title}`">
         {{ STAGE.id }}
       </span>
@@ -135,13 +126,10 @@ onUnmounted(() => {
 }
 
 .mark {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  width: 20px;
+  height: 20px;
+  /* 源图已是带透明圆角的方图，这里只管尺寸，不再二次裁圆角 */
+  object-fit: contain;
 }
 
 .name {

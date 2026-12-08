@@ -480,8 +480,8 @@ impl P2pHub {
         if let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) {
             match store.requeue_stuck(&owner).await {
                 Ok(0) => {}
-                Ok(count) => eprintln!("[peerline] 恢复 {count} 条上次未送达的消息"),
-                Err(err) => eprintln!("[peerline] 恢复待发消息失败：{err}"),
+                Ok(count) => eprintln!("[cheers] 恢复 {count} 条上次未送达的消息"),
+                Err(err) => eprintln!("[cheers] 恢复待发消息失败：{err}"),
             }
         }
 
@@ -517,7 +517,7 @@ impl P2pHub {
                     Ok(None) => continue,
                     // 对端关闭或链路出错：这条连接作废。
                     Err(err) => {
-                        eprintln!("[peerline] P2P 读循环结束（{read_peer}）：{err}");
+                        eprintln!("[cheers] P2P 读循环结束（{read_peer}）：{err}");
                         break;
                     }
                 }
@@ -550,7 +550,7 @@ impl P2pHub {
             P2pMsg::Text(text) => {
                 // 接收侧也要挡长度：对端可能是改过的客户端，不能只信发送侧。
                 if text.content.chars().count() > MAX_TEXT_CHARS {
-                    eprintln!("[peerline] 丢弃超长消息（来自 {peer_id}）");
+                    eprintln!("[cheers] 丢弃超长消息（来自 {peer_id}）");
                     return;
                 }
 
@@ -559,12 +559,12 @@ impl P2pHub {
                 // 反过来（先 ACK 再落库、或落库失败也 ACK）会让消息静默消失，
                 // 而发送方看到的是「已送达」——这是最坏的一种失败。
                 let Some(owner) = self.owner_id().await else {
-                    eprintln!("[peerline] 未登录时收到消息，拒绝 ACK（{peer_id}）");
+                    eprintln!("[cheers] 未登录时收到消息，拒绝 ACK（{peer_id}）");
                     return;
                 };
 
                 let Some(store) = self.store().await else {
-                    eprintln!("[peerline] 本地库不可用，拒绝 ACK（{peer_id}）");
+                    eprintln!("[cheers] 本地库不可用，拒绝 ACK（{peer_id}）");
                     return;
                 };
 
@@ -587,7 +587,7 @@ impl P2pHub {
                         Err(err) => {
                             // 查不出来就不 ACK：宁可让对方重试一次，
                             // 也不能在不确定是否已焚毁时把明文重新落库。
-                            eprintln!("[peerline] 闪照焚毁状态查询失败（{peer_id}）：{err}");
+                            eprintln!("[cheers] 闪照焚毁状态查询失败（{peer_id}）：{err}");
                             return;
                         }
                     }
@@ -599,7 +599,7 @@ impl P2pHub {
                     match encrypt_incoming_text(&text.content, text.reveal_sec) {
                         Ok(meta) => Some(meta),
                         Err(err) => {
-                            eprintln!("[peerline] 闪照加密失败，拒绝 ACK（{peer_id}）：{err}");
+                            eprintln!("[cheers] 闪照加密失败，拒绝 ACK（{peer_id}）：{err}");
                             return;
                         }
                     }
@@ -630,7 +630,7 @@ impl P2pHub {
                     // false = 重复帧（网络抖动重传）：不重复上屏、不重复计数，但要回 ACK。
                     Ok(false) => {
                         eprintln!(
-                            "[peerline] 重复消息帧（{peer_id} / {}），不重复上屏",
+                            "[cheers] 重复消息帧（{peer_id} / {}），不重复上屏",
                             text.msg_id
                         );
                     }
@@ -650,7 +650,7 @@ impl P2pHub {
                         });
                     }
                     Err(err) => {
-                        eprintln!("[peerline] 消息落库失败，拒绝 ACK（{peer_id}）：{err}");
+                        eprintln!("[cheers] 消息落库失败，拒绝 ACK（{peer_id}）：{err}");
                         return;
                     }
                 }
@@ -661,7 +661,7 @@ impl P2pHub {
                 });
 
                 if writer.lock().await.send(&ack).await.is_err() {
-                    eprintln!("[peerline] 回 ACK 失败（{peer_id}）");
+                    eprintln!("[cheers] 回 ACK 失败（{peer_id}）");
                 }
             }
 
@@ -673,7 +673,7 @@ impl P2pHub {
             }
 
             P2pMsg::Bye(bye) => {
-                eprintln!("[peerline] 对端断开（{peer_id}）：{}", bye.reason);
+                eprintln!("[cheers] 对端断开（{peer_id}）：{}", bye.reason);
             }
 
             // ---- 文件域（T4.2–T4.3）----
@@ -895,10 +895,10 @@ impl P2pHub {
                 if let Err(err) = store.mark_burned(owner, msg_id, status).await {
                     // 库写不进时不能静默：原文没留，但"已焚毁"也没记上，
                     // 重启后这条会显示成"发送中"，用户会以为还能再发一次。
-                    eprintln!("[peerline] 闪照焚毁状态落库失败（{msg_id}）：{err}");
+                    eprintln!("[cheers] 闪照焚毁状态落库失败（{msg_id}）：{err}");
                 }
             } else if let Err(err) = store.mark_status(owner, msg_id, status).await {
-                eprintln!("[peerline] 消息状态落库失败（{msg_id}）：{err}");
+                eprintln!("[cheers] 消息状态落库失败（{msg_id}）：{err}");
             }
         }
 
@@ -977,7 +977,7 @@ impl P2pHub {
         self.flushing.lock().await.remove(peer_id);
 
         if let Err(err) = result {
-            eprintln!("[peerline] 补发中断（{peer_id}）：{err}");
+            eprintln!("[cheers] 补发中断（{peer_id}）：{err}");
         }
     }
 
@@ -1061,7 +1061,7 @@ impl P2pHub {
     async fn settle(&self, owner: &str, peer_id: &str, msg_id: &str, status: MessageStatus) {
         if let Some(store) = self.store().await {
             if let Err(err) = store.mark_status(owner, msg_id, status).await {
-                eprintln!("[peerline] 状态落库失败（{msg_id}）：{err}");
+                eprintln!("[cheers] 状态落库失败（{msg_id}）：{err}");
             }
         }
 
@@ -1309,7 +1309,7 @@ impl P2pHub {
             Some(cipher) => match crypto::SealSession::new(&cipher.key, &cipher.iv) {
                 Ok(seal) => Some(seal),
                 Err(err) => {
-                    eprintln!("[peerline] 闪照加密会话创建失败：{err}");
+                    eprintln!("[cheers] 闪照加密会话创建失败：{err}");
                     self.settle_outgoing(
                         &owner,
                         &store,
@@ -1445,7 +1445,7 @@ impl P2pHub {
                     Some("io_error"),
                 )
                 .await;
-                eprintln!("[peerline] 打开源文件失败（{name}）：{err}");
+                eprintln!("[cheers] 打开源文件失败（{name}）：{err}");
                 self.unregister(&peer_id, file_id, &transfer).await;
                 return;
             }
@@ -1470,7 +1470,7 @@ impl P2pHub {
                 Ok(0) => break, // 读完了
                 Ok(read) => read,
                 Err(err) => {
-                    eprintln!("[peerline] 读源文件失败（{name}）：{err}");
+                    eprintln!("[cheers] 读源文件失败（{name}）：{err}");
                     failure = Some(("io_error", None));
                     break;
                 }
@@ -1485,7 +1485,7 @@ impl P2pHub {
                 Some(seal) => match seal.seal(seq, &buffer[..read]) {
                     Ok(sealed) => Some(sealed),
                     Err(err) => {
-                        eprintln!("[peerline] 闪照分块加密失败（seq={seq}）：{err}");
+                        eprintln!("[cheers] 闪照分块加密失败（seq={seq}）：{err}");
                         failure = Some(("io_error", None));
                         break;
                     }
@@ -1652,7 +1652,7 @@ impl P2pHub {
         let file = match prepared {
             Ok(file) => file,
             Err(err) => {
-                eprintln!("[peerline] 准备接收目录失败（{}）：{err}", offer.name);
+                eprintln!("[cheers] 准备接收目录失败（{}）：{err}", offer.name);
                 if let Some(link) = self.links.lock().await.get(peer_id).cloned() {
                     let error = P2pMsg::FileError(FileError {
                         file_id,
@@ -1967,7 +1967,7 @@ impl P2pHub {
             }
             Err(err) => {
                 // 落不了库就没法记录这个提议：按 I/O 错误拒收，让对端也停表。
-                eprintln!("[peerline] 文件提议落库失败（{peer_id}）：{err}");
+                eprintln!("[cheers] 文件提议落库失败（{peer_id}）：{err}");
                 let _ = writer
                     .lock()
                     .await
@@ -2062,7 +2062,7 @@ impl P2pHub {
         if header.seq != ctx.expected_seq {
             ctx.gap = true;
             eprintln!(
-                "[peerline] 乱序块（{} 期望 {} 实际 {}），丢弃",
+                "[cheers] 乱序块（{} 期望 {} 实际 {}），丢弃",
                 ctx.name, ctx.expected_seq, header.seq
             );
             return;
@@ -2077,7 +2077,7 @@ impl P2pHub {
                 Ok(plain) => Some(plain),
                 Err(err) => {
                     eprintln!(
-                        "[peerline] 闪照解密失败（{} seq={}）：{err}",
+                        "[cheers] 闪照解密失败（{} seq={}）：{err}",
                         ctx.name, header.seq
                     );
                     decrypt_failed = true;
@@ -2094,7 +2094,7 @@ impl P2pHub {
             let name = ctx.name.clone();
             ctxs.remove(&key);
             drop(ctxs);
-            eprintln!("[peerline] 丢弃损坏的闪照（{name}）");
+            eprintln!("[cheers] 丢弃损坏的闪照（{name}）");
             // tag 不对就是密文坏了：不重试（重试还是坏的）。
             self.fail_inbound(peer_id, &msg_id, header.file_id, "decrypt_failed")
                 .await;
@@ -2201,7 +2201,7 @@ impl P2pHub {
             dir.join(&ctx.name)
         };
         if let Err(err) = std::fs::rename(&ctx.part_path, &final_path) {
-            eprintln!("[peerline] 文件转正失败（{}）：{err}", ctx.name);
+            eprintln!("[cheers] 文件转正失败（{}）：{err}", ctx.name);
             let _ = std::fs::remove_file(&ctx.part_path);
             self.fail_inbound(peer_id, &msg_id, file_id, "io_error")
                 .await;

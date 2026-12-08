@@ -210,7 +210,7 @@ export const useBurnStore = defineStore('burn', () => {
       void purgeExpiredBurns().then((result) => {
         if (result.failed > 0) {
           // 只记日志：这是后台维护动作，不打断用户。
-          console.warn(`[peerline] 闪照清理：${result.failed} 条未能清理，下次启动重试`)
+          console.warn(`[cheers] 闪照清理：${result.failed} 条未能清理，下次启动重试`)
         }
       })
     })

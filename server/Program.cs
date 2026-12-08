@@ -31,7 +31,7 @@ internal static class Program
             // 端口都没解析出来，日志名只能退回通用名；这一步要在写错误之前，
             // 否则「配置非法」这条最需要被看到的消息反而只留在看不见的控制台里。
             ServerLog.Attach(0);
-            Console.Error.WriteLine($"[peerline] 监听地址非法：{bind}（期望 ip:port，例如 0.0.0.0:9000）");
+            Console.Error.WriteLine($"[cheers] 监听地址非法：{bind}（期望 ip:port，例如 0.0.0.0:9000）");
             return 2;
         }
 
@@ -39,7 +39,7 @@ internal static class Program
         ServerLog.Attach(port);
         if (ServerLog.LogFile is { } logFile)
         {
-            Console.WriteLine($"[peerline] 日志 {logFile}");
+            Console.WriteLine($"[cheers] 日志 {logFile}");
         }
 
         // 身份是 TLS 的根：先加载再开端口，证书坏了就别假装能提供服务。
@@ -52,7 +52,7 @@ internal static class Program
         }
         catch (IdentityException ex)
         {
-            Console.Error.WriteLine($"[peerline] 身份不可用：{ex.Message}");
+            Console.Error.WriteLine($"[cheers] 身份不可用：{ex.Message}");
             return 1;
         }
 
@@ -78,7 +78,7 @@ internal static class Program
             // T2.5 起换成真实现：上/下线只通知好友，而不是空转。
             new FriendPresenceNotifier(friendStore, registry));
         server.Start();
-        Console.WriteLine($"[peerline] 监听 {address}:{server.Port}");
+        Console.WriteLine($"[cheers] 监听 {address}:{server.Port}");
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");
 
         // Ctrl+C 走正常退出路径：取消后 accept 退出，连接与证书按序释放，而不是硬杀进程。
@@ -91,7 +91,7 @@ internal static class Program
 
         await server.RunAsync(cts.Token).ConfigureAwait(false);
 
-        Console.WriteLine("[peerline] 已停止");
+        Console.WriteLine("[cheers] 已停止");
         return 0;
     }
 
@@ -104,12 +104,12 @@ internal static class Program
             await database.ServerDb.RunCommandAsync(
                 new BsonDocumentCommand<BsonDocument>(new BsonDocument("ping", 1)),
                 cancellationToken: timeout.Token).ConfigureAwait(false);
-            Console.WriteLine("[peerline] MongoDB 可达");
+            Console.WriteLine("[cheers] MongoDB 可达");
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine(
-                $"[peerline] 警告：MongoDB 不可达（{ex.GetType().Name}），注册/登录不可用；其余功能不受影响");
+                $"[cheers] 警告：MongoDB 不可达（{ex.GetType().Name}），注册/登录不可用；其余功能不受影响");
         }
     }
 

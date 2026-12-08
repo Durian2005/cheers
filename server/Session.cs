@@ -117,7 +117,7 @@ internal sealed class Session : IDisposable
         catch (ProtocolException ex)
         {
             // 帧头非法（版本不匹配、负载超长）：流已不可信，按协议 §2.3 直接断开。
-            Console.WriteLine($"[peerline] 帧非法，断开 {_remote}：{ex.Message}");
+            Console.WriteLine($"[cheers] 帧非法，断开 {_remote}：{ex.Message}");
         }
         finally
         {
@@ -183,7 +183,7 @@ internal sealed class Session : IDisposable
         catch (ProtocolException ex)
         {
             // 畸形 JSON 只丢这一帧、保留连接（协议 §2.3）。日志只记类型，绝不记正文。
-            Console.WriteLine($"[peerline] 丢弃畸形帧 type={(byte)header.Type}：{ex.Message}");
+            Console.WriteLine($"[cheers] 丢弃畸形帧 type={(byte)header.Type}：{ex.Message}");
             return;
         }
 
@@ -266,7 +266,7 @@ internal sealed class Session : IDisposable
                     // 改密码的语义就是"旧凭据立即作废"。撤销后本连接再发业务帧会被 1003 拒绝，
                     // 客户端据此回登录页用新密码重登（协议 §3.3）。
                     _tokenIssuer.RevokeUser(userId);
-                    Console.WriteLine($"[peerline] 账号 {userId} 已改密码，token 已撤销，本连接随后失效");
+                    Console.WriteLine($"[cheers] 账号 {userId} 已改密码，token 已撤销，本连接随后失效");
                 }
 
                 break;
@@ -461,7 +461,7 @@ internal sealed class Session : IDisposable
 
             default:
                 // 业务帧已通过鉴权守卫，但处理器还没接上（T2.2 起逐个接入）。
-                Console.WriteLine($"[peerline] 暂未处理的消息 {message.Type}（来自 {_remote}）");
+                Console.WriteLine($"[cheers] 暂未处理的消息 {message.Type}（来自 {_remote}）");
                 break;
         }
     }
@@ -478,7 +478,7 @@ internal sealed class Session : IDisposable
 
         // 未登录发业务帧 = 协议违规；token 过期 = 会话失效。两者对客户端是同一件事：
         // 重新走一遍登录。日志只记地址，不记 token（AGENTS §11）。
-        Console.WriteLine($"[peerline] 拒绝未认证请求，断开 {_remote}（user={UserId ?? "未登录"}）");
+        Console.WriteLine($"[cheers] 拒绝未认证请求，断开 {_remote}（user={UserId ?? "未登录"}）");
 
         await SendAsync(
             new LoginErr(ErrorCodes.InvalidToken, "登录已失效，请重新登录"),
@@ -502,7 +502,7 @@ internal sealed class Session : IDisposable
         {
             // 决策 D5：新连接生效，旧连接让位。旧会话自己会在 finally 里摘登记，
             // 而那时登记的已经是本会话（Unregister 会判等跳过），不会误删。
-            Console.WriteLine($"[peerline] 账号 {userId} 重复登录，断开旧会话 {evicted.Remote}");
+            Console.WriteLine($"[cheers] 账号 {userId} 重复登录，断开旧会话 {evicted.Remote}");
             evicted.Close();
         }
 
@@ -553,7 +553,7 @@ internal sealed class Session : IDisposable
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[peerline] 在线状态广播失败（user={userId}，online={online}）：{ex.Message}");
+            Console.WriteLine($"[cheers] 在线状态广播失败（user={userId}，online={online}）：{ex.Message}");
         }
     }
 

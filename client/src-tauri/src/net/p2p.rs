@@ -496,7 +496,7 @@ impl P2pListener {
                         }
                         Err(err) => {
                             // accept 失败通常是 fd 用尽或瞬时错误，不该让整个监听器退出。
-                            eprintln!("[peerline] P2P accept 失败：{err}");
+                            eprintln!("[cheers] P2P accept 失败：{err}");
                         }
                     }
                 }
@@ -518,11 +518,11 @@ async fn handle_connection(
         Ok(Ok(tls)) => tls,
         Ok(Err(err)) => {
             // 握手失败（没带客户端证书、协议不匹配）走不到闸门，也没有可用的 BYE 通道。
-            eprintln!("[peerline] P2P 握手失败（{peer_addr}）：{err}");
+            eprintln!("[cheers] P2P 握手失败（{peer_addr}）：{err}");
             return;
         }
         Err(_) => {
-            eprintln!("[peerline] P2P 握手超时（{peer_addr}）");
+            eprintln!("[cheers] P2P 握手超时（{peer_addr}）");
             return;
         }
     };
@@ -530,7 +530,7 @@ async fn handle_connection(
     match gate(tls, resolver.as_ref(), &profile).await {
         Ok(session) => {
             eprintln!(
-                "[peerline] P2P 已认证：user={} fp={} addr={}",
+                "[cheers] P2P 已认证：user={} fp={} addr={}",
                 session.user_id(),
                 prefix(session.fingerprint()),
                 session.peer_addr()
@@ -539,7 +539,7 @@ async fn handle_connection(
         }
         Err(rejected) => {
             eprintln!(
-                "[peerline] P2P 拒绝：reason={} fp={} addr={}",
+                "[cheers] P2P 拒绝：reason={} fp={} addr={}",
                 rejected.reason,
                 if rejected.fingerprint_prefix.is_empty() {
                     "-"
@@ -586,7 +586,7 @@ async fn gate(
     let (header, body) = match timeout(HELLO_TIMEOUT, read_frame(&mut tls)).await {
         Ok(Ok(frame)) => frame,
         Ok(Err(err)) => {
-            eprintln!("[peerline] P2P 首帧读取失败（{peer_addr}）：{err}");
+            eprintln!("[cheers] P2P 首帧读取失败（{peer_addr}）：{err}");
             return Err(Rejection {
                 reason: reason::HELLO_REQUIRED,
                 fingerprint_prefix: prefix(&fingerprint),

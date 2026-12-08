@@ -410,11 +410,11 @@ pub async fn auth_login(
             Ok(store) => {
                 if let Err(err) = store.ensure_indexes().await {
                     // 索引建不出来不致命（功能会退化成"可能重复"），但必须留痕。
-                    eprintln!("[peerline] 本地库索引创建失败：{err}");
+                    eprintln!("[cheers] 本地库索引创建失败：{err}");
                 }
                 *state.store.write().await = Some(store);
             }
-            Err(err) => eprintln!("[peerline] 本地库不可用，历史功能关闭：{err}"),
+            Err(err) => eprintln!("[cheers] 本地库不可用，历史功能关闭：{err}"),
         }
     }
 
@@ -457,7 +457,7 @@ pub async fn auth_login(
     // 预填的正是用户刚输的那个名字，符合直觉。写失败只影响下次预填，不阻断登录。
     let path = session_file_path();
     if let Err(err) = save_last_username(&path, &username) {
-        eprintln!("[peerline] 记住用户名失败（不影响登录）：{err}");
+        eprintln!("[cheers] 记住用户名失败（不影响登录）：{err}");
     }
 
     Ok(AuthOutcome::ok())
@@ -598,7 +598,7 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
     let identity = match Identity::load_or_create(crate::config::identity_dir()) {
         Ok(identity) => identity,
         Err(err) => {
-            eprintln!("[peerline] P2P 身份不可用，跳过监听：{err}");
+            eprintln!("[cheers] P2P 身份不可用，跳过监听：{err}");
             return None;
         }
     };
@@ -606,7 +606,7 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
     let listener = match P2pListener::bind(identity, Arc::clone(&state.profile)).await {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("[peerline] P2P 监听器启动失败：{err}");
+            eprintln!("[cheers] P2P 监听器启动失败：{err}");
             return None;
         }
     };
@@ -632,13 +632,13 @@ async fn ensure_p2p(state: &crate::commands::AppState) -> Option<EndpointInfo> {
                 P2pEvent::Ready(session) => {
                     let peer_id = session.user_id().to_owned();
                     let role = session.role();
-                    eprintln!("[peerline] P2P 已就绪：user={peer_id} role={role:?}");
+                    eprintln!("[cheers] P2P 已就绪：user={peer_id} role={role:?}");
                     hub.attach(*session).await;
                 }
                 P2pEvent::Rejected {
                     reason, peer_addr, ..
                 } => {
-                    eprintln!("[peerline] P2P 被拒：{reason}（{peer_addr}）");
+                    eprintln!("[cheers] P2P 被拒：{reason}（{peer_addr}）");
                 }
             }
         }

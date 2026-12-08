@@ -1,4 +1,4 @@
-﻿# PeerLine 一键启动器 —— 由同目录的 launch.vbs 以无窗口方式调用。
+﻿# Cheers 一键启动器 —— 由同目录的 launch.vbs 以无窗口方式调用。
 #
 # 只做三件事：MongoDB 在跑? → 信令服务端在跑?（没有就拉起来并等它就绪）→ 拉起客户端。
 # 存在的理由：服务端是独立进程（C/S 架构），双击只起客户端必然「连不上服务」。
@@ -26,7 +26,7 @@ $Root      = $PSScriptRoot
 $Port      = 9000
 $ReadyWait = 25
 
-$ClientExe = Join-Path $Root 'PeerLine.exe'
+$ClientExe = Join-Path $Root 'Cheers.exe'
 $ServerExe = Join-Path $Root 'server\Peerline.Server.exe'
 $DataDir   = Join-Path $env:LOCALAPPDATA 'PeerLineData'
 $LaunchLog = Join-Path $DataDir 'launcher.log'
@@ -80,7 +80,7 @@ function Show-Alert {
     try {
         $shell = New-Object -ComObject WScript.Shell
         # 30 秒后自动消失，绝不无限等待。
-        $shell.Popup($Text, 30, 'PeerLine', 48) | Out-Null
+        $shell.Popup($Text, 30, 'Cheers', 48) | Out-Null
         return
     } catch {
         Write-Launch ('COM 弹窗不可用，改用 WinForms：{0}' -f $_.Exception.Message)
@@ -88,7 +88,7 @@ function Show-Alert {
 
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        [System.Windows.Forms.MessageBox]::Show($Text, 'PeerLine', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($Text, 'Cheers', 'OK', 'Warning') | Out-Null
     } catch {
         Write-Launch ('（弹窗失败）{0}' -f $Text)
     }
@@ -107,7 +107,7 @@ function Start-Hidden {
 }
 
 # 某个窗口档案是否已经被占着：靠 pid 文件 + 进程名复核。
-# 进程退出后文件会残留，所以必须复核「这个 PID 现在还是不是 PeerLine」，
+# 进程退出后文件会残留，所以必须复核「这个 PID 现在还是不是 Cheers」，
 # 不能只看文件在不在（否则关掉第二个窗口后永远开不回来）。
 function Test-WindowRunning {
     param([string]$Tag)
@@ -120,7 +120,7 @@ function Test-WindowRunning {
     if (-not [int]::TryParse($value, [ref]$processId)) { return $false }
 
     $proc = Get-Process -Id $processId -ErrorAction SilentlyContinue
-    return ($null -ne $proc) -and ($proc.ProcessName -eq 'PeerLine')
+    return ($null -ne $proc) -and ($proc.ProcessName -eq 'Cheers')
 }
 
 function Get-FreeWindowTag {
@@ -295,7 +295,7 @@ function Invoke-Launch {
 
     # 每点一次图标就开一个窗口：第一次是主窗口，之后按 w1/w2… 各开一个独立档案。
     # 想回到已有窗口从任务栏切——没有"多开"和"切回"的第二个按钮，只有一个图标。
-    $running = @(Get-Process -Name 'PeerLine' -ErrorAction SilentlyContinue)
+    $running = @(Get-Process -Name 'Cheers' -ErrorAction SilentlyContinue)
     $count = $running.Count
 
     $tag = $null
@@ -306,7 +306,7 @@ function Invoke-Launch {
             Write-Launch ('窗口已达上限（主窗口 + {0} 个档案），不再开新的' -f $WindowTags.Count)
             try {
                 $shell = New-Object -ComObject WScript.Shell
-                $shell.AppActivate('PeerLine') | Out-Null
+                $shell.AppActivate('Cheers') | Out-Null
             } catch {
                 Write-Launch ('激活已有窗口失败：{0}' -f $_.Exception.Message)
             }
@@ -324,7 +324,7 @@ function Invoke-Launch {
 }
 
 # 互斥量串行化整个启动流程：第二个双击等第一个走完，再按端口/进程判活决定要不要动手。
-$mutex = New-Object System.Threading.Mutex -ArgumentList $false, 'PeerLineLauncher'
+$mutex = New-Object System.Threading.Mutex -ArgumentList $false, 'CheersLauncher'
 $acquired = $false
 $exitCode = 0
 
@@ -346,7 +346,7 @@ try {
         $acquired = $false
     }
 
-    Show-Alert ("PeerLine 启动失败：`n{0}`n`n日志：{1}" -f $message, $LaunchLog)
+    Show-Alert ("Cheers 启动失败：`n{0}`n`n日志：{1}" -f $message, $LaunchLog)
     $exitCode = 1
 } finally {
     if ($acquired) {

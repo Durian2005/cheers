@@ -15,6 +15,8 @@
 import { computed, ref, watch } from 'vue'
 import { useAuthStore } from '../stores/auth'
 import { useConnectionStore } from '../stores/connection'
+// 品牌图标与窗口图标同源（assets/logo.png），换图标只改这一处资源。
+import logoUrl from '../assets/logo.png'
 
 const auth = useAuthStore()
 const conn = useConnectionStore()
@@ -190,19 +192,10 @@ function onSubmit(): void {
 <template>
   <div class="auth">
     <aside class="brand">
-      <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="44" height="44">
-          <path
-            d="M6.6 8.6 12 4.8l5.4 3.8v6.8L12 19.2l-5.4-3.8z"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          />
-          <circle cx="12" cy="12" r="2" fill="currentColor" />
-        </svg>
+      <div class="brand-mark">
+        <img :src="logoUrl" alt="" />
       </div>
-      <h1 class="brand-name">PeerLine</h1>
+      <h1 class="brand-name">Cheers</h1>
       <p class="brand-slogan">消息直达对方，服务端不经手。</p>
 
       <ul class="features">
@@ -388,14 +381,16 @@ function onSubmit(): void {
 }
 
 .brand-mark {
-  color: var(--accent);
   width: 68px;
   height: 68px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r-lg);
-  background: var(--accent-soft);
   margin-bottom: var(--sp-4);
+}
+
+.brand-mark img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
 }
 
 .brand-name {

@@ -146,7 +146,7 @@ pub fn spawn_forwarder(
 
             // 单个事件推送失败只影响这一次 UI 刷新，不值得中断转发循环。
             if let Err(err) = result {
-                eprintln!("[peerline] 事件推送失败：{err}");
+                eprintln!("[cheers] 事件推送失败：{err}");
             }
         }
     });
@@ -241,7 +241,7 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
             };
 
             if let Err(err) = result {
-                eprintln!("[peerline] 消息事件推送失败：{err}");
+                eprintln!("[cheers] 消息事件推送失败：{err}");
             }
         }
     });
@@ -277,7 +277,7 @@ fn wake_offline_queue(
             Ok(_) => {}
             // 失败不重试：对端刚上线时端点可能还没上报完，下一次用户发消息
             // 会自然再试一次；在这里加重试循环只会把失败放大成风暴。
-            Err(err) => eprintln!("[peerline] 上线唤醒建连失败：peer={peer} {err}"),
+            Err(err) => eprintln!("[cheers] 上线唤醒建连失败：peer={peer} {err}"),
         }
     });
 }

@@ -24,6 +24,8 @@ import { useAuthStore } from '../stores/auth'
 import { useChatStore } from '../stores/chat'
 import { BASE_FONT_SIZE, useSettingsStore } from '../stores/settings'
 import AvatarBadge from '../components/AvatarBadge.vue'
+// 关于页的品牌图标与窗口图标同源，换图标只改这一处资源。
+import logoUrl from '../assets/logo.png'
 
 const emit = defineEmits<{ back: [] }>()
 
@@ -797,20 +799,11 @@ onMounted(async () => {
         <template v-else>
           <div class="block">
             <div class="about-head">
-              <span class="about-mark" aria-hidden="true">
-                <svg viewBox="0 0 16 16" width="18" height="18">
-                  <path
-                    d="M4.4 6.1 8 3.5l3.6 2.6v5L8 13.7 4.4 11.1z"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.25"
-                    stroke-linejoin="round"
-                  />
-                  <circle cx="8" cy="8" r="1.4" fill="currentColor" />
-                </svg>
+              <span class="about-mark">
+                <img :src="logoUrl" alt="" />
               </span>
               <div>
-                <p class="about-name">PeerLine</p>
+                <p class="about-name">Cheers</p>
                 <p class="hint">版本 {{ version || '读取中…' }}</p>
               </div>
             </div>
@@ -1367,9 +1360,13 @@ onMounted(async () => {
   place-items: center;
   width: 38px;
   height: 38px;
-  border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  color: var(--accent);
+}
+
+.about-mark img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
 }
 
 .about-name {

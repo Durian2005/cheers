@@ -55,7 +55,7 @@ internal static class LoginHandler
         catch (PasswordHashFormatException ex)
         {
             // 只有落库串损坏才会走到这：数据完整性故障记日志，但对端只看到普通的密码错。
-            Console.Error.WriteLine($"[peerline] 落库哈希损坏（user={message.Username}）：{ex.Message}");
+            Console.Error.WriteLine($"[cheers] 落库哈希损坏（user={message.Username}）：{ex.Message}");
             verified = false;
         }
 

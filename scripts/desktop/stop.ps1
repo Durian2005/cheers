@@ -1,4 +1,4 @@
-﻿# PeerLine 一键停止 —— 由同目录的 stop.vbs 以无窗口方式调用。
+﻿# Cheers 一键停止 —— 由同目录的 stop.vbs 以无窗口方式调用。
 #
 # 存在的理由：信令服务端是后台进程，关掉客户端窗口它仍在监听 9000，
 # 普通用户既看不见也不知道怎么关。启动器解决了「双击就能用」，
@@ -21,7 +21,7 @@ $stopped = @()
 
 # 客户端在前：先让窗口正常关闭（它会自己收尾连接与本地库），
 # 再停服务端——顺序反过来客户端会先看到一次断线重连。
-foreach ($name in @('PeerLine', 'Peerline.Server')) {
+foreach ($name in @('Cheers', 'Peerline.Server')) {
     $processes = Get-Process -Name $name -ErrorAction SilentlyContinue
     if (-not $processes) { continue }
 
@@ -43,7 +43,7 @@ foreach ($name in @('PeerLine', 'Peerline.Server')) {
 }
 
 if ($stopped.Count -eq 0) {
-    Write-Launch '一键停止：没有正在运行的 PeerLine 进程'
+    Write-Launch '一键停止：没有正在运行的 Cheers 进程'
 } else {
     Write-Launch ('一键停止：已结束 {0}' -f ($stopped -join ', '))
 }

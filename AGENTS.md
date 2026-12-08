@@ -1,4 +1,4 @@
-# AGENTS.md — PeerLine 开发交接
+# AGENTS.md — Cheers 开发交接
 
 > 面向 AI 编码代理的**工作约定**。开工前读完；与下文冲突的"常识"以本文为准。
 > 设计细节不在这里，见文档地图。
@@ -186,11 +186,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desktop.ps1 -Rebuild  # 顺带重编 release
 ```
 
-`scripts/desktop/` 四个文件，源码在仓库、运行时副本在 `%LOCALAPPDATA%\PeerLine\`：
+`scripts/desktop/` 四个文件，源码在仓库、运行时副本在 `%LOCALAPPDATA%\Cheers\`：
 
 | 文件 | 职责 |
 |---|---|
-| `install-desktop.ps1` | `dotnet publish` 服务端 → 拷客户端/图标/启动器 → 用 `WScript.Shell` 重建桌面快捷方式（**只有一个** `PeerLine`，并清掉早期版本留下的「PeerLine 新窗口」）；跑前要求没进程在运行，否则 exe 被锁 |
+| `install-desktop.ps1` | `dotnet publish` 服务端 → 拷客户端/图标/启动器 → 用 `WScript.Shell` 重建桌面快捷方式（**只有一个** `Cheers`，并清掉早期版本留下的「PeerLine 新窗口」）；跑前要求没进程在运行，否则 exe 被锁 |
 | `launch.ps1` | 判 MongoDB → 按 9000 判服务端（没跑就后台起、等端口、25s 超时弹窗）→ 开**一个**客户端窗口；命名互斥量串行化。第一次是主窗口，之后按 `w1`…`w5` 分配独立档案（`PEERLINE_PROFILE` + `WEBVIEW2_USER_DATA_FOLDER`），pid 记在 `window-<tag>.pid`；档案用满只激活已有窗口 |
 | `stop.ps1` | 先 `CloseMainWindow` 关客户端（多窗口全关），再硬停服务端（它无窗口、不持有待落盘状态），顺手清 `window-*.pid` |
 | `launch.vbs` / `stop.vbs` | 纯外壳，让双击不闪黑窗；改成 `wscript.exe` + 参数，不依赖 `.vbs` 文件关联 |

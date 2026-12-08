@@ -917,7 +917,7 @@ pub async fn conversations(state: State<'_, AppState>) -> Result<ConversationsRe
             items,
         }),
         Err(err) => {
-            eprintln!("[peerline] 会话列表读取失败：{err}");
+            eprintln!("[cheers] 会话列表读取失败：{err}");
             Ok(ConversationsReply {
                 ok: false,
                 code: Some("storage_error"),
@@ -1396,7 +1396,7 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<SettingsReply, S
     match store.load_settings(&owner).await {
         Ok(settings) => Ok(SettingsReply::ok(settings)),
         Err(err) => {
-            eprintln!("[peerline] 设置读取失败：{err}");
+            eprintln!("[cheers] 设置读取失败：{err}");
             Ok(SettingsReply::fail(
                 "storage_error",
                 "设置读取失败，暂时使用默认值",
@@ -1454,7 +1454,7 @@ pub async fn settings_set(
     let base = match store.load_settings(&owner).await {
         Ok(settings) => settings,
         Err(err) => {
-            eprintln!("[peerline] 设置基准值读取失败：{err}");
+            eprintln!("[cheers] 设置基准值读取失败：{err}");
             crate::store::settings::Settings::default()
         }
     };
@@ -1473,14 +1473,14 @@ pub async fn settings_set(
     };
 
     if let Err(err) = store.save_settings(&owner, &next).await {
-        eprintln!("[peerline] 设置写入失败：{err}");
+        eprintln!("[cheers] 设置写入失败：{err}");
         return Ok(SettingsReply::fail("storage_error", "设置保存失败", base));
     }
 
     // 广播给所有窗口（含发起方）。发起方也走同一条路径应用，
     // 这样"本窗口改的"和"另一个窗口改的"在界面上是同一条代码路径，不会分叉。
     if let Err(err) = app.emit("settings:changed", serde_json::json!({ "settings": next })) {
-        eprintln!("[peerline] 设置变更广播失败：{err}");
+        eprintln!("[cheers] 设置变更广播失败：{err}");
     }
 
     Ok(SettingsReply::ok(next))
@@ -1717,7 +1717,7 @@ pub async fn reveal_burn_text(
         Ok(Some(payload)) => payload,
         Ok(None) => return Ok(RevealTextReply::fail("not_burn", "这条消息不是闪照")),
         Err(err) => {
-            eprintln!("[peerline] 读取闪照失败：{err}");
+            eprintln!("[cheers] 读取闪照失败：{err}");
             return Ok(RevealTextReply::fail("storage", "读取闪照失败"));
         }
     };
@@ -1761,7 +1761,7 @@ pub async fn reveal_burn_text(
         }
         Err(err) => {
             // tag 不对 / key 不匹配 / 密文被改：都不重试（重试也是坏的）。
-            eprintln!("[peerline] 闪照解密失败（{}）：{err}", payload.msg_id);
+            eprintln!("[cheers] 闪照解密失败（{}）：{err}", payload.msg_id);
             Ok(RevealTextReply::fail("decrypt_failed", "闪照已损坏"))
         }
     }
@@ -1795,7 +1795,7 @@ pub async fn reveal_burn_image(
     let reply = reveal_burn_image_inner(&state, &msg_id).await;
     if !reply.ok {
         eprintln!(
-            "[peerline] 揭开图片闪照失败（{msg_id}）：{}",
+            "[cheers] 揭开图片闪照失败（{msg_id}）：{}",
             reply.code.unwrap_or("unknown")
         );
     }
@@ -1833,7 +1833,7 @@ async fn reveal_burn_image_inner(state: &AppState, msg_id: &str) -> ImagePreview
             }
         }
         Err(err) => {
-            eprintln!("[peerline] 读取图片闪照失败：{err}");
+            eprintln!("[cheers] 读取图片闪照失败：{err}");
             return ImagePreviewReply {
                 ok: false,
                 code: Some("storage"),
@@ -1921,7 +1921,7 @@ async fn reveal_burn_image_inner(state: &AppState, msg_id: &str) -> ImagePreview
             Err(err) => {
                 // 密文损坏：不重试，界面显示"闪照已损坏"。
                 eprintln!(
-                    "[peerline] 图片闪照解密失败（{msg_id} seq={seq}）：{err}；密文 {} 字节，块上限 {}",
+                    "[cheers] 图片闪照解密失败（{msg_id} seq={seq}）：{err}；密文 {} 字节，块上限 {}",
                     cipher.len(),
                     crate::net::file::CHUNK_SIZE + crate::crypto::TAG_LEN
                 );
@@ -2021,7 +2021,7 @@ pub async fn burn_message(
     let cleanup = match store.burn_message(&owner, &msg_id).await {
         Ok(cleanup) => cleanup,
         Err(err) => {
-            eprintln!("[peerline] 闪照焚毁写库失败（{msg_id}）：{err}");
+            eprintln!("[cheers] 闪照焚毁写库失败（{msg_id}）：{err}");
             return Ok(BurnReply {
                 ok: false,
                 code: Some("storage"),
@@ -2042,7 +2042,7 @@ pub async fn burn_message(
     let mut file_error = None;
     if let Some(path) = cleanup.local_path.as_deref() {
         if let Err(err) = remove_burn_file(path).await {
-            eprintln!("[peerline] 闪照密文删除失败（{path}）：{err}");
+            eprintln!("[cheers] 闪照密文删除失败（{path}）：{err}");
             file_error = Some(err);
         }
     }
@@ -2050,7 +2050,7 @@ pub async fn burn_message(
     if file_error.is_none() {
         // 文件删掉了（或本来就没有），残留字段可以清了。
         if let Err(err) = store.clear_burn_residue(&owner, &msg_id).await {
-            eprintln!("[peerline] 闪照残留字段清理失败（{msg_id}）：{err}");
+            eprintln!("[cheers] 闪照残留字段清理失败（{msg_id}）：{err}");
         }
     }
 
@@ -2100,7 +2100,7 @@ pub async fn purge_expired_burns(state: State<'_, AppState>) -> Result<PurgeRepl
         let batch = match store.expired_burns(&owner, cutoff, 100).await {
             Ok(batch) => batch,
             Err(err) => {
-                eprintln!("[peerline] 闪照过期扫描失败：{err}");
+                eprintln!("[cheers] 闪照过期扫描失败：{err}");
                 break;
             }
         };
@@ -2116,7 +2116,7 @@ pub async fn purge_expired_burns(state: State<'_, AppState>) -> Result<PurgeRepl
                 Ok(Some(_)) => purged += 1,
                 Ok(None) => {}
                 Err(err) => {
-                    eprintln!("[peerline] 过期闪照焚毁失败（{}）：{err}", item.msg_id);
+                    eprintln!("[cheers] 过期闪照焚毁失败（{}）：{err}", item.msg_id);
                     failed += 1;
                 }
             }
@@ -2203,7 +2203,7 @@ async fn remove_burn_file(path: &str) -> Result<(), String> {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) if attempt < 2 => {
                 // 占用通常是瞬时的（索引/杀毒扫描）；留一行日志便于排查"为什么重试了"。
-                eprintln!("[peerline] 密文删除失败，重试（{path}）：{err}");
+                eprintln!("[cheers] 密文删除失败，重试（{path}）：{err}");
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
             Err(err) => return Err(err.to_string()),

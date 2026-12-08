@@ -116,7 +116,7 @@ internal sealed class TlsServer : IAsyncDisposable
                     },
                     cancellationToken).ConfigureAwait(false);
 
-                Console.WriteLine($"[peerline] TLS 握手完成：{remote}");
+                Console.WriteLine($"[cheers] TLS 握手完成：{remote}");
 
                 using var session = new Session(
                     ssl, remote, _userStore, _tokenIssuer, _friendStore, _registry, _presence, _directory);
@@ -130,7 +130,7 @@ internal sealed class TlsServer : IAsyncDisposable
         catch (AuthenticationException ex)
         {
             // 端口暴露在网络上，扫描器会一直打：握手失败只记日志，绝不能让整个服务端退出。
-            Console.WriteLine($"[peerline] TLS 握手失败：{remote}：{ex.Message}");
+            Console.WriteLine($"[cheers] TLS 握手失败：{remote}：{ex.Message}");
         }
         catch (IOException)
         {
@@ -139,7 +139,7 @@ internal sealed class TlsServer : IAsyncDisposable
         catch (Exception ex)
         {
             // 兜底：单个连接的任何意外都不应该影响其它连接。
-            Console.WriteLine($"[peerline] 连接异常：{remote}：{ex.Message}");
+            Console.WriteLine($"[cheers] 连接异常：{remote}：{ex.Message}");
         }
     }
 

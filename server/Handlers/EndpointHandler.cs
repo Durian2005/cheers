@@ -37,20 +37,20 @@ internal static class EndpointHandler
 
         if (message.ListenPort == 0)
         {
-            Console.WriteLine($"[peerline] 忽略端点上报：端口为 0（user={userId}）");
+            Console.WriteLine($"[cheers] 忽略端点上报：端口为 0（user={userId}）");
             return false;
         }
 
         if (!IsFingerprint(message.CertFingerprint))
         {
             // 不静默接受：指纹不合法等于这个人永远连不上，日志要明确指出是哪一步被拒。
-            Console.WriteLine($"[peerline] 拒绝端点上报：证书指纹格式非法（user={userId}）");
+            Console.WriteLine($"[cheers] 拒绝端点上报：证书指纹格式非法（user={userId}）");
             return false;
         }
 
         if (!TryResolveIp(remote, message.LanIp, out var ip))
         {
-            Console.WriteLine($"[peerline] 拒绝端点上报：无法确定源地址（user={userId}，remote={remote}）");
+            Console.WriteLine($"[cheers] 拒绝端点上报：无法确定源地址（user={userId}，remote={remote}）");
             return false;
         }
 

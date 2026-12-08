@@ -1,4 +1,6 @@
-# PeerLine
+# Cheers
+
+> 中文名：扎啤密聊。
 
 **桌面端点对点即时通信。消息在客户端之间直连传输，服务端只做信令。**
 
@@ -39,7 +41,7 @@
 
 常见的即时通信是「客户端 → 服务器 → 客户端」：服务器转发了每一句话，也就看见了每一句话。
 
-PeerLine 把服务端降级为**信令节点**——它只回答两个问题：
+Cheers 把服务端降级为**信令节点**——它只回答两个问题：
 
 1. 这个账号的密码对不对？
 2. 这个好友在线吗？他的直连地址是什么？
@@ -160,7 +162,7 @@ cd client && npm install && npm run tauri dev
 ### 装成本机应用（双击即用）
 
 ```powershell
-# 发布服务端 + 拷贝客户端与启动器到 %LOCALAPPDATA%\PeerLine + 重建桌面快捷方式
+# 发布服务端 + 拷贝客户端与启动器到 %LOCALAPPDATA%\Cheers + 重建桌面快捷方式
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desktop.ps1
 
 # 改了前端或 Rust 之后重跑，并顺带重编 release 客户端（约 2 分钟）
@@ -176,7 +178,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
 **为什么要这一层**：服务端是独立进程（C/S 架构），双击只起客户端必然「连接不上服务」。启动器把这两步合成一次点击。
 **服务端侧是幂等的**——按 9000 端口判活，开几个窗口都只起一份；窗口之间不会互相干扰，因为每个窗口有独立的本地档案。
 
-服务端是无窗口后台进程，**关掉客户端窗口它仍在监听 9000**。要彻底收起，运行 `%LOCALAPPDATA%\PeerLine\stop.vbs`（先优雅关客户端，再停服务端）。
+服务端是无窗口后台进程，**关掉客户端窗口它仍在监听 9000**。要彻底收起，运行 `%LOCALAPPDATA%\Cheers\stop.vbs`（先优雅关客户端，再停服务端）。
 
 日志：`%LOCALAPPDATA%\PeerLineData\launcher.log`（启动/停止过程）、`server-9000.log`（服务端输出，**由服务端自己落盘**，每次启动覆盖，文件名带端口以区分验收脚本自起的 9100/9200 实例）。
 
@@ -217,7 +219,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
 | `npm audit` 的告警只复核等级、未升级 | 告警集中在构建期依赖（Vite 生态的传递依赖），不进入产物、不接触运行时数据；升级需重跑整条构建与打包链，按"先复核可利用性、再决定升级时机"处理 |
 | 多窗口是「多实例 + 独立档案」，不是同一实例内的多窗口 | 点一次图标开一个窗口，按 `w1`…`w5` 分配独立的本地库、证书与 WebView2 目录（最多 6 个）。同一账号不能在两处同时登录（token 单发，后登录顶掉前者）；「把某个会话单独开到新窗口」未实现 |
 | 已读回执（`READ(24)`）协议号已留、收发未接线 | 不影响当前功能闭环，留作后续 |
-| 一键启动依赖 Windows 脚本宿主与 PowerShell | 桌面图标经 `wscript.exe` 调 `launch.ps1`；被组策略禁用脚本时退回命令行：先 `dotnet run --project server` 再双击 `PeerLine.exe` |
+| 一键启动依赖 Windows 脚本宿主与 PowerShell | 桌面图标经 `wscript.exe` 调 `launch.ps1`；被组策略禁用脚本时退回命令行：先 `dotnet run --project server` 再双击 `Cheers.exe` |
 
 ## 路线图
 
