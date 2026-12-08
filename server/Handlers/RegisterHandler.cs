@@ -16,7 +16,7 @@ namespace Peerline.Server.Handlers;
 /// 不需要真实 socket 与写队列。
 ///
 /// <para>
-/// <c>username</c> 是**服务端分配的编号**（`U-2026-0001`），客户端必须先取号
+/// <c>username</c> 是**服务端分配的编号**（`202600001`），客户端必须先取号
 /// （`ALLOC_ACCOUNT(72)`）才能发本帧——因为 stage1 的盐由用户名派生。
 /// 自选用户名一律按格式非法拒绝：编号的语义是"按编号加好友"的唯一寻址方式，
 /// 放进任意字符串就等于把编号体系架空。
@@ -35,7 +35,7 @@ internal static class RegisterHandler
 
         if (!AccountNumber.IsValid(username))
         {
-            return Fail(ErrorCodes.InvalidInput, "账号编号格式非法（应为 U-年份-序号，由服务端分配）");
+            return Fail(ErrorCodes.InvalidInput, "账号编号格式非法（应为四位年 + 五位序号，由服务端分配）");
         }
 
         if (nickname.Length is < 1 or > 24)

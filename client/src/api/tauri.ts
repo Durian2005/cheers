@@ -103,7 +103,7 @@ export interface AuthOutcome {
   code?: string
   message?: string
   /**
-   * **注册时服务端分配的账号编号**（`U-2026-0001`）。
+   * **注册时服务端分配的账号编号**（`202600001`）。
    *
    * 这是用户唯一能用来登录的东西——注册页不再让他自选用户名。
    * 注册失败时也可能带回（号已分配、但注册被拒，会跳号），界面要据此说清。
@@ -237,6 +237,8 @@ export type Relation = 'none' | 'friend' | 'pending_out' | 'pending_in'
 
 export interface SearchItem {
   userId: string
+  /** 对方账号编号（`202600001`）。老服务端不下发时为 undefined，界面只显示昵称。 */
+  username?: string
   nickname: string
   avatar?: string
   relation: Relation

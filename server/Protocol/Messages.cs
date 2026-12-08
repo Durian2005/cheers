@@ -50,11 +50,14 @@ public enum Relation
 }
 
 /// <summary>搜索结果项。</summary>
+/// <param name="Username">对方账号编号（<c>202600001</c> 这种）。昵称可重名、<c>UserId</c> 是 ObjectId，
+/// 只有编号能让人核对"是不是这个人"；老客户端不读它。</param>
 public sealed record SearchItem(
     [property: JsonPropertyName("userId")] string UserId,
     [property: JsonPropertyName("nickname")] string Nickname,
     [property: JsonPropertyName("relation")] Relation Relation,
-    [property: JsonPropertyName("avatar")] string? Avatar = null);
+    [property: JsonPropertyName("avatar")] string? Avatar = null,
+    [property: JsonPropertyName("username")] string? Username = null);
 
 // ---------------------------------------------------------------------------
 // 控制通道（客户端 ↔ 服务端，type 1–19）
@@ -82,7 +85,10 @@ public sealed record LoginOk(
     [property: JsonPropertyName("token")] string Token,
     [property: JsonPropertyName("nickname")] string Nickname,
     [property: JsonPropertyName("avatar")] string? Avatar = null,
-    [property: JsonPropertyName("signature")] string? Signature = null) : IMessage
+    [property: JsonPropertyName("signature")] string? Signature = null,
+    // 自己的账号编号。编号只在注册那一刻下发过一次，之后客户端一个字节都不持有它，
+    // 而 userId 是 ObjectId（用户看等于看乱码）——不回显这一格，用户就永远看不到自己的号。
+    [property: JsonPropertyName("username")] string? Username = null) : IMessage
 {
     /// <inheritdoc/>
     [JsonIgnore]

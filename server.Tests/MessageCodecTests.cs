@@ -147,7 +147,7 @@ public sealed class MessageCodecTests
         MessageType.ProfileUpdate => new ProfileUpdate("新昵称", "新签名", "a4"),
         MessageType.ProfileUpdated => new ProfileUpdated(true, null, null, new ProfileUser("新昵称", "a4", "新签名")),
         MessageType.AllocAccount => new AllocAccount(),
-        MessageType.AllocAccountOk => new AllocAccountOk("U-2026-0001"),
+        MessageType.AllocAccountOk => new AllocAccountOk("202600001"),
         MessageType.ChangePassword => new ChangePassword("pbkdf2$100000$c2FsdA==$aGFzaA==", "pbkdf2$100000$c2FsdA==$aGFzaA=="),
         MessageType.ChangePasswordResult => new ChangePasswordResult(false, 1001, "旧密码不正确"),
 

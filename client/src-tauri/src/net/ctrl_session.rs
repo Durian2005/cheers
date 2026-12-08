@@ -94,6 +94,9 @@ pub enum SessionEvent {
     /// 登录成功。
     LoginOk {
         user_id: String,
+        /// 自己的账号编号（`202600001` 这种）。老服务端不下发时为 `None`，
+        /// 界面显示"未同步"——编号即登录名，没有它用户没法告诉别人自己是谁。
+        username: Option<String>,
         nickname: String,
         avatar: Option<String>,
         /// 个性签名。设置页要用它回显当前值（否则用户看不到自己写过什么，
@@ -469,6 +472,7 @@ async fn run(
                 mut stream,
                 rtt_ms,
                 user_id,
+                username,
                 nickname,
                 avatar,
                 signature,
@@ -477,6 +481,7 @@ async fn run(
                 let _ = events.send(SessionEvent::Rtt(rtt_ms));
                 let _ = events.send(SessionEvent::LoginOk {
                     user_id,
+                    username,
                     nickname,
                     avatar,
                     signature,
@@ -547,6 +552,7 @@ enum Attempt {
         stream: Box<super::ctrl::TlsStream>,
         rtt_ms: u64,
         user_id: String,
+        username: Option<String>,
         nickname: String,
         avatar: Option<String>,
         signature: Option<String>,
@@ -626,6 +632,7 @@ async fn connect_and_login(addr: &str, trust_path: &PathBuf, credentials: &Crede
                             stream: Box::new(stream),
                             rtt_ms: started.elapsed().as_millis() as u64,
                             user_id: ok.user_id,
+                            username: ok.username,
                             nickname: ok.nickname,
                             avatar: ok.avatar,
                             signature: ok.signature,

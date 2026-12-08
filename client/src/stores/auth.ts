@@ -43,6 +43,12 @@ export interface RegisterOutcome {
 export const useAuthStore = defineStore('auth', () => {
   const phase = ref<AuthPhase>('guest')
   const userId = ref<string | null>(null)
+  /**
+   * 自己的账号编号（`202600001`）。**不等于 `userId`**——后者是服务端 ObjectId，
+   * 只在内部当主键用。编号是用户唯一能对外报出的身份，设置页要显示它。
+   * 老服务端不下发时为 null，界面显示"未同步"。
+   */
+  const accountNumber = ref<string | null>(null)
   const nickname = ref<string | null>(null)
   const avatar = ref<string | null>(null)
   /** 个性签名（`LOGIN_OK` 下发，T4.6）。设置页用它回显当前值。 */
@@ -67,6 +73,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function clearIdentity(): void {
     userId.value = null
+    accountNumber.value = null
     nickname.value = null
     avatar.value = null
     signature.value = null
@@ -105,6 +112,7 @@ export const useAuthStore = defineStore('auth', () => {
       const data = payload as {
         ok: boolean
         userId?: string
+        username?: string
         nickname?: string
         avatar?: string
         signature?: string
@@ -119,6 +127,7 @@ export const useAuthStore = defineStore('auth', () => {
         loginError.value = null
         securityError.value = null
         userId.value = data.userId ?? null
+        accountNumber.value = data.username ?? null
         nickname.value = data.nickname ?? null
         avatar.value = data.avatar ?? null
         signature.value = data.signature ?? null
@@ -225,6 +234,7 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     phase,
     userId,
+    accountNumber,
     nickname,
     avatar,
     signature,

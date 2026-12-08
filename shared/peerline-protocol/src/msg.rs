@@ -69,6 +69,12 @@ pub enum Relation {
 #[serde(rename_all = "camelCase")]
 pub struct SearchItem {
     pub user_id: String,
+    /// 对方账号编号（`202600001` 这种）。
+    ///
+    /// 昵称可重名、`user_id` 是 ObjectId 乱码，只有编号能让人核对"是不是这个人"。
+    /// 老服务端不下发时为 `None`，界面退化成只显示昵称。
+    #[serde(default)]
+    pub username: Option<String>,
     pub nickname: String,
     #[serde(default)]
     pub avatar: Option<String>,
@@ -92,6 +98,13 @@ pub struct Login {
 #[serde(rename_all = "camelCase")]
 pub struct LoginOk {
     pub user_id: String,
+    /// 自己的账号编号（`202600001` 这种）。
+    ///
+    /// 编号只在注册那一刻下发过一次，之后客户端一个字节都不持有它；而 `user_id` 是
+    /// ObjectId，给用户看等于看乱码。登录是本机唯一已知"我是谁"的时刻，因此回显在这里。
+    /// 缺省表示老服务端未下发，界面显示"未同步"，不影响登录本身。
+    #[serde(default)]
+    pub username: Option<String>,
     pub token: String,
     pub nickname: String,
     #[serde(default)]
@@ -701,6 +714,7 @@ mod tests {
             }),
             ControlMsg::LoginOk(LoginOk {
                 user_id: "u1".into(),
+                username: Some("202600001".into()),
                 token: "t".into(),
                 nickname: "一号".into(),
                 avatar: None,
@@ -735,6 +749,7 @@ mod tests {
             ControlMsg::FriendSearchResult(FriendSearchResult {
                 items: vec![SearchItem {
                     user_id: "u3".into(),
+                    username: Some("202600003".into()),
                     nickname: "四号".into(),
                     avatar: None,
                     relation: Relation::PendingIn,

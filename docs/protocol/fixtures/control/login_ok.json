@@ -2,6 +2,7 @@
   "type": 2,
   "body": {
     "userId": "u_1001",
+    "username": "202600001",
     "token": "tok_demo",
     "nickname": "Alice",
     "avatar": "a3",

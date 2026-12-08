@@ -25,7 +25,7 @@ type Tab = 'login' | 'register'
 const tab = ref<Tab>('login')
 
 const serverAddr = ref(conn.addr)
-/** 登录用的账号编号（服务端分配，如 `U-2026-0001`）。注册时不需要它。 */
+/** 登录用的账号编号（服务端分配，如 `202600001`）。注册时不需要它。 */
 const username = ref('')
 const password = ref('')
 const confirmPassword = ref('')
@@ -83,7 +83,7 @@ const registerNotice = computed(() =>
   auth.registeredUsername ? `注册成功，你的账号编号：${auth.registeredUsername}` : null,
 )
 
-/** 复制编号：编号是一串带连字符的字符，手抄容易错位，给他一键复制。 */
+/** 复制编号：9 位数字手抄时极易漏位错位，给一键复制。 */
 const copied = ref(false)
 async function copyAccount(): Promise<void> {
   const value = auth.registeredUsername
@@ -294,7 +294,7 @@ function onSubmit(): void {
                 type="text"
                 spellcheck="false"
                 autocomplete="username"
-                placeholder="U-2026-0001"
+                placeholder="202600001"
                 @input="clearError('username')"
               />
               <span v-if="fieldErrors.username" class="field-error">{{ fieldErrors.username }}</span>

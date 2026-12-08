@@ -22,24 +22,26 @@ public sealed class LoginHandlerIntegrationTests
         var issuer = new TokenIssuer();
         try
         {
-            var stage1 = PasswordHasherTests.DeriveStage1("demo_a", "Demo#2026");
+            var stage1 = PasswordHasherTests.DeriveStage1("202609001", "Demo#2026");
 
-            // 演示账号是编号体系上线**之前**的历史账号（`demo_a` 不是 `U-年份-序号` 形态）。
-            // 这里自己播种而不是依赖 init-db.js 跑过：测试不该依赖外部脚本的执行次序；
-            // 顺带把「旧账号名仍能登录」这条兼容性钉住——归一化只对编号形态转大写，
-            // 若哪天改成一律 ToUpperInvariant，`demo_a` 会变成 `DEMO_A` 查不到，这条立刻红。
-            if (await store.FindByUsernameAsync("demo_a") is null)
+            // 演示账号（202609001 / `Demo#2026`）在 init-db.js 里以确定性常量播种；
+            // 这里自己播种而不是依赖脚本跑过：测试不该依赖外部脚本的执行次序。
+            //
+            // 编号改版后演示账号也带号了（`202609001`，9 万段避开正常分配），
+            // "编号体系上线前那种非编号账号仍能登录"的兼容性由
+            // `AllocAccountHandlerTests.归一化_只对编号形态转大写` 覆盖——那条不需要真库。
+            if (await store.FindByUsernameAsync("202609001") is null)
             {
                 await store.InsertAsync(new UserRecord
                 {
-                    Username = "demo_a",
+                    Username = "202609001",
                     Nickname = "演示甲",
                     PasswordHash = PasswordHasher.SecondHash(stage1),
                     CreatedAt = DateTime.UtcNow,
                 });
             }
 
-            var result = await LoginHandler.HandleAsync(store, issuer, new Login("demo_a", stage1));
+            var result = await LoginHandler.HandleAsync(store, issuer, new Login("202609001", stage1));
 
             var ok = Assert.IsType<LoginOk>(result);
             Assert.Equal("演示甲", ok.Nickname);

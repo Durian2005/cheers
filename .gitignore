@@ -50,3 +50,5 @@ __pycache__/
 /docs/交付/
 # 文件名含真名的素材图：仓库是公开的，一张都不该进
 /*.png
+# 账号编号迁移用的明文口令文件，只应存在于本机，跑完即删
+scripts/.migrate-secrets.json

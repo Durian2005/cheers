@@ -592,9 +592,9 @@ async function main() {
     A = await newClient('a', 9601)
 
     // 未注册账号：服务端明确拒绝，且错误落在表单级错误行里。
-    // 编号必须是合法形态（U-年份-序号），否则本地校验先拦，
+    // 编号必须是合法形态（四位年 + 五位以上序号），否则本地校验先拦，
     // 测的就不是"服务端拒绝未注册者"了。
-    await submitForm(A.cdp, '登录', 'U-2026-999999', 'Whatever123', null)
+    await submitForm(A.cdp, '登录', '2026999999', 'Whatever123', null)
     const unknownErr = await waitFormError(A.cdp, 15000)
     check(
       '未注册账号登录被拒（有错误提示）',
@@ -627,7 +627,7 @@ async function main() {
     check('B 注册并登录', true)
 
     // 搜未注册用户：结果为空，且不报错
-    const empty = await searchUser(A.cdp, 'U-2026-999999', null)
+    const empty = await searchUser(A.cdp, '2026999999', null)
     check('搜未注册用户结果为空', Array.isArray(empty) && empty.length === 0, JSON.stringify(empty))
 
     // 搜自己：服务端结果**永远排除自己**（FR-F1），UI 层的防呆是"根本搜不到自己"

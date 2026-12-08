@@ -45,7 +45,7 @@ internal static class FriendSearchHandler
         var keyword = AccountNumber.Normalize(message.Keyword ?? string.Empty);
 
         // 空关键词不查库：`^` + 空串等于全表扫描，一个空请求就能把整张 users 拉出来。
-        // 超长同样直接回空——编号最长十几位（`U-2026-0001`），超过上限必然无匹配。
+        // 超长同样直接回空——编号最长十几位（`202600001`），超过上限必然无匹配。
         if (keyword.Length == 0 || keyword.Length > MaxKeywordLength)
         {
             return new FriendSearchResult([]);
@@ -70,7 +70,7 @@ internal static class FriendSearchHandler
             .ConfigureAwait(false);
 
         var items = others
-            .Select(u => new SearchItem(u.UserId, u.Nickname, relations[u.UserId], u.Avatar))
+            .Select(u => new SearchItem(u.UserId, u.Nickname, relations[u.UserId], u.Avatar, u.Username))
             .ToArray();
 
         return new FriendSearchResult(items);

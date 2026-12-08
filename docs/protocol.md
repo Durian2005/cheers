@@ -61,7 +61,7 @@ loop:
 | type | 方向 | 名称 | payload |
 |---|---|---|---|
 | 1 | C→S | `LOGIN` | `{username, passwordHash}` |
-| 2 | S→C | `LOGIN_OK` | `{userId, token, nickname, avatar, signature}` |
+| 2 | S→C | `LOGIN_OK` | `{userId, username, token, nickname, avatar, signature}` |
 | 3 | S→C | `LOGIN_ERR` | `{code, message}` |
 | 4 | C→S | `REGISTER` | `{username, passwordHash, nickname}`；`username` 必须是 `73` 刚分配到的编号 |
 | 5 | S→C | `REGISTER_RESULT` | `{ok, code, message}` |
@@ -69,7 +69,7 @@ loop:
 | 7 | C→S | `FRIEND_LIST_REQ` | `{}` |
 | 8 | S→C | `FRIEND_LIST` | `{items:[{userId,nickname,avatar,signature,online}]}` |
 | 9 | C→S | `FRIEND_SEARCH` | `{keyword}` |
-| 10 | S→C | `FRIEND_SEARCH_RESULT` | `{items:[{userId,nickname,avatar,relation}]}` |
+| 10 | S→C | `FRIEND_SEARCH_RESULT` | `{items:[{userId,username,nickname,avatar,relation}]}` |
 | 11 | C→S | `FRIEND_ADD` | `{toUserId, message}` |
 | 12 | S→C | `FRIEND_REQ` | `{fromUserId, nickname, message}` |
 | 13 | C→S | `FRIEND_ACCEPT` | `{fromUserId}` |
@@ -134,7 +134,7 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 | 70 | C→S | `PROFILE_UPDATE` | `{nickname?, signature?, avatar?}` | 改昵称 / 签名 / 内置头像 |
 | 71 | S→C | `PROFILE_UPDATED` | `{ok, code?, message?, user?}` | 告知结果，并回传落库后的完整资料 |
 | 72 | C→S | `ALLOC_ACCOUNT` | `{}` | 注册前必须先拿到编号，见下 |
-| 73 | S→C | `ALLOC_ACCOUNT_OK` | `{username}` | 分配到的账号编号，形如 `U-2026-0001` |
+| 73 | S→C | `ALLOC_ACCOUNT_OK` | `{username}` | 分配到的账号编号，形如 `202600001` |
 | 74 | C→S | `CHANGE_PASSWORD` | `{oldStage1, newStage1}` | 已登录用户改密码，先验旧密码 |
 | 75 | S→C | `CHANGE_PASSWORD_RESULT` | `{ok, code?, message?}` | 告知结果；成功后该用户的 token 作废 |
 
@@ -148,12 +148,16 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 
 - `72` 与 `LOGIN`/`REGISTER`/`PING` 同属"未认证连接允许出现的帧"（§3 守卫白名单），
   否则新客户端连号都取不到。
-- 服务端用 `counters` 集合的 `$inc` 原子分配，格式 `U-<四位年>-<四位序号>`（超过 9999 自然变五位），
+- 服务端用 `counters` 集合的 `$inc` 原子分配，格式 `YYYYNNNNN`（四位年 + 五位序号，
+  如 `202600001`；单年超过 99999 时序号自然变六位，总长随之为 10），
   序号**按年重置**。并发取号不会撞号，这正是不能用"查 count 再 +1"的原因。
 - **取号不等于注册成功**：分配后昵称/密码校验失败、或用户直接关窗，该号作废（跳号）。
   编号不要求连续，只要求唯一；为此把"分配"与"落库"拆开，比让注册帧先占位再回滚干净。
-- `REGISTER` 只接受 `U-\d{4}-\d{4,}` 形态的 `username`，自选用户名一律 `1007`——
+- `REGISTER` 只接受 `\d{9,}` 形态的 `username`，自选用户名一律 `1007`——
   编号的唯一性与"按编号加好友"的语义都依赖这条。
+  上一条正则宽到这程度是因为**序号会溢出五位**，收紧成 `\d{9}` 会让第 100000 个账号注册失败。
+- **编号变更后旧号仍可登录**：`LOGIN` 与 `FRIEND_SEARCH` 不校验形态（只做归一化），
+  所以 `account-number.js` 迁移前后的编号在同一套服务端上都能用；校验形态只发生在 `REGISTER`。
 - `ALLOC_ACCOUNT` 无应答超时重试：客户端失败即整体失败，重试会白拿一个号。
 
 **改密码（74 → 75）**：
@@ -199,6 +203,12 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
   当前值，否则用户看不到自己写过什么，一保存就把签名覆盖成空串。加在这条帧而不是新开
   `PROFILE_GET`，因为登录是本机唯一已知"我是谁"的时刻，为一格回显加一帧不划算。
   老客户端不读这个字段、老服务端不下发它，两侧都按"未设置"处理。
+- `LOGIN_OK` 自编号改版起带 `username`（账号编号）。同样是"回显"，但理由比签名更硬：
+  **编号只在注册那一刻下发过一次**，之后客户端一个字节都不持有它；而 `userId` 是
+  ObjectId（24 位十六进制），拿给用户看等于看乱码。编号即登录名，用户随时可能被问
+  "你号码多少"，没有这一格就只能重装注册。`FRIEND_SEARCH_RESULT` 的 `username` 同理：
+  搜人时显示编号，才能核对"是不是这个人"——昵称可重名，编号不能。
+  两侧都按可选字段处理：老服务端不下发时客户端显示"未同步"，不阻塞登录。
 
 ## 4. P2P 通道（客户端 ↔ 客户端，type 20–49）
 

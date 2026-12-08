@@ -34,30 +34,31 @@ const client = db.getSiblingDB(CLIENT_DB);
  * 任何人拿这份脚本都能逐字节重算出这些常量——演示账号本就只有演示价值，这正是想要的性质。
  * 复算方式（node -e 与 python 各一份）见提交说明；两套实现输出逐字符一致。
  */
-// 落库值：对上面整串再做一次 PBKDF2 的结果（demo_a 旧常量是一段式格式，2026-11-29 修正，见 M1.md T1.0）
+// 落库值：对上面整串再做一次 PBKDF2 的结果（编号改版后按 `202609001` 重算，
+// 盐B 仍按 `peerline:stage2:` + 编号确定性派生，脚本才可逐字节复算）
 const DEMO_PASSWORD_HASH_A =
-  'pbkdf2$10000$G20VFVoyXOOKNCOhH9lbqg==$LIb6v+DK7KGTnRqKLy5GP3L0iKUtyHsGA/rvotgo38s=';
+  'pbkdf2$10000$OSyfrfhfXiAHX9qCXmbKhg==$bhu5GAK3D59wdLUJaLLtvBy2ozWsp6XhGYRFlFFf06U=';
 const DEMO_PASSWORD_HASH_B =
-  'pbkdf2$10000$NtZDGWTFbHNfnzL+E1cNTA==$3qwqpTJSnvA4puMQ7yC99/RJd7TnL2ZpOYz/BojRTT0=';
+  'pbkdf2$10000$cX5sTmR6IkjG03ZCyG0C5w==$f49GWiP4mfoAWRj2uWaNLnTYm9jTO+BCIuV6QKZIKi8=';
 
 // 期望的客户端一段式整串（不落库，仅作对拍基准）：
 // 客户端登录时用确定性盐派生出的 stage1 应与这里的值逐字符相同，
 // 服务端对它二次哈希后应恰好等于上面对应的落库值——三条常量构成一条可独立验证的链。
 const DEMO_STAGE1_A =
-  'pbkdf2$10000$X52Ck5RqWH+wMQYIrx/sxw==$BOvyliuAauNfFyRZfx7VPEnQoNjkLC0S0XZixm/Zwp8=';
+  'pbkdf2$10000$UAxq3xtjbFqsqFPcYFZiQw==$T9z6a4Vnn7nLBSB7hmznsnUn/d9o1m+CMNwiMT2nSOc=';
 const DEMO_STAGE1_B =
-  'pbkdf2$10000$OVbVWwU0z1Lhiy7WhRb7Pg==$RKdliW6bY9m6/rcV+p8SCNM9ocXyyLYG2KsCSWSVxLM=';
+  'pbkdf2$10000$cdwYHmZV55sj/BUYBmF3kA==$f3Mf+8MzFIbVcou02HFT2ufJOdrgL5ey3GwN4C2z8Uk=';
 
 const DEMO_USERS = [
   {
-    username: 'demo_a',
+    username: '202609001',
     nickname: '演示甲',
     signature: '离线也挡不住我发消息',
     avatar: 'a1',
     passwordHash: DEMO_PASSWORD_HASH_A,
   },
   {
-    username: 'demo_b',
+    username: '202609002',
     nickname: '演示乙',
     signature: '服务端看不见我们聊什么',
     avatar: 'a2',

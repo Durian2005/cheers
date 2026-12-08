@@ -53,6 +53,7 @@ pub fn spawn_forwarder(
 
                 SessionEvent::LoginOk {
                     user_id,
+                    username,
                     nickname,
                     avatar,
                     signature,
@@ -69,6 +70,8 @@ pub fn spawn_forwarder(
                         json!({
                             "ok": true,
                             "userId": user_id,
+                            // 编号是用户唯一能对外报出的身份，前端要拿它显示在设置页。
+                            "username": username,
                             "nickname": nickname,
                             "avatar": avatar,
                             "signature": signature,

@@ -183,6 +183,7 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                             (
                                 ControlMsg::LoginOk(LoginOk {
                                     user_id: "u_test_1".to_owned(),
+                                    username: Some("202600001".to_owned()),
                                     // token 格式随意：M1 服务端只签发不校验，测试也不校验。
                                     token: "t".repeat(64),
                                     nickname: "测试甲".to_owned(),
@@ -613,6 +614,7 @@ async fn 好友搜索请求_按期待类型拿到应答() {
             ControlMsg::FriendSearchResult(FriendSearchResult {
                 items: vec![SearchItem {
                     user_id: "u_2".to_owned(),
+                    username: Some("202600002".to_owned()),
                     nickname: "乙方".to_owned(),
                     avatar: None,
                     relation: Relation::None,

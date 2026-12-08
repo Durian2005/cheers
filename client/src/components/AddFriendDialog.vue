@@ -108,7 +108,7 @@ function close(): void {
         <input
           v-model="keyword"
           type="text"
-          placeholder="输入对方的完整用户名"
+          placeholder="输入对方的账号编号，如 202600001"
           autofocus
           @input="onInput"
         />
@@ -126,7 +126,7 @@ function close(): void {
           没有找到「{{ keyword.trim() }}」，确认一下拼写
         </p>
 
-        <p v-else-if="keyword.trim().length === 0" class="hint">输入用户名开始搜索</p>
+        <p v-else-if="keyword.trim().length === 0" class="hint">输入账号编号开始搜索</p>
 
         <div
           v-for="entry in friend.searchEntries"
@@ -139,6 +139,8 @@ function close(): void {
           </span>
           <span class="meta">
             <span class="name">{{ entry.nickname }}</span>
+            <!-- 昵称可以重名，编号不会：搜到人时把编号摆出来才能核对是不是同一个 -->
+            <span v-if="entry.username" class="number">{{ entry.username }}</span>
           </span>
 
           <!-- 展开态：验证消息 + 发送 -->
@@ -313,6 +315,16 @@ function close(): void {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  display: block;
+}
+
+/* 编号与昵称同宽显示：编号是 9 位定长数字，等宽字体才不会跳字 */
+.number {
+  display: block;
+  font-family: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  letter-spacing: 0.04em;
 }
 
 /* 行内展开：输入框 + 发送 + 取消，占满剩余宽度 */

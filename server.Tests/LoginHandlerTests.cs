@@ -38,6 +38,10 @@ public sealed class LoginHandlerTests
         Assert.Matches("^[0-9a-f]{64}$", ok.Token);           // 32 字节 → 64 小写 hex
         Assert.Equal("格蕾丝", ok.Nickname);
         Assert.Null(ok.Avatar);
+        // 编号必须回显：它是用户唯一能对外报出的身份，而 userId 是 ObjectId（看等于看乱码）。
+        // 这条断言存在的意义就是防止哪天有人"清理"掉这个字段。
+        Assert.Equal(TestAccounts.Number("grace_1"), ok.Username);
+        Assert.True(AccountNumber.IsValid(ok.Username!));
         Assert.Equal(1, store.TouchCalls);                     // lastLoginAt 已刷新
         Assert.True(issuer.TryGetUserId(ok.Token, out var owner));
         Assert.Equal(ok.UserId, owner);                        // token 登记归属

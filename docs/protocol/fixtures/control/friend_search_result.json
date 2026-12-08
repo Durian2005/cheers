@@ -4,6 +4,7 @@
     "items": [
       {
         "userId": "u_1002",
+        "username": "202600002",
         "nickname": "Bob",
         "avatar": null,
         "relation": "pending_in"

@@ -32,12 +32,12 @@ internal static class MongoTestSupport
     }
 
     /// <summary>
-    /// 随机账号编号：形如 `U-2026-384729`（序号取 6 位随机数）。
+    /// 随机账号编号：形如 `202638472`（四位年 + 五位随机序号）。
     /// </summary>
     /// <remarks>
-    /// 用编号而不是可读名：注册现在只接受服务端分配的编号形态（`U-年份-序号`）。
-    /// 序号落在 100000+ 段，不与真实分配（从 0001 递增）重叠，也不会留下可预测的测试垃圾。
+    /// 用编号而不是可读名：注册只接受服务端分配的编号形态（`年月日式九位数字`）。
+    /// 序号落在 10000+ 段，不与真实分配（从 00001 递增）重叠，也不会留下可预测的测试垃圾。
     /// </remarks>
     public static string UniqueAccountNumber()
-        => AccountNumber.Format(2026, Random.Shared.Next(100_000, 999_999));
+        => AccountNumber.Format(2026, Random.Shared.Next(10_000, 99_999));
 }

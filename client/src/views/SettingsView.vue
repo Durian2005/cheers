@@ -33,6 +33,24 @@ const auth = useAuthStore()
 const settings = useSettingsStore()
 const chat = useChatStore()
 
+/**
+ * 账号编号是只读的：由服务端分配，且是口令盐的派生输入——改它等于换一个账号。
+ * 这里只负责"看得见 + 抄得走"，没有任何修改入口。
+ */
+const copiedNumber = ref(false)
+async function copyAccountNumber(): Promise<void> {
+  const value = auth.accountNumber
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    copiedNumber.value = true
+    window.setTimeout(() => (copiedNumber.value = false), 1500)
+  } catch {
+    // 剪贴板被拒（权限/非安全上下文）时不做兜底弹窗：编号已经在页面上，手动选中即可。
+    copiedNumber.value = false
+  }
+}
+
 type TabKey = 'profile' | 'security' | 'appearance' | 'message' | 'about'
 
 const tab = ref<TabKey>('profile')
@@ -508,6 +526,25 @@ onMounted(async () => {
       <div class="panel-body">
         <!-- ---------- 个人资料 ---------- -->
         <template v-if="tab === 'profile'">
+          <!-- 编号放在最前面：这是用户最先想找的东西（加好友、报号），不该埋在页面底部 -->
+          <div class="block">
+            <p class="label">账号编号</p>
+            <div class="account-row">
+              <span class="account-number mono selectable">{{ auth.accountNumber || '未同步' }}</span>
+              <button
+                v-if="auth.accountNumber"
+                class="btn"
+                type="button"
+                @click="copyAccountNumber"
+              >
+                {{ copiedNumber ? '已复制' : '复制' }}
+              </button>
+            </div>
+            <p class="hint">
+              这串编号就是你的登录名，由服务端分配、不能修改。好友搜这个号码就能找到你。
+            </p>
+          </div>
+
           <div class="block">
             <p class="label">头像</p>
 
@@ -968,6 +1005,18 @@ onMounted(async () => {
 
 .label-row .label {
   margin-bottom: 0;
+}
+
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+
+.account-number {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  letter-spacing: 0.08em;
 }
 
 .value {

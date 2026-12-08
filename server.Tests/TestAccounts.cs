@@ -24,7 +24,10 @@ internal static class TestAccounts
     /// <summary>把可读账号名映射成编号；已经是编号形态的直接返回。</summary>
     public static string Number(string name)
     {
-        if (name.StartsWith("U-", StringComparison.Ordinal))
+        // 「已经是编号」要同时认新形态（202600001）和改版前的 U-2026-0001：
+        // 只认后者的话，把新编号传进来会被当成可读名重新映射一次，
+        // 于是注册用了 A 号、断言查的却是 B 号，表现为莫名其妙的 NullReference。
+        if (AccountNumber.IsValid(name) || name.StartsWith("U-", StringComparison.Ordinal))
         {
             return name;
         }

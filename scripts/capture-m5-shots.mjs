@@ -43,7 +43,7 @@ const SERVER_PORT = Number(SERVER_BIND.split(':').pop())
 const STAMP = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
 /**
  * 昵称按"真实用户"取：截图会出现在交付文档里，`shotb2026...` 这种脚手架名字一眼就露馅。
- * **账号编号不在这里**——它由服务端分配（`U-2026-0001`），注册后从成功横幅里读。
+ * **账号编号不在这里**——它由服务端分配（`202600001`），注册后从成功横幅里读。
  */
 const PASS = 'Passw0rd!2026'
 let USER_A = ''
@@ -684,7 +684,7 @@ try {
   await A.cdp.eval(`(() => {
     const H = window.__shot
     H.fill(H.byLabel('服务端地址'), ${JSON.stringify(SERVER_ADDR)})
-    H.fill(H.byLabel('账号编号'), 'U-2026-0001')
+    H.fill(H.byLabel('账号编号'), '202600001')
     H.fill(H.byLabel('密码'), ${JSON.stringify(PASS)})
     return true
   })()`)

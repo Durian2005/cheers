@@ -48,10 +48,12 @@ pub const STAGE1_LEN: usize = 32;
 /// 确定性盐A 的前缀（D5：`SHA-256("peerline:" + username)` 前 16 字节）。
 pub const SALT_PREFIX: &str = "peerline:";
 
-/// 账号编号规则（与服务端 `AccountNumber` 一致，protocol §3.3）：`U-<四位年>-<四位以上序号>`。
+/// 账号编号规则（与服务端 `AccountNumber` 一致，protocol §3.3）：
+/// 当前形态是 `<四位年><五位序号>`（`202600001`），改版前的 `U-<四位年>-<四位序号>` 仍在库里。
 ///
-/// 客户端**不生成**编号，只负责识别形态与大小写归一化：编号是服务端用 `counters` 原子分配的。
-const ACCOUNT_MIN_LEN: usize = 11; // U-2026-0001
+/// 客户端**不生成**编号，只负责识别**旧形态**与大小写归一化：编号是服务端用 `counters` 原子分配的。
+/// 新编号是纯数字，没有任何归一化动作可用，所以这里只需要认得出旧形态。
+const LEGACY_ACCOUNT_MIN_LEN: usize = 11; // U-2026-0001
 
 /// 密码明文最小长度（本地校验；服务端不校验明文，只认 stage1 格式）。
 pub const PASSWORD_MIN: usize = 8;
@@ -145,12 +147,15 @@ pub fn derive_stage1(username: &str, password: &str) -> String {
     )
 }
 
-/// 形如 `u-2026-0001` 的账号编号（大小写不敏感）。序号至少 4 位，与协议 §3.3 一致。
+/// 形如 `u-2026-0001` 的账号编号（大小写不敏感）。序号至少 4 位。
+///
+/// 只用于识别**改版前**的形态：新编号（`202600001`）是纯数字，没有大小写问题，
+/// 不需要任何转换。这个判断保留是因为存量账号未迁移时仍要靠它把 `u-` 转成大写。
 ///
 /// 手写字节判断而不引 `regex`：只需要一次形态识别，为它拉一个正则库不划算。
 fn looks_like_account(value: &str) -> bool {
     let bytes = value.as_bytes();
-    if !value.is_ascii() || bytes.len() < ACCOUNT_MIN_LEN {
+    if !value.is_ascii() || bytes.len() < LEGACY_ACCOUNT_MIN_LEN {
         return false;
     }
 

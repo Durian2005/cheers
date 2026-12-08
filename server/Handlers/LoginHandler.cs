@@ -66,7 +66,14 @@ internal static class LoginHandler
         }
 
         await store.TouchLastLoginAsync(user.Username, DateTime.UtcNow, cancellationToken).ConfigureAwait(false);
-        return new LoginOk(user.UserId, issuer.Issue(user.UserId), user.Nickname, user.Avatar, user.Signature);
+        // username 一并回显：编号只在注册时下发过一次，不回显用户就再也看不到自己的号。
+        return new LoginOk(
+            user.UserId,
+            issuer.Issue(user.UserId),
+            user.Nickname,
+            user.Avatar,
+            user.Signature,
+            user.Username);
     }
 
     /// <summary>
