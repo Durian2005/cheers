@@ -422,13 +422,18 @@ impl LocalStore {
     }
 
     /// 会话列表，按最后消息时间倒序。
+    ///
+    /// **排除 `peerId == ownerId` 的记录**：那不该存在，但换账号登录后会出现——
+    /// 本地库按窗口档案（`im_client`）存、不按账号隔离，上一个账号的会话会留在库里；
+    /// 用户点进去就以自己的身份写入一条"和自己在聊"的会话，界面上是一串 userId
+    /// 加一句"离线 · 消息会排队"。宁可在这里挡掉，也不要把脏数据摆给用户看。
     pub async fn list_conversations(
         &self,
         owner_id: &str,
     ) -> Result<Vec<ConversationSummary>, StoreError> {
         let mut cursor = self
             .conversations()
-            .find(doc! { "ownerId": owner_id })
+            .find(doc! { "ownerId": owner_id, "peerId": { "$ne": owner_id } })
             .sort(doc! { "lastMsgAt": -1 })
             .await?;
 

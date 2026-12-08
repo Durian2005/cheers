@@ -22,6 +22,7 @@ import {
   onPeerlineEvent,
 } from '../api/tauri'
 import type { ChangePasswordOutcome } from '../api/tauri'
+import { useChatStore } from './chat'
 
 export type AuthPhase = 'guest' | 'authed'
 
@@ -69,6 +70,11 @@ export const useAuthStore = defineStore('auth', () => {
   function backToGuest(): void {
     phase.value = 'guest'
     loginPending.value = false
+    // 回登录页必须连会话缓存一起清：本地库按窗口档案（`im_client`）存、**不按账号隔离**，
+    // 不清的话换账号登录会看到上一个账号的会话列表。实测后果是列表里出现一条对端
+    // 等于自己的会话——点进去还能给自己发消息，标题回退显示一串 userId（好友列表里没有自己）。
+    // 这是主体切换时没丢弃客体副本，不是数据层越权：所有本地查询本来就带 ownerId。
+    useChatStore().clear()
   }
 
   function clearIdentity(): void {
