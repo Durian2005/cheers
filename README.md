@@ -4,7 +4,7 @@
 
 **桌面端点对点即时通信。消息在客户端之间直连传输，服务端只做信令。**
 
-![ci](https://github.com/Durian2005/peerline/actions/workflows/ci.yml/badge.svg)
+![ci](https://github.com/Durian2005/cheers/actions/workflows/ci.yml/badge.svg)
 ![status](https://img.shields.io/badge/status-M4%20complete-brightgreen)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2B-lightgrey)
 ![stack](https://img.shields.io/badge/Rust-Tauri%20v2-orange)
