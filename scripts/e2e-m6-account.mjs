@@ -298,8 +298,8 @@ async function main() {
     /* ===== 准备：注册并登录 ===== */
     USER_A = await submitForm(A.cdp, '注册', '', PASS, '甲')
     USER_B = await submitForm(B.cdp, '注册', '', PASS, '乙')
-    check(`注册 A 拿到编号`, /^U-\d{4}-\d{4,}$/.test(USER_A), USER_A)
-    check(`注册 B 拿到编号`, /^U-\d{4}-\d{4,}$/.test(USER_B), USER_B)
+    check(`注册 A 拿到编号`, /^\d{9,}$/.test(USER_A), USER_A)
+    check(`注册 B 拿到编号`, /^\d{9,}$/.test(USER_B), USER_B)
 
     await submitForm(A.cdp, '登录', USER_A, PASS, '')
     check('A 登录进主界面', !!(await A.cdp.waitFor(`!!document.querySelector('nav.rail')`, 20000)))

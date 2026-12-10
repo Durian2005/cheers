@@ -695,7 +695,7 @@ try {
   await A.cdp.shot('02-register-dark')
   await submitAuth(A.cdp)
   USER_A = await A.cdp.waitFor(`window.__shot.text('.banner code.account')`, 20000)
-  check('A 注册拿到编号', /^U-\d{4}-\d{4,}$/.test(USER_A), String(USER_A))
+  check('A 注册拿到编号', /^\d{9,}$/.test(USER_A), String(USER_A))
 
   await fillAuth(A.cdp, '登录', USER_A, PASS, '')
   await submitAuth(A.cdp)

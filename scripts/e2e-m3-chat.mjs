@@ -459,7 +459,7 @@ async function main() {
       [C, '丙'],
     ]) {
       const account = await submitForm(cli.cdp, '注册', '', PASS, nick)
-      check(`注册 ${nick} 拿到编号`, /^U-\d{4}-\d{4,}$/.test(account), account)
+      check(`注册 ${nick} 拿到编号`, /^\d{9,}$/.test(account), account)
       registered.push([cli, account])
     }
     ;[USER_A, USER_B, USER_C] = registered.map(([, account]) => account)
