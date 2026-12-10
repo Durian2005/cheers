@@ -422,6 +422,13 @@ impl std::fmt::Display for LinkError {
     }
 }
 
+/// 双端同时发起连接、本端被判负后，等对端那条进池的时间。
+///
+/// 3 秒是"够慢的局域网也来得及"与"不能把用户卡在这儿"的折中：
+/// 判负后的那条连接只是握手完成、还没走完 attach，正常几十毫秒就到。
+const DUPLICATE_WAIT_STEPS: u32 = 30;
+const DUPLICATE_WAIT_MS: u64 = 100;
+
 /// 确保到某位好友的 P2P 连接可用：已在线直接复用，否则发起连接并交给会话中心。
 ///
 /// 抽成公共函数是因为有**两个**入口：用户点开会话（`p2p_ensure_session`）、
@@ -451,7 +458,23 @@ pub async fn ensure_link(
             hub.attach(link).await;
             Ok(Some(role))
         }
-        Ok(None) => Ok(None),
+
+        // 本端判负（D2）：自己发起的那条已主动关闭，**对端发起的那条正在路上**。
+        //
+        // 以前这里直接返回 `None`，调用方把「去重」当成了「连不上」：普通消息还能进
+        // 离线队列等补发，闪照按 FR-B11 不许排队，于是被一句「需要对方在线」挡住——
+        // 明明两边都在线，用户看到的就是「闪照发送失败」。等它进池再走：
+        // 正常几十到几百毫秒，等不到才如实回去重。
+        Ok(None) => {
+            for _ in 0..DUPLICATE_WAIT_STEPS {
+                tokio::time::sleep(std::time::Duration::from_millis(DUPLICATE_WAIT_MS)).await;
+                if hub.is_online(friend_id).await {
+                    return Ok(Some(crate::net::p2p::Role::Acceptor));
+                }
+            }
+            Ok(None)
+        }
+
         Err(err) => Err(LinkError::Connect(err)),
     }
 }
@@ -490,6 +513,40 @@ pub async fn p2p_ensure_session(
         }
         Err(LinkError::Identity(detail)) => Ok(P2pReply::failure("identity_unavailable", detail)),
         Err(LinkError::Connect(err)) => Ok(P2pReply::from_error(err)),
+    }
+}
+
+/// 发消息/文件前确保直连可用，**只给不能排队的发送用**（闪照、文件）。
+///
+/// 普通文本不该走这里：它离线时进队列由上线补发，多一次建连尝试只会让"对方不在线"
+/// 的发送变慢。而闪照按 FR-B11 不进队列、文件本来就不排队，连不上就是发不出去。
+///
+/// 返回 `Err((code, message))` 的 code 与 `SendReply` / `FileSendReply` 的码表同一口径。
+async fn ensure_link_for_required_send(
+    state: &AppState,
+    friend_id: &str,
+) -> Result<(), (Option<&'static str>, String)> {
+    if state.hub.is_online(friend_id).await {
+        return Ok(());
+    }
+
+    match ensure_link(&state.session, &state.profile, &state.hub, friend_id).await {
+        // 双连去重时 `ensure_link` 会等对端那条进池；能走到这里说明它已经可用了。
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err((
+            Some("duplicate_connection"),
+            "与对端同时发起了连接，请重试一次".to_owned(),
+        )),
+        Err(LinkError::NotReady) => Err((Some("not_logged_in"), "尚未登录，无法发送".to_owned())),
+        Err(LinkError::Identity(detail)) => Err((Some("identity_unavailable"), detail)),
+        Err(LinkError::Connect(err)) => {
+            // 复用建连那套分类：对方不在线、证书指纹不符、身份不符各有各的话。
+            let reply = P2pReply::from_error(err);
+            Err((
+                reply.code,
+                reply.message.unwrap_or_else(|| "无法建立直连".to_owned()),
+            ))
+        }
     }
 }
 
@@ -577,6 +634,22 @@ pub async fn send_text(
     let friend_id = friend_id.trim().to_owned();
     if friend_id.is_empty() {
         return Ok(SendReply::failure("invalid_target", "目标用户不能为空"));
+    }
+
+    // 闪照不进离线队列（FR-B11），必须真的连上才发得出去。以前这里直接依赖
+    // `hub.send_text` 判断在线，双端同时发起被判负的那一瞬间就会返回
+    // 「闪照需要对方在线」—— 两边明明都在线。这里先确保直连。
+    if burn.unwrap_or(false) {
+        if let Err((code, message)) = ensure_link_for_required_send(state.inner(), &friend_id).await
+        {
+            return Ok(SendReply {
+                ok: false,
+                code,
+                message: Some(message),
+                msg_id: None,
+                status: Some("failed".to_owned()),
+            });
+        }
     }
 
     match state
@@ -1028,6 +1101,20 @@ pub async fn send_file(
             ok: false,
             code: Some("invalid_target"),
             message: Some("目标用户不能为空".to_owned()),
+            msg_id: None,
+            file_id: None,
+            total: None,
+            msg_type: None,
+        });
+    }
+
+    // 文件不排队（大文件与文件闪照都要求对方在线），先确保直连；
+    // 否则双连去重的那一瞬间会告诉用户「对方不在线」，而两边都在线。
+    if let Err((code, message)) = ensure_link_for_required_send(state.inner(), &friend_id).await {
+        return Ok(FileSendReply {
+            ok: false,
+            code,
+            message: Some(message),
             msg_id: None,
             file_id: None,
             total: None,
