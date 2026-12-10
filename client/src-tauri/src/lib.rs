@@ -90,7 +90,8 @@ pub fn run() {
             auth::auth_login,
             auth::auth_logout,
             auth::auth_change_password,
-            auth::auth_last_username
+            auth::auth_last_username,
+            auth::auth_resume
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 应用启动失败：检查 tauri.conf.json 与窗口配置");

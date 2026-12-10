@@ -52,10 +52,14 @@ pub const HEARTBEAT_AFTER: Duration = Duration::from_secs(90);
 pub const MAX_UNANSWERED_PINGS: u32 = 2;
 
 /// 对前端可见的连接状态（状态栏四态，FR-C4）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+///
+/// `Default` 取 `Offline`：`SessionMirror`（见 `commands.rs`）在未登录时就是这个状态，
+/// 有了它镜像可以直接 `Default::default()` 起步，不必写一遍四态里"最小"的那个。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnState {
     /// 未连接（未登录、已登出、或终态失败）。
+    #[default]
     Offline,
     /// 正在建立连接（含首次登录）。
     Connecting,

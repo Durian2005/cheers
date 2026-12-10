@@ -47,17 +47,25 @@ function openChat(userId: string): void {
   active.value = 'chat'
 }
 
-onMounted(() => {
-  // 事件监听只挂一次（store 内部有标志位）；不 await，监听挂上前的载荷本就没有。
-  // settings 也在这里初始化：它靠 `auth:login_result` 触发加载，
-  // 与 auth 的监听注册顺序无关（两条独立监听，各自收同一条事件）。
-  void conn.init()
-  void auth.init()
-  void friend.init()
-  void chat.init()
-  void settingsStore.init()
-  // 闪照：监听焚毁广播 + 登录后清理 24h 未查看的。
-  void burnStore.init()
+onMounted(async () => {
+  // 事件监听只挂一次（store 内部有标志位）。这里**必须等它们挂完**：
+  // 下面那句"还登着吗"靠 Rust 重放 `auth:login_result` 来恢复界面，
+  // 监听没挂上时重放的事件直接丢掉，用户就白刷一次（回到登录页）。
+  await Promise.all([
+    conn.init(),
+    auth.init(),
+    friend.init(),
+    chat.init(),
+    // settings 也靠 `auth:login_result` 触发加载，与 auth 的监听顺序无关
+    // （两条独立监听，各自收同一条事件）。
+    settingsStore.init(),
+    // 闪照：监听焚毁广播 + 登录后清理 24h 未查看的。
+    burnStore.init(),
+  ])
+
+  // 页面是重载出来的（右键「刷新」/ F5 / WebView2 崩溃恢复）而会话还在 Rust 侧跑着时，
+  // 直接接回主界面：重载清掉的只是 Pinia 那份副本，人并没有登出。
+  await auth.resume()
 })
 </script>
 

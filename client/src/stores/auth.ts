@@ -19,6 +19,7 @@ import {
   authLogin,
   authLogout,
   authRegister,
+  authResume,
   onPeerlineEvent,
 } from '../api/tauri'
 import type { ChangePasswordOutcome } from '../api/tauri'
@@ -165,6 +166,25 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /**
+   * 界面重载后接回仍在运行的会话（右键「刷新」/ F5 / WebView2 崩溃恢复）。
+   *
+   * 这里只负责问一声：真正的状态迁移由 Rust 重放的 `auth:login_result` 完成，
+   * 与真实登录走同一条路径。若在这里自己拉一遍会话列表与好友，就成了第二份
+   * 加载逻辑——漏一项，缺陷只在"重载过"的窗口里出现，最难复现。
+   *
+   * 必须在 `init()` 之后调用：监听还没挂上时重放的事件会被丢掉。
+   */
+  async function resume(): Promise<boolean> {
+    try {
+      return await authResume()
+    } catch {
+      // 命令本身失败（旧版本没有这条命令、后端异常）不该让应用启动卡在异常里：
+      // 退回登录页，用户重新登录即可，代价只是一次口令。
+      return false
+    }
+  }
+
+  /**
    * 登录。返回 false 表示本地就拦下了（校验失败/重复点击），界面直接内联提示；
    * 返回 true 表示会话已启动，去留由 `auth:login_result` 事件决定。
    */
@@ -250,6 +270,7 @@ export const useAuthStore = defineStore('auth', () => {
     securityError,
     registeredUsername,
     init,
+    resume,
     login,
     register,
     logout,

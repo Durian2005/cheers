@@ -153,6 +153,19 @@ export async function authLogout(): Promise<void> {
   await invoke('auth_logout')
 }
 
+/**
+ * 界面重载后接回仍在运行的会话。
+ *
+ * 返回 `true` 表示 Rust 侧会话还活着、已按登录时的形状重放 `auth:login_result`
+ * （各 store 会自行加载会话列表 / 好友 / 设置）；`false` 表示确实没登着。
+ *
+ * 调用方**必须在事件监听挂好之后**再调，否则重放的事件没人接。
+ */
+export async function authResume(): Promise<boolean> {
+  if (!inTauri()) return false
+  return invoke<boolean>('auth_resume')
+}
+
 /** 删除类命令的返回。字段与 Rust 侧 `DeleteReply` 一一对应。 */
 export interface DeleteReply {
   ok: boolean

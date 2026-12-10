@@ -432,6 +432,10 @@ pub async fn auth_login(
     // 而端口由系统分配，只有监听器起来才知道。
     let endpoint = ensure_p2p(&state).await;
 
+    // 新会话起来前抹掉上一条的镜像：登录结果要等事件回来才定，
+    // 这段窗口里若发生重载，恢复出的会是"上一个账号 + 新连接"的错配。
+    forget_session(&state);
+
     let (session, event_rx) = CtrlSession::spawn_with_endpoint(
         addr,
         state.trust_path.clone(),
@@ -450,6 +454,7 @@ pub async fn auth_login(
         Arc::clone(&state.profile),
         Arc::clone(&state.session),
         state.hub.clone(),
+        Arc::clone(&state.mirror),
     );
 
     // 同一时刻只保留一个会话：重复登录 = 顶替旧会话。
@@ -468,6 +473,15 @@ pub async fn auth_login(
     Ok(AuthOutcome::ok())
 }
 
+/// 清空恢复镜像。
+///
+/// 登出与改密都要调：那之后界面**确实是**未登录，若不清理，用户在这时刷新
+/// （或 WebView2 自己恢复一次）就会被 `auth_resume` "恢复"成登录态——
+/// 一个已经登出的窗口却显示着主界面，比直接踢回登录页难受得多。
+fn forget_session(state: &crate::commands::AppState) {
+    *state.mirror.lock().expect("会话镜像锁中毒") = crate::commands::SessionMirror::default();
+}
+
 /// 登出：断开常驻会话并停止重连循环（协议：登出 = 断开，无 LOGOUT 帧）。
 /// 内存凭据随会话任务终止一并消失；不删 session.json——记住用户名在登出后仍然有效。
 #[tauri::command]
@@ -475,6 +489,7 @@ pub async fn auth_logout(state: tauri::State<'_, crate::commands::AppState>) -> 
     // 先清 P2P 身份：登出后不该再用旧账号的身份接别人的连接。
     // 会话句柄也一并收回，闸门反查随之返回"不可用"，新连接一律被拒（协议 §7.3）。
     *state.profile.write().await = None;
+    forget_session(&state);
 
     let mut slot = state.session.lock().expect("会话槽位锁中毒");
     if let Some(session) = slot.take() {
@@ -570,6 +585,7 @@ pub async fn auth_change_password(
 
     // 与 auth_logout 同一套收尾：P2P 身份先清，再收回会话句柄。
     *state.profile.write().await = None;
+    forget_session(&state);
     if let Some(session) = state.session.lock().expect("会话槽位锁中毒").take() {
         session.logout();
     }
@@ -581,6 +597,70 @@ pub async fn auth_change_password(
 #[tauri::command]
 pub async fn auth_last_username() -> Result<Option<String>, String> {
     Ok(load_last_username(&session_file_path()))
+}
+
+/// 界面重载后接回仍在运行的会话，返回「是否恢复成功」。
+///
+/// # 为什么需要这条命令
+///
+/// 桌面外壳里 WebView2 的原生右键菜单带着「刷新」，F5 也能重载页面，WebView2
+/// 崩溃后还会自己重启渲染进程。这些动作只清掉前端状态（Pinia 里那份身份副本），
+/// Rust 侧的会话、凭据、P2P 监听、本地库都毫发无损——但界面按初始值渲染就是
+/// 登录页，用户看到的是"我明明登着，怎么被踢出来了"，还得重新输一遍口令
+/// （而且输错一次才想起来密码是什么）。
+///
+/// # 为什么是"重放事件"而不是"返回一个结构让前端自己复原"
+///
+/// 恢复需要的东西不止身份：会话列表、好友列表、设置、待发条数都挂在
+/// `auth:login_result` 的监听上。若由前端自己逐个调加载函数，就等于把这些
+/// 逻辑抄了第二份，任何一处漏掉都会变成"刷新后消息不显示"这种难以复现的缺陷。
+/// 这里按登录时的形状把事件重放一次，各 store 走的完全是同一条路径。
+///
+/// 镜像为空（未登录、已登出、凭据被拒）时直接返回 `false`，界面留在登录页。
+#[tauri::command]
+pub async fn auth_resume(
+    state: tauri::State<'_, crate::commands::AppState>,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    use tauri::Emitter;
+
+    // 镜像只做一次读：拿到副本后就松锁，后面还要发事件，不该占着它。
+    let (me, conn_state, rtt_ms) = {
+        let mirror = state.mirror.lock().expect("会话镜像锁中毒");
+        (mirror.me.clone(), mirror.state, mirror.rtt_ms)
+    };
+
+    let Some(me) = me else {
+        return Ok(false);
+    };
+
+    // 镜像与句柄双条件。登出/改密先清镜像再收句柄，正常情况下镜像已经空了；
+    // 这里再核一次是给"句柄已被别处收走、镜像还没来得及清"的窗口兜底——
+    // 把那具已经停了的会话恢复成界面上的"在线"，比不恢复更糟。
+    if crate::commands::session_handle(&state).is_err() {
+        state.mirror.lock().expect("会话镜像锁中毒").me = None;
+        return Ok(false);
+    }
+
+    // 顺序照登录时来：连接态 → 往返 → 身份。状态栏先立住，
+    // 再让各 store 按 `auth:login_result` 各拉各的数据。
+    let _ = app.emit("conn:state", conn_state);
+    if let Some(rtt_ms) = rtt_ms {
+        let _ = app.emit("conn:rtt", serde_json::json!({ "rttMs": rtt_ms }));
+    }
+    let _ = app.emit(
+        "auth:login_result",
+        serde_json::json!({
+            "ok": true,
+            "userId": me.user_id,
+            "username": me.username,
+            "nickname": me.nickname,
+            "avatar": me.avatar,
+            "signature": me.signature,
+        }),
+    );
+
+    Ok(true)
 }
 
 /// 确保 P2P 监听器已启动，返回要上报的端点。

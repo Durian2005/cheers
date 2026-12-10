@@ -55,6 +55,33 @@ const TYPING_IDLE = 2000
  */
 const TYPING_TTL = 3000
 
+/**
+ * 上次打开的会话（localStorage 键）。
+ *
+ * 只是界面偏好——掉电丢了也不影响任何数据，所以不放本地库；但它决定
+ * "重载 / 重开之后聊天区是接回原来那段，还是空着"，差别全在观感上。
+ * 会话本身能否打开仍以库里拉回来的列表为准（见 `restoreLastSession`）。
+ */
+const ACTIVE_KEY = 'cheers:active-peer'
+
+function readLastActive(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_KEY)
+  } catch {
+    // 存储被禁用（企业策略/隐私设置）：接不回上次会话而已，不该让启动报错。
+    return null
+  }
+}
+
+function rememberActive(peerId: string | null): void {
+  try {
+    if (peerId) window.localStorage.setItem(ACTIVE_KEY, peerId)
+    else window.localStorage.removeItem(ACTIVE_KEY)
+  } catch {
+    /* 同上：便利功能，写不进去就算了 */
+  }
+}
+
 /** 一次发送的可见结果，界面按它决定气泡旁边显示什么。 */
 export interface SendOutcomeView {
   ok: boolean
@@ -159,6 +186,22 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
+   * 登录成功 / 界面重载恢复时走这条：先拉列表，再把上次打开的会话接回来。
+   *
+   * 少了后半句，刷新之后聊天区会停在空状态——明明左边的会话都还在，
+   * 用户却得再点一次。只在列表里确实存在时才打开：会话被删、或换了账号登录时，
+   * 留着那个 peerId 会让 `activeId` 指向一条不存在的会话。
+   */
+  async function restoreLastSession(): Promise<void> {
+    await loadConversations()
+
+    const last = readLastActive()
+    if (last && list.value.some((item) => item.peerId === last)) {
+      await open(last)
+    }
+  }
+
+  /**
    * 打开会话：设当前会话、清未读、按需加载历史。
    *
    * 历史只在第一次打开时拉；之后由 `msg:new` 增量维护，
@@ -167,6 +210,7 @@ export const useChatStore = defineStore('chat', () => {
   async function open(peerId: string): Promise<void> {
     if (!peerId) return
     activeId.value = peerId
+    rememberActive(peerId)
 
     // 本地先清零让红点立刻消失，后端清零是异步的（失败也不回滚：
     // 红点没清掉比打不开会话更烦人，下次进会话会再清一次）。
@@ -182,6 +226,7 @@ export const useChatStore = defineStore('chat', () => {
   /** 关闭当前会话，回到空状态。 */
   function close(): void {
     activeId.value = null
+    rememberActive(null)
   }
 
   /** 拉一页历史。`before` 为空时拉最新一页。 */
@@ -492,6 +537,8 @@ export const useChatStore = defineStore('chat', () => {
     typing.value = {}
     list.value = []
     activeId.value = null
+    // 登出/被踢：下次登录不该自动打开上一个人的会话。
+    rememberActive(null)
     messages.value = {}
     hasMore.value = {}
     loaded.value = {}
@@ -509,7 +556,8 @@ export const useChatStore = defineStore('chat', () => {
     await onPeerlineEvent('auth:login_result', (payload) => {
       const data = payload as { ok: boolean }
       if (data.ok) {
-        void loadConversations()
+        // 拉列表 + 接回上次的会话。这条路径同时覆盖"首次登录"与"界面重载恢复"。
+        void restoreLastSession()
         void refreshQueued()
       } else {
         clear()

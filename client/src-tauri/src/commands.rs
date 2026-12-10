@@ -16,7 +16,7 @@ use peerline_protocol::msg::{
 };
 
 use crate::net::ctrl;
-use crate::net::ctrl_session::{CtrlDirectory, CtrlSession, Expect, RequestError};
+use crate::net::ctrl_session::{ConnState, CtrlDirectory, CtrlSession, Expect, RequestError};
 use crate::net::p2p::{connect_peer, ConnectError, SelfProfile};
 use crate::net::session::{MsgEvent, P2pHub};
 use crate::store::local::{ConversationSummary, StoredMessage};
@@ -34,6 +34,42 @@ pub struct P2pHandle {
     pub fingerprint: String,
     /// 停止信号。
     pub shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+/// 已登录账号的身份快照——就是 `auth:login_result` 载荷里那几个字段。
+///
+/// 为什么要留副本：那条事件**只发一次**。前端一刷新（右键「刷新」、F5、
+/// WebView2 崩溃后自恢复）就再也拿不到它，而会话、凭据、P2P 都还在 Rust 侧跑着。
+/// 详见 [`SessionMirror`]。
+#[derive(Debug, Clone)]
+pub struct SelfIdentity {
+    pub user_id: String,
+    /// 账号编号（`202600001`）。老服务端不下发时为 `None`，界面显示"未同步"。
+    pub username: Option<String>,
+    pub nickname: String,
+    pub avatar: Option<String>,
+    pub signature: Option<String>,
+}
+
+/// 界面可恢复状态：身份 + 连接态 + 最近一次往返。
+///
+/// **刷新 WebView 不等于登出。** 会话、凭据、好友缓存、本地库全在 Rust 侧常驻，
+/// 前端只是一层视图；重载只清掉 Pinia 里的副本。没有这份镜像，界面按初始值渲染
+/// 就成了登录页——用户看到的是"我明明登着，怎么突然被踢出来了"，而实际上
+/// 密码都没重新输过，服务端那边也一直是同一条连接。
+///
+/// 恢复由 [`crate::auth::auth_resume`] 把 `auth:login_result` 按原样重放完成，
+/// 不另写一套"恢复时该加载什么"：各 store 收到的与真实登录完全相同。
+///
+/// 只在内存里：进程退出即失效，与"登录态不落盘"保持一致（凭据只活在会话任务里）。
+#[derive(Debug, Clone, Default)]
+pub struct SessionMirror {
+    /// 当前登录的账号；`None` 表示未登录或会话已终态结束。
+    pub me: Option<SelfIdentity>,
+    /// 最近一次对外广播的连接态，恢复时原样重放给状态栏。
+    pub state: ConnState,
+    /// 最近一次登录往返毫秒数；未连上时为 `None`。
+    pub rtt_ms: Option<u64>,
 }
 
 /// 应用级状态。
@@ -62,6 +98,9 @@ pub struct AppState {
     pub(crate) hub: P2pHub,
     /// 消息事件的接收端，第一次登录时交给转发任务（只需交接一次）。
     pub(crate) msg_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<MsgEvent>>>,
+    /// 界面可恢复状态：WebView 重载后靠它把登录态接回来（见 [`SessionMirror`]）。
+    /// `std::sync::Mutex` 足够：只在事件转发里写、在 `auth_resume` 里读，都是瞬时操作。
+    pub(crate) mirror: Arc<Mutex<SessionMirror>>,
 }
 
 impl AppState {
@@ -80,6 +119,7 @@ impl AppState {
             store: Arc::clone(&store),
             hub: P2pHub::new(owner, store, msg_tx),
             msg_rx: Mutex::new(Some(msg_rx)),
+            mirror: Arc::new(Mutex::new(SessionMirror::default())),
         }
     }
 

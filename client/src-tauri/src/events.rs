@@ -26,6 +26,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::RwLock;
 
+use crate::commands::{SelfIdentity, SessionMirror};
 use crate::net::ctrl_session::{ConnState, CtrlSession, SessionEvent};
 use crate::net::p2p::SelfProfile;
 use crate::net::session::{MsgEvent, P2pHub};
@@ -37,15 +38,30 @@ use crate::net::session::{MsgEvent, P2pHub};
 /// 而再引一条 channel 只为传 userId 属于自找复杂。
 ///
 /// `session` 与 `hub` 只为一件事存在：好友上线时唤醒离线队列（见 `Presence` 分支）。
+///
+/// `mirror` 是给前端**重载后恢复**用的副本（身份 / 连接态 / 往返）。
+/// 它和 `profile` 的寿命不完全一致：`profile` 只管 P2P 闸门，`mirror` 还要供
+/// `auth_resume` 判断"这个进程还登着没有"，所以两个都要在终态失败时清掉。
 pub fn spawn_forwarder(
     app: AppHandle,
     mut rx: UnboundedReceiver<SessionEvent>,
     profile: Arc<RwLock<Option<SelfProfile>>>,
     session: Arc<StdMutex<Option<CtrlSession>>>,
     hub: P2pHub,
+    mirror: Arc<StdMutex<SessionMirror>>,
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
+            // 先写镜像、再发事件：前端收到 `auth:login_result` 后可能立刻回问
+            // `auth_resume`（例如它自己又触发了重载），那一刻镜像必须是新值。
+            let session_ended = update_mirror(&mirror, &event);
+
+            // 会话已终态停止（凭据被拒 / 指纹不符 / 信任损坏）：P2P 闸门不该再以
+            // 这个身份接别人的连接，否则界面在登录页、别人还能连上你。
+            if session_ended {
+                *profile.write().await = None;
+            }
+
             let result = match &event {
                 SessionEvent::State(state) => app.emit("conn:state", state),
 
@@ -153,6 +169,54 @@ pub fn spawn_forwarder(
             }
         }
     });
+}
+
+/// 把一条会话事件同步进恢复镜像，返回「会话是否已终态结束」。
+///
+/// 只有三类事件会进镜像：连接态、往返、登录结果。其余（好友、消息）由各自的
+/// store 在重放 `auth:login_result` 时重新拉取，镜像里存一份反而会过期——
+/// 那份副本迟早和真源对不上，而它对不上时没有任何机制能发现。
+///
+/// 镜像持有的那把是 `std::sync::Mutex`：这里只做几行赋值，不跨 `.await`。
+fn update_mirror(mirror: &Arc<StdMutex<SessionMirror>>, event: &SessionEvent) -> bool {
+    let mut guard = mirror.lock().expect("会话镜像锁中毒");
+
+    match event {
+        SessionEvent::State(state) => guard.state = *state,
+
+        SessionEvent::Rtt(rtt_ms) => guard.rtt_ms = Some(*rtt_ms),
+
+        SessionEvent::LoginOk {
+            user_id,
+            username,
+            nickname,
+            avatar,
+            signature,
+        } => {
+            guard.me = Some(SelfIdentity {
+                user_id: user_id.clone(),
+                username: username.clone(),
+                nickname: nickname.clone(),
+                avatar: avatar.clone(),
+                signature: signature.clone(),
+            });
+        }
+
+        // 终态：这三条之后会话任务不再重连（见 `ctrl_session::run` 的 return 分支）。
+        // 镜像必须一起清空，否则用户被踢回登录页后再刷新一次，会被"恢复"成登录态。
+        SessionEvent::LoginRejected { .. }
+        | SessionEvent::TlsMismatch { .. }
+        | SessionEvent::TrustBroken { .. } => {
+            guard.me = None;
+            guard.state = ConnState::Offline;
+            guard.rtt_ms = None;
+            return true;
+        }
+
+        _ => {}
+    }
+
+    false
 }
 
 /// 供日志/调试用：状态的可读名。保持与 `conn:state` 载荷一致的 snake_case。
