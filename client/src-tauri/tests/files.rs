@@ -189,8 +189,7 @@ async fn link(alice: &Peer, bob: &mut Peer) {
     let directory = FakeDirectory(passive.endpoint());
     let session = connect_peer(&directory, &identity, &local, "bob")
         .await
-        .expect("建连失败")
-        .expect("这条应被保留");
+        .expect("建连失败");
 
     alice.hub.attach(session).await;
 

@@ -230,8 +230,7 @@ async fn 双端收发_文本送达且各自落库() {
     let directory = FakeDirectory(passive.endpoint());
     let session = connect_peer(&directory, &identity, &local, "bob")
         .await
-        .expect("建连失败")
-        .expect("这条应被保留");
+        .expect("建连失败");
 
     alice.hub.attach(session).await;
 
@@ -347,8 +346,7 @@ async fn 对方离线_入队且上线后按序补发() {
     let directory = FakeDirectory(passive.endpoint());
     let session = connect_peer(&directory, &identity, &local, "bob")
         .await
-        .expect("建连失败")
-        .expect("这条应被保留");
+        .expect("建连失败");
 
     // 先让接收方接管连接，再让发送方 attach：attach 会立刻开始补发，
     // 如果此时对端还没在读，第一条就等不到 ACK，补发会停在那里（真实场景里
@@ -480,8 +478,7 @@ async fn 输入提示_到达对端但不落库() {
     let directory = FakeDirectory(passive.endpoint());
     let session = connect_peer(&directory, &identity, &local, "bob")
         .await
-        .expect("建连失败")
-        .expect("这条应被保留");
+        .expect("建连失败");
 
     alice.hub.attach(session).await;
 

@@ -31,7 +31,6 @@ import {
   type DeleteReply,
   type MessageKind,
   type MessageStatus,
-  type P2pReply,
   type StoredMessage,
 } from '../api/tauri'
 import { useFileStore } from './file'
@@ -323,22 +322,16 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
-   * 确保直连可用，并把「双端同时发起」这一种情况当成「正在连」而不是「连不上」。
+   * 发送前确保直连。
    *
-   * 双端同时发起时本端被判负（D2），自己那条已主动关闭、对端发起的正在路上，
-   * 后端 `ensure_link` 会等它进池（最多 3 秒）。这里再兜一层是因为发送路径上
-   * 时间很紧：等 400ms 重试一次，正常早就 ready 了。
+   * 「双端同时发起」不再需要在这里重试：两条连接都会建起来，后端按 id 定序收敛成
+   * 一条，前端拿到的永远是「连上了」。以前那个 400 ms 重试是给旧的自弃式去重打的补丁，
+   * 病根拔掉后它只会让发送慢一拍。
    *
-   * 只处理 `duplicate_connection`：`offline` 是"对方真不在线"（普通消息可排队，
-   * 闪照不行），`tls_fingerprint_mismatch` 之类是安全事件，都必须原样往上报。
+   * 只把 `offline` 当"可以继续"：那种情况后端会进离线队列，是正常路径。
    */
-  async function ensureLinkForSend(peerId: string): Promise<P2pReply> {
-    let link = await ensureP2pSession(peerId)
-    if (!link.ok && link.code === 'duplicate_connection') {
-      await new Promise((resolve) => window.setTimeout(resolve, 400))
-      link = await ensureP2pSession(peerId)
-    }
-    return link
+  function linkForSend(peerId: string) {
+    return ensureP2pSession(peerId)
   }
 
   async function send(
@@ -369,8 +362,7 @@ export const useChatStore = defineStore('chat', () => {
 
     // 对方不在线时 `ensureP2pSession` 会失败（`offline`），但后端会把它排队，
     // 所以这种情况继续走发送：排队是正常路径，不是错误。
-    // 「双端同时发起」由 `ensureLinkForSend` 内部重试掉，不走失败分支。
-    const link = await ensureLinkForSend(peerId)
+    const link = await linkForSend(peerId)
     if (!link.ok && link.code !== 'offline') {
       applyStatus(peerId, msgId, 'failed')
       return {
@@ -409,7 +401,7 @@ export const useChatStore = defineStore('chat', () => {
     const peerId = message.convId
     applyStatus(peerId, message.msgId, 'sending')
 
-    const link = await ensureLinkForSend(peerId)
+    const link = await linkForSend(peerId)
     if (!link.ok && link.code !== 'offline') {
       applyStatus(peerId, message.msgId, 'failed')
       return

@@ -39,7 +39,7 @@ use peerline_protocol::msg::{
     Typing, FILE_CHUNK,
 };
 
-use super::p2p::{P2pInbound, P2pSession, P2pWriter, SelfProfile};
+use super::p2p::{should_keep, P2pInbound, P2pSession, P2pWriter, Role, SelfProfile};
 use crate::crypto;
 use crate::net::file::{
     digest_hex, is_image_name, new_file_id, sanitize_file_name, sha256_of_file, CHUNK_SIZE,
@@ -199,6 +199,9 @@ type FileKey = (String, u32);
 #[derive(Clone)]
 struct LinkHandle {
     writer: Arc<Mutex<P2pWriter>>,
+    /// 这条是本端发起的还是接下的。双连去重要判断"该留哪一条"，只看 id 不够：
+    /// 两条连接的 `role` 不同，同一条在两端看到的 `role` 也相反。
+    role: Role,
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +476,42 @@ impl P2pHub {
             .unwrap_or(0)
     }
 
-    /// 接管一条已认证的 P2P 连接：拆成读写两半，起读任务，并触发一次补发。
+    /// 有哪些会话还压着待发消息（登录后主动补发用）。
+    ///
+    /// 与 [`Self::queued_for_peer`] 正好互补：那个回答"这个人压了几条"，这个回答"谁压着"。
+    /// 少了它，登录时对方**本来就在线**的情况永远补发不出去：`friend:presence`
+    /// 只在状态变化时来，人家早就在线了，我们等不到那条事件，队列就一直躺着。
+    pub async fn peers_with_queued(&self, limit: i64) -> Vec<String> {
+        let (Some(owner), Some(store)) = (self.owner_id().await, self.store().await) else {
+            return Vec::new();
+        };
+
+        match store.queued(&owner, limit).await {
+            Ok(items) => {
+                let mut seen = HashSet::new();
+                items
+                    .into_iter()
+                    .map(|msg| msg.conv_id)
+                    .filter(|peer| seen.insert(peer.clone()))
+                    .collect()
+            }
+            Err(err) => {
+                eprintln!("[cheers] 读取待发队列失败：{err}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// 接管一条已认证的 P2P 连接：去重、拆成读写两半、起读任务，并触发一次补发。
+    ///
+    /// **这里是双端同时发起（D2）唯一一次去重判定。** 两端几乎同时连会各建一条，
+    /// 必须收敛成同一条：留两条的话每条消息都会收到两遍、各有各的 ACK，
+    /// 界面上就是"同一条消息重复出现、状态反复跳"。
+    ///
+    /// 为什么判定放在这儿而不在握手之后由发起方自弃（旧做法）：发起方只看自己与对方的
+    /// id 大小，并不知道对方到底有没有发起。结果 id 较大的一方**永远**把自己发起的连接
+    /// 丢掉、又不肯收对方那条（对方也没发起），两个人从此连不上——症状是消息一直
+    /// "未送达"、对面什么也收不到。现在谁都不预判，先把连接建起来，真撞车了在这里收敛。
     pub async fn attach(&self, session: P2pSession) {
         // 先把上次崩溃遗留的 `sending` 退回队列，否则它们永远不会被补发。
         // 放在 attach 里而不是登录时：这里 owner 已确定，且"有连接了才需要补发"。
@@ -486,6 +524,28 @@ impl P2pHub {
         }
 
         let peer_id = session.user_id().to_owned();
+        let role = session.role();
+
+        // 池里已经有连接才需要判：留哪一条由 `should_keep` 决定，两端对同一条连接
+        // 算出同一个结论，所以不会出现"两边都删"或"两边各留一条"。
+        let local_id = self.owner_id().await.unwrap_or_default();
+        let keep_new = {
+            let links = self.links.lock().await;
+            match links.get(&peer_id) {
+                // 同向（都是发起 / 都是接下）= 重连：新的直接顶替旧的。
+                // 旧的那条大概率已经是半开连接，读循环未必来得及判死。
+                Some(old) => old.role == role || should_keep(&local_id, &peer_id, role),
+                None => true,
+            }
+        };
+
+        if !keep_new {
+            // 冗余的这条丢掉即可（drop 会关 TLS）。对端按同一规则也认为该留另一条，
+            // 所以不必再发 BYE——它自己那边也会做同样的取舍。
+            eprintln!("[cheers] P2P 冗余连接已丢弃：user={peer_id} role={role:?}");
+            return;
+        }
+
         let (mut reader, writer) = session.split();
         let writer = Arc::new(Mutex::new(writer));
 
@@ -497,6 +557,7 @@ impl P2pHub {
                 peer_id.clone(),
                 LinkHandle {
                     writer: Arc::clone(&writer),
+                    role,
                 },
             );
         }
@@ -524,17 +585,23 @@ impl P2pHub {
             }
 
             // 只清理"自己这条"：新连接可能已经顶替进来。
-            let mut links = hub.links.lock().await;
-            if let Some(current) = links.get(&read_peer) {
-                if Arc::ptr_eq(&current.writer, &writer) {
-                    links.remove(&read_peer);
+            let removed_current = {
+                let mut links = hub.links.lock().await;
+                match links.get(&read_peer) {
+                    Some(current) if Arc::ptr_eq(&current.writer, &writer) => {
+                        links.remove(&read_peer);
+                        true
+                    }
+                    _ => false,
                 }
-            }
-            drop(links);
+            };
 
-            // 连接没了，这条连接上的在途传输全部作废：不清理的话
-            // 接收方的 `.part` 会一直留在磁盘上，发送方会永远停在"传输中"。
-            hub.fail_peer_transfers(&read_peer).await;
+            // 只有"当前这条"断了才作废在途传输。被顶替的那条（重连前的旧连接）
+            // 不能去动传输：那些传输已经在新的连接上重新跑着了，误判会让它
+            // 显示"传输失败"却其实还在传。
+            if removed_current {
+                hub.fail_peer_transfers(&read_peer).await;
+            }
         });
 
         // 补发：对方刚刚可达，把压着的消息按序送出去。

@@ -185,8 +185,7 @@ async fn 正常建连_双方HELLO互换后会话可用() {
         "passive_user",
     )
     .await
-    .expect("建连不该失败")
-    .expect("这条连接在去重里应被保留");
+    .expect("建连不该失败");
 
     assert_eq!(session.user_id(), "passive_user");
     assert_eq!(session.fingerprint(), passive.fingerprint);
@@ -197,6 +196,39 @@ async fn 正常建连_双方HELLO互换后会话可用() {
         peerline_client_lib::net::p2p::P2pEvent::Ready(theirs) => {
             assert_eq!(theirs.user_id(), "alice");
             assert!(!theirs.role().is_initiator());
+        }
+        other => panic!("期望 Ready，实际是 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn 本端id较大_对方没发起时也要连得上() {
+    // 回归用例：双连去重的旧实现让"id 较大的一方"把自己发起的连接无条件丢掉，
+    // 并假设"对方那条正在路上"。可对方根本没发起（它只是被动地在等），
+    // 于是两人永远连不上——症状是消息一直"未送达"、对面什么也收不到。
+    let mut passive = Passive::start(Some("zoe".to_owned())).await;
+
+    let dir = TempDir::new("p2p-connect-bigger");
+    let identity = Identity::load_or_create(dir.path()).expect("生成发起方身份失败");
+
+    let directory = FakeDirectory::new(vec![Some(passive.endpoint())]);
+
+    // "zoe" > "passive_user"：这是旧实现里必然判负的一侧。
+    let session = connect_peer(
+        directory.as_ref(),
+        &identity,
+        &local("zoe"),
+        "passive_user",
+    )
+    .await
+    .expect("id 较大也要连得上——对方没发起，没有第二条可等");
+
+    assert_eq!(session.user_id(), "passive_user");
+    assert!(session.role().is_initiator());
+
+    match passive.next_event().await {
+        peerline_client_lib::net::p2p::P2pEvent::Ready(theirs) => {
+            assert_eq!(theirs.user_id(), "zoe");
         }
         other => panic!("期望 Ready，实际是 {other:?}"),
     }
@@ -265,8 +297,7 @@ async fn 端点过期一次_重查后成功() {
         "passive_user",
     )
     .await
-    .expect("重查后应当成功")
-    .expect("这条连接应被保留");
+    .expect("重查后应当成功");
 
     assert_eq!(session.user_id(), "passive_user");
     assert_eq!(directory.calls(), 2, "只该重查一次");

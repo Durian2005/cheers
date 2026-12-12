@@ -86,8 +86,6 @@ pub mod reason {
     pub const PROTOCOL_VIOLATION: &str = "protocol_violation";
     /// 本机还没登录，无法声明身份——先拒，比放进来再发现没身份干净。
     pub const LOCAL_NOT_READY: &str = "local_not_ready";
-    /// 双端同时发起时的冗余连接（D2）。判负方发这个 reason 后关闭。
-    pub const DUPLICATE_CONNECTION: &str = "duplicate_connection";
 }
 
 /// 本机在 P2P 握手中要声明出去的身份。
@@ -676,8 +674,8 @@ async fn gate(
 ///   → 双连去重判定
 /// ```
 ///
-/// 返回 `Ok(None)` 表示这条连接在去重里判负、已被主动关闭——调用方不该把它当成失败，
-/// 另一条（对端发起的那条）会正常到达。
+/// 握手完成后**总是**返回这条连接；双端撞车由会话中心在 `attach` 里收敛。
+/// 判负的那条在那里被丢掉，调用方看到的仍然是"建好了一条"。
 ///
 /// 端点会过期（对方换网络、重启后端口变化），所以连一次失败会**重查一次**再试。
 /// 只重试一次：无限重试会刷爆服务端的查询接口，还会把"对方根本不在线"伪装成"正在连接"。
@@ -686,7 +684,7 @@ pub async fn connect_peer(
     identity: &Identity,
     local: &SelfProfile,
     peer_id: &str,
-) -> Result<Option<P2pSession>, ConnectError> {
+) -> Result<P2pSession, ConnectError> {
     match try_connect(directory, identity, local, peer_id).await {
         Err(err) if is_retryable(&err) => {
             // 第二次查询会拿到最新端点；再失败就是真失败，不再第三次。
@@ -713,7 +711,7 @@ async fn try_connect(
     identity: &Identity,
     local: &SelfProfile,
     peer_id: &str,
-) -> Result<Option<P2pSession>, ConnectError> {
+) -> Result<P2pSession, ConnectError> {
     let endpoint = match directory.endpoint(peer_id).await {
         Ok(Some(endpoint)) => endpoint,
         Ok(None) => return Err(ConnectError::Offline),
@@ -779,26 +777,23 @@ async fn try_connect(
         }
     }
 
-    // 双连去重：两端几乎同时连会各建一条。判负的这条主动关闭，
-    // 保证最终恰好一条存活。判定必须两端对称，见 [`should_keep`]。
-    if !should_keep(&local.user_id, peer_id, Role::Initiator) {
-        let _ = send_bye(&mut tls, reason::DUPLICATE_CONNECTION).await;
-        return Ok(None);
-    }
-
+    // 双端同时发起时的两个方向都会走到这儿，各留各的也不做取舍——
+    // 到底留哪一条由会话中心（`P2pHub::attach`）按 `should_keep` 收敛。
+    // 这里**不能**凭 id 大小自弃：发起方并不知道对方有没有同时发起，
+    // 自弃的结果是 id 较大的一方永远连不上 id 较小的一方（消息一直发不出去）。
     let peer_addr = tls
         .get_ref()
         .0
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
 
-    Ok(Some(P2pSession {
+    Ok(P2pSession {
         stream: Box::new(tls),
         user_id: peer_id.to_owned(),
         fingerprint: endpoint.fingerprint,
         peer_addr,
         role: Role::Initiator,
-    }))
+    })
 }
 
 /// 发起方握手错误分类：pinning 拒绝要单独报，其余算通用网络失败。

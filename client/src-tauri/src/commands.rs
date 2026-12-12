@@ -462,26 +462,21 @@ impl std::fmt::Display for LinkError {
     }
 }
 
-/// 双端同时发起连接、本端被判负后，等对端那条进池的时间。
-///
-/// 3 秒是"够慢的局域网也来得及"与"不能把用户卡在这儿"的折中：
-/// 判负后的那条连接只是握手完成、还没走完 attach，正常几十毫秒就到。
-const DUPLICATE_WAIT_STEPS: u32 = 30;
-const DUPLICATE_WAIT_MS: u64 = 100;
-
 /// 确保到某位好友的 P2P 连接可用：已在线直接复用，否则发起连接并交给会话中心。
 ///
 /// 抽成公共函数是因为有**两个**入口：用户点开会话（`p2p_ensure_session`）、
 /// 好友上线唤醒补发（`events.rs`）。两处各写一遍的话，「连上要 attach」
 /// 这种关键副作用迟早有一处漏掉——漏了就是「连上了但离线消息永远补不出去」。
 ///
-/// 返回 `Ok(None)` 表示双端同时发起、本端被判负（那条已主动关闭，不是错误）。
+/// 双端同时发起不再算失败：两条连接都会建起来，由 `P2pHub::attach` 按 id 定序收敛成一条。
+/// 以前这里要"等对端那条进池"，是因为发起方会凭 id 大小自弃；自弃一旦发生而对方
+/// 根本没发起，就再也没人建连了。
 pub async fn ensure_link(
     session: &Arc<Mutex<Option<CtrlSession>>>,
     profile: &Arc<tokio::sync::RwLock<Option<SelfProfile>>>,
     hub: &P2pHub,
     friend_id: &str,
-) -> Result<Option<crate::net::p2p::Role>, LinkError> {
+) -> Result<crate::net::p2p::Role, LinkError> {
     let Some(local) = profile.read().await.clone() else {
         return Err(LinkError::NotReady);
     };
@@ -492,29 +487,12 @@ pub async fn ensure_link(
     let directory = CtrlDirectory::new(Arc::clone(session));
 
     match connect_peer(&directory, &identity, &local, friend_id).await {
-        Ok(Some(link)) => {
+        Ok(link) => {
             let role = link.role();
-            // 交给会话中心：拆读写、起读循环、顺手补发离线队列。
+            // 交给会话中心：去重、拆读写、起读循环、顺手补发离线队列。
             hub.attach(link).await;
-            Ok(Some(role))
+            Ok(role)
         }
-
-        // 本端判负（D2）：自己发起的那条已主动关闭，**对端发起的那条正在路上**。
-        //
-        // 以前这里直接返回 `None`，调用方把「去重」当成了「连不上」：普通消息还能进
-        // 离线队列等补发，闪照按 FR-B11 不许排队，于是被一句「需要对方在线」挡住——
-        // 明明两边都在线，用户看到的就是「闪照发送失败」。等它进池再走：
-        // 正常几十到几百毫秒，等不到才如实回去重。
-        Ok(None) => {
-            for _ in 0..DUPLICATE_WAIT_STEPS {
-                tokio::time::sleep(std::time::Duration::from_millis(DUPLICATE_WAIT_MS)).await;
-                if hub.is_online(friend_id).await {
-                    return Ok(Some(crate::net::p2p::Role::Acceptor));
-                }
-            }
-            Ok(None)
-        }
-
         Err(err) => Err(LinkError::Connect(err)),
     }
 }
@@ -539,14 +517,7 @@ pub async fn p2p_ensure_session(
     }
 
     match ensure_link(&state.session, &state.profile, &state.hub, &friend_id).await {
-        Ok(Some(role)) => Ok(P2pReply::ready(role)),
-
-        // 判负的那条已经主动关闭，对端发起的那条会正常到达。这不是错误，
-        // 但也不能说「已连接」——如实告诉调用方「这条被去重了」。
-        Ok(None) => Ok(P2pReply::failure(
-            "duplicate_connection",
-            "与对端同时发起了连接，已释放冗余的那条",
-        )),
+        Ok(role) => Ok(P2pReply::ready(role)),
 
         Err(LinkError::NotReady) => {
             Ok(P2pReply::failure("not_logged_in", "尚未登录，无法建立直连"))
@@ -571,12 +542,8 @@ async fn ensure_link_for_required_send(
     }
 
     match ensure_link(&state.session, &state.profile, &state.hub, friend_id).await {
-        // 双连去重时 `ensure_link` 会等对端那条进池；能走到这里说明它已经可用了。
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err((
-            Some("duplicate_connection"),
-            "与对端同时发起了连接，请重试一次".to_owned(),
-        )),
+        // 连接已在池里（双端撞车时 `attach` 会收敛成一条），可以直接发。
+        Ok(_) => Ok(()),
         Err(LinkError::NotReady) => Err((Some("not_logged_in"), "尚未登录，无法发送".to_owned())),
         Err(LinkError::Identity(detail)) => Err((Some("identity_unavailable"), detail)),
         Err(LinkError::Connect(err)) => {
