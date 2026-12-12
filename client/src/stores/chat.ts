@@ -125,6 +125,14 @@ export const useChatStore = defineStore('chat', () => {
 
   const listLoading = ref(false)
 
+  /**
+   * 拉列表失败的原因码（`storage_unavailable` / `storage_error` / `not_logged_in`）。
+   *
+   * 有它，空列表才说得清"为什么空"：本地库没连上时列表本来就是空的，
+   * 不提示的话用户看到的是「还没有会话」，和"记录被删光了"长得一模一样。
+   */
+  const listError = ref<string | null>(null)
+
   /** 当前会话的消息（升序）。 */
   const activeMessages = computed<StoredMessage[]>(() => {
     const id = activeId.value
@@ -168,7 +176,12 @@ export const useChatStore = defineStore('chat', () => {
     listLoading.value = true
     try {
       const reply = await conversations()
-      if (reply.ok) list.value = reply.items
+      if (reply.ok) {
+        list.value = reply.items
+        listError.value = null
+      } else {
+        listError.value = reply.code ?? 'storage_error'
+      }
     } finally {
       listLoading.value = false
     }
@@ -178,7 +191,12 @@ export const useChatStore = defineStore('chat', () => {
     listLoading.value = true
     try {
       const reply = await conversations()
-      if (reply.ok) list.value = mergeSummaries(list.value, reply.items)
+      if (reply.ok) {
+        list.value = mergeSummaries(list.value, reply.items)
+        listError.value = null
+      } else {
+        listError.value = reply.code ?? 'storage_error'
+      }
     } finally {
       listLoading.value = false
     }
@@ -421,8 +439,9 @@ export const useChatStore = defineStore('chat', () => {
     const existing = messages.value[peerId]
     if (existing === undefined) {
       // 这个会话还没加载过：有连接却从没打开过，说明是新会话。
-      // 直接以这条起头，打开时 `messages[peerId] !== undefined` 会跳过拉历史——
-      // 所以这里把 `hasMore` 标为 true，允许用户手动往更早翻。
+      // 直接以这条起头；`loaded` 仍为 false，所以点进去还会拉一次历史，
+      // 这条只是让列表与聊天区立刻有东西看。`hasMore` 标 true 是给
+      // "历史拉回来只有更早的一页"留个往上翻的入口。
       messages.value = { ...messages.value, [peerId]: [message] }
       hasMore.value = { ...hasMore.value, [peerId]: true }
       return
@@ -431,7 +450,7 @@ export const useChatStore = defineStore('chat', () => {
     if (existing.some((item) => item.msgId === message.msgId)) return
 
     // 绝大多数消息是追加；补发历史可能落在中间，插进去再排序以保证顺序正确。
-    const next = [...existing, message].sort((a, b) => a.ts - b.ts)
+    const next = [...existing, message].sort((a, b) => a.ts - b.ts || a.msgId.localeCompare(b.msgId))
     messages.value = { ...messages.value, [peerId]: next }
   }
 
@@ -470,8 +489,11 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const target = list.value[index]
+    // 预览只许被"更新的那条"覆盖：补发的旧消息 `ts` 更早，若照样写预览，
+    // 列表会变成"时间最新、内容是旧的"，看起来就像记录乱序。
+    const isNewest = ts >= target.lastMsgAt
     target.lastMsgAt = Math.max(target.lastMsgAt, ts)
-    target.lastPreview = previewText
+    if (isNewest) target.lastPreview = previewText
     target.unread = Math.max(0, target.unread + unreadDelta)
   }
 
@@ -537,6 +559,7 @@ export const useChatStore = defineStore('chat', () => {
     queued.value = 0
     loadingHistory.value = false
     listLoading.value = false
+    listError.value = null
   }
 
   /** 注册事件监听。App 启动时调用一次（标志位防热重载重复挂）。 */
@@ -724,6 +747,7 @@ export const useChatStore = defineStore('chat', () => {
     loaded,
     loadingHistory,
     listLoading,
+    listError,
     queued,
     unreadTotal,
     init,
@@ -756,7 +780,9 @@ function dedupe(items: StoredMessage[]): StoredMessage[] {
     result.push(item)
   }
 
-  return result.sort((a, b) => a.ts - b.ts)
+  // `ts` 相同（同一毫秒内两条）时按 msgId 定序：否则每次重载都可能换个顺序，
+  // 看起来就是"消息自己乱跳"。
+  return result.sort((a, b) => a.ts - b.ts || a.msgId.localeCompare(b.msgId))
 }
 
 /**

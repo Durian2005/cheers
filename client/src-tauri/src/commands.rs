@@ -36,6 +36,12 @@ pub struct P2pHandle {
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
+/// 本地库重试连接的最小间隔。
+///
+/// 库真不在时每次读写都要白等一次 2 秒超时，10 秒的间隔足以在"库起来了"与
+/// "别把界面拖成幻灯片"之间取平衡：最坏情况用户等 10 秒看到历史，而不是一直看不到。
+const STORE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 已登录账号的身份快照——就是 `auth:login_result` 载荷里那几个字段。
 ///
 /// 为什么要留副本：那条事件**只发一次**。前端一刷新（右键「刷新」、F5、
@@ -94,6 +100,10 @@ pub struct AppState {
     pub(crate) profile: Arc<tokio::sync::RwLock<Option<SelfProfile>>>,
     /// 本地库。连不上时为 `None`：历史不可用不等于不能登录。
     pub(crate) store: Arc<tokio::sync::RwLock<Option<LocalStore>>>,
+    /// 本地库重连的串行闸门：多个命令同时发现"库不可用"时，只让一个去连。
+    pub(crate) store_gate: tokio::sync::Mutex<()>,
+    /// 上次尝试连库的时刻，用于限频（见 [`AppState::local_store`]）。
+    pub(crate) store_retry_at: Mutex<Option<std::time::Instant>>,
     /// P2P 会话中心：连接池、发送、ACK、补发都在这儿。
     pub(crate) hub: P2pHub,
     /// 消息事件的接收端，第一次登录时交给转发任务（只需交接一次）。
@@ -117,15 +127,60 @@ impl AppState {
             p2p: tokio::sync::Mutex::new(None),
             profile: Arc::clone(&owner),
             store: Arc::clone(&store),
+            store_gate: tokio::sync::Mutex::new(()),
+            store_retry_at: Mutex::new(None),
             hub: P2pHub::new(owner, store, msg_tx),
             msg_rx: Mutex::new(Some(msg_rx)),
             mirror: Arc::new(Mutex::new(SessionMirror::default())),
         }
     }
 
-    /// 本地库不可用时仍是 `None`；调用方据此说"历史暂不可用"，而不是报错。
+    /// 本地库读句柄；不可用时会**限频**地重试连接一次。
+    ///
+    /// 为什么要重试：登录那一刻 Mongo 还没起来（服务刚启动、或者库崩过），`store`
+    /// 就会一直是 `None`，会话列表与历史从此打不开，直到用户重新登录——而界面上
+    /// 只会显示「还没有会话」，看起来就是聊天记录全丢了。重试把「库恢复后历史
+    /// 自己回来」变成默认行为。
+    ///
+    /// 限频见 [`STORE_RETRY_INTERVAL`]：`LocalStore::connect` 自带 2 秒超时，
+    /// 库一直不在时每个命令都去试一次会把界面拖成幻灯片。
     pub(crate) async fn local_store(&self) -> Option<LocalStore> {
-        self.store.read().await.clone()
+        if let Some(store) = self.store.read().await.clone() {
+            return Some(store);
+        }
+
+        {
+            let last = self.store_retry_at.lock().expect("本地库重试时刻锁中毒");
+            if let Some(at) = *last {
+                if at.elapsed() < STORE_RETRY_INTERVAL {
+                    return None;
+                }
+            }
+        }
+
+        // 串行化：多个命令同时进来时，只让一个真的去连，其余等它出结果。
+        let _gate = self.store_gate.lock().await;
+        if let Some(store) = self.store.read().await.clone() {
+            return Some(store);
+        }
+
+        *self.store_retry_at.lock().expect("本地库重试时刻锁中毒") = Some(std::time::Instant::now());
+
+        match LocalStore::connect(&crate::config::mongo_uri(), &crate::config::db_name()).await {
+            Ok(store) => {
+                if let Err(err) = store.ensure_indexes().await {
+                    // 索引建不出来不致命（功能会退化成"可能重复"），但必须留痕。
+                    eprintln!("[cheers] 本地库索引创建失败：{err}");
+                }
+                *self.store.write().await = Some(store.clone());
+                eprintln!("[cheers] 本地库已连接（重试成功）");
+                Some(store)
+            }
+            Err(err) => {
+                eprintln!("[cheers] 本地库仍不可用：{err}");
+                None
+            }
+        }
     }
 }
 

@@ -194,6 +194,14 @@ function pad(value: number): string {
 
     <EmptyState v-else-if="keyword.trim().length > 0" title="没有匹配的会话" hint="换个关键词试试" />
 
+    <!-- 本地库没连上时列表本来就是空的。不说清楚原因，这页和"记录被删光了"
+         长得一模一样——这是用户最难自行判断的一种"看起来坏了"。 -->
+    <EmptyState
+      v-else-if="chat.listError === 'storage_unavailable' || chat.listError === 'storage_error'"
+      title="历史暂不可用"
+      hint="本地数据库没连上，恢复后会自动回来（不用重新登录）"
+    />
+
     <EmptyState
       v-else
       title="还没有会话"

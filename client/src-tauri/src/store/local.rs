@@ -272,8 +272,13 @@ impl LocalStore {
 
     /// 更新会话摘要。`unread_delta` 为 1 表示"收到一条未读"，0 表示只是自己发了一条。
     ///
-    /// 用 `$max` 更新 `lastMsgAt`：补发历史消息时 `ts` 可能比现有摘要更早，
-    /// 不能把列表顶回旧位置。`$setOnInsert` 保证首次插入时有完整字段。
+    /// 分两步写，是因为**预览必须跟着"最新那条"走，而 `lastMsgAt` 只许前进**：
+    /// 补发/乱序到达的消息 `ts` 可能比摘要还早，一次 `$set` 会把列表预览改成很早
+    /// 以前那条，时间却还是新的——界面上就是"时间最新、内容是旧的"，看着像记录乱序。
+    ///
+    /// 第一步把会话写出来并把 `lastMsgAt` 用 `$max` 推到新值；第二步只在
+    /// `lastMsgAt <= ts`（也就是这条确实是最新的）时替换预览。多一次往返换来的是
+    /// 摘要永远自洽，本地库上这点开销完全值得。
     pub async fn touch_conversation(
         &self,
         owner_id: &str,
@@ -284,7 +289,6 @@ impl LocalStore {
     ) -> Result<(), StoreError> {
         let mut update = doc! {
             "$max": { "lastMsgAt": mongodb::bson::DateTime::from_millis(ts) },
-            "$set": { "lastPreview": preview },
         };
 
         if unread_delta != 0 {
@@ -296,6 +300,19 @@ impl LocalStore {
         self.conversations()
             .update_one(doc! { "ownerId": owner_id, "peerId": peer_id }, update)
             .upsert(true)
+            .await?;
+
+        // 第二步：只有"这条不早于摘要时间"才换预览。新建的摘要没有 `lastMsgAt` 之外
+        // 的时间基准也没关系——第一步刚把它写成 `ts`，条件必然成立。
+        self.conversations()
+            .update_one(
+                doc! {
+                    "ownerId": owner_id,
+                    "peerId": peer_id,
+                    "lastMsgAt": { "$lte": mongodb::bson::DateTime::from_millis(ts) },
+                },
+                doc! { "$set": { "lastPreview": preview } },
+            )
             .await?;
 
         Ok(())

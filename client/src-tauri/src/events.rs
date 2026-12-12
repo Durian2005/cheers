@@ -81,6 +81,14 @@ pub fn spawn_forwarder(
                         nickname: nickname.clone(),
                     });
 
+                    // 登录后主动补发：对方「本来就在线」时没有 presence 事件可等，
+                    // 队列里那些消息会一直挂着，用户看到的是"发了但对面没收到"。
+                    resume_queued_sends(
+                        Arc::clone(&session),
+                        Arc::clone(&profile),
+                        hub.clone(),
+                    );
+
                     app.emit(
                         "auth:login_result",
                         json!({
@@ -309,6 +317,35 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
 
             if let Err(err) = result {
                 eprintln!("[cheers] 消息事件推送失败：{err}");
+            }
+        }
+    });
+}
+
+/// 登录成功后补发离线队列：对方**本来就在线**时，等不到 `friend:presence`。
+///
+/// 这条路径以前是空的：补发只在"好友上线"或"我主动点开会话"时发生。
+/// 于是"我先登录、对方早就在线、我这边压着几条没发出去"这种情况，消息会一直躺在
+/// 队列里——界面上是"排队中"，对面什么都没收到。
+///
+/// 顺序上串行建连，不并发：要连的通常只有一两个会话，并发只会让控制通道
+/// 同时压进多条 `PEER_QUERY`。
+fn resume_queued_sends(
+    session: Arc<StdMutex<Option<CtrlSession>>>,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
+    hub: P2pHub,
+) {
+    tauri::async_runtime::spawn(async move {
+        // 让 `ENDPOINT` 先报上去再动：虽然补发是主动出站，但对端一旦收到补发的消息
+        // 可能立刻回话，目录里已有我们的端点就省掉一轮"查不到端点"的失败重试。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        for peer in hub.peers_with_queued(200).await {
+            match crate::commands::ensure_link(&session, &profile, &hub, &peer).await {
+                // 建连成功即会 `attach`，`attach` 里会补发这个会话的队列。
+                Ok(_) => {}
+                // 对端确实不在线是正常结局：保留队列，等它上线再补。
+                Err(err) => eprintln!("[cheers] 登录补发建连失败：peer={peer} {err}"),
             }
         }
     });
