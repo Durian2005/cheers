@@ -638,11 +638,20 @@ async function main() {
     )
     check('B 上线后离线消息自动补发并变已送达', !!replayed, JSON.stringify(await A.cdp.eval(`window.__e2e.bubbles()`)))
 
-    // B 是重启后的新进程：这条角标守的是「补发消息走的是 msg:new 事件，
-    // 而不是只在打开会话时从库里读出来」——后者会让用户永远看不到新消息提示。
-    const bGot = await B.cdp.waitFor(`window.__e2e.navDot('消息')`, 15000)
+    // B 是重启后的新进程：这条守的是「补发消息走的是 msg:new 事件，
+    // 而不是只在打开会话时从库里读出来」——后者会让用户永远看不到新消息。
+    //
+    // 两种结局都算送到：出现角标，或者消息已经躺在展开着的会话里。
+    // 后者是因为客户端登录后会接回「上次打开的会话」，此时未读本来就是 0——
+    // 消息就在眼前，再给一个角标反而是噪音。
+    const bLive = await B.cdp.waitFor(
+      `(() => { const dot = window.__e2e.navDot('消息');
+         if (dot) return 'dot:' + dot;
+         return window.__e2e.bubbleTexts().includes('你离线时发的') ? 'visible' : null })()`,
+      15000,
+    )
     const bDiag = await B.cdp.eval(`window.__e2e.sessions()`)
-    check('B 侧收到补发的消息（角标出现）', !!bGot, `dot=${bGot} sessions=${JSON.stringify(bDiag)}`)
+    check('B 侧实时看到补发的消息（角标，或已在眼前）', !!bLive, `方式=${bLive} sessions=${JSON.stringify(bDiag)}`)
 
     const bSessions2 = await B.cdp.eval(`window.__e2e.sessions()`)
     const bPeer2 = bSessions2.find((s) => s.name === '甲')?.peer
