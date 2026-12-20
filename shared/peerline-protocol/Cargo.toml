@@ -4,7 +4,7 @@ description = "PeerLine 应用层协议：长度前缀帧的编解码与消息�
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

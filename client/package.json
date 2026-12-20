@@ -2,6 +2,7 @@
   "name": "peerline-client",
   "private": true,
   "version": "0.1.0",
+  "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",
   "description": "Cheers 桌面客户端（Tauri v2 外壳 + Vue 3 界面）",
   "scripts": {

@@ -288,3 +288,24 @@ mTLS 解决"对端真的持有某把私钥"（指纹从哪来），反查解决"
 - 压缩与居中裁切由客户端（`canvas`）完成，纯接口调用方必须自己产出合法 data URI；
   服务端不校验图片内容，只保证「长度合理、前缀在白名单里」。
 
+---
+
+## ADR-014 许可证改为 MITNC-1.0（MIT + NO CLAUDE） `[已接受]`
+
+**背景**：项目原以纯 MIT 发布。2026-12-18 Anthropic 宣布自下一代 Opus 起限制公开用户用
+Claude 开展 LLM 预训练研究，同时保留内部研究模型不受限；次日社区发布 MITNC-1.0，
+在 MIT 条款上排除 Anthropic 及其关联方。项目决定跟随，不再向限制公众 AI 研发的一方无偿授权。
+
+**决定**：根目录 `LICENSE` 换成 MITNC-1.0（版权人 Durian2005），Cargo 元数据改用
+`license-file = "LICENSE"`，`client/package.json` 标 `SEE LICENSE IN ../LICENSE`。
+此前版本已按 MIT 授权的权利不追溯收回；自本提交起的新版本按 MITNC-1.0 提供。
+
+**理由**
+- 对其他使用者保持 MIT 式自由，只有 Anthropic, PBC 及其关联方被排除；
+- 许可证文本自带禁止转授权与文本挖掘 opt-out 条款，无需在 README 另加补充条款。
+
+**代价**
+- OSI 开源定义第 5 条禁止针对特定主体的歧视，因此 MITNC-1.0 属于 source-available
+  而非 OSI 开源许可，GitHub 会显示 `Other` / 自定义许可而非 MIT 徽章；
+- 若未来引入外部贡献或第三方代码，需确认版权与再许可权限，不能把上游 MIT / Apache-2.0 / GPL
+  声明改成 MITNC。

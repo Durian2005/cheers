@@ -9,7 +9,7 @@ members = ["shared/peerline-protocol", "client/src-tauri"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/Durian2005/peerline"
 
 [workspace.dependencies]

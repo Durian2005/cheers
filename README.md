@@ -11,7 +11,7 @@
 ![frontend](https://img.shields.io/badge/Vue-3%20%2B%20Vite-42b883)
 ![server](https://img.shields.io/badge/server-C%23%20%2F%20.NET%209-512bd4)
 ![db](https://img.shields.io/badge/MongoDB-8.x-4ea94b)
-![license](https://img.shields.io/badge/license-MIT-green)
+[![license](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 
 > 当前状态：**M0 骨架、M1 账号、M2 好友、M3 消息、M4 文件 / 设置 / 闪照均已闭环**。
 >
@@ -234,4 +234,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
 
 ## 许可
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE License，源码可用许可，非 OSI 开源许可）。
+
+条款在 MIT 的宽松授权之上，明确排除 Anthropic, PBC 及其关联方使用本作品的代码、文档、
+数据集、基准与衍生模型；对其他使用者仍按 MIT 式条款自由使用、修改、分发与商用。
+完整条款与接入方式见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
