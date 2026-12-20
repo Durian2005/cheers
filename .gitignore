@@ -52,3 +52,6 @@ __pycache__/
 /*.png
 # 账号编号迁移用的明文口令文件，只应存在于本机，跑完即删
 scripts/.migrate-secrets.json
+# 作业相关文档：答辩稿与课程提交压缩包只留本机，仓库只收项目自身代码与可复验资产
+/docs/defense-prep.md
+*.zip
