@@ -10,6 +10,7 @@
  *   仍然要能变成已送达（FR-M8）。
  */
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { useAuthStore } from '../stores/auth'
 import { useBurnStore } from '../stores/burn'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
@@ -21,6 +22,7 @@ import BurnBubble from './BurnBubble.vue'
 import EmptyState from './EmptyState.vue'
 import TypingIndicator from './TypingIndicator.vue'
 
+const auth = useAuthStore()
 const chat = useChatStore()
 const friend = useFriendStore()
 const settings = useSettingsStore()
@@ -417,6 +419,12 @@ watch(
             :class="message.direction === 'out' ? 'out' : 'in'"
             @contextmenu.prevent="askDeleteMessage(message)"
           >
+            <!-- 对方头像贴在气泡左侧（与微信 / QQ 一致）：每条都显示，
+                 连续发言也不合并——头像位置本身就是"谁在说"的定位锚点。 -->
+            <span v-if="message.direction === 'in'" class="line-avatar" aria-hidden="true">
+              <AvatarBadge :avatar="peer.avatar" :name="peer.nickname" :size="32" />
+            </span>
+
             <!-- 闪照 → 四态气泡；文件/图片 → 卡片；其余 → 文本气泡。 -->
             <div v-if="message.burnMeta" class="bubble file-bubble">
               <BurnBubble :message="message" />
@@ -485,6 +493,11 @@ watch(
               </button>
 
               <span v-if="statusText(message)" class="state-text">{{ statusText(message) }}</span>
+            </span>
+
+            <!-- 自己的头像固定在右侧：放在状态标记之后，与对方头像左右镜像。 -->
+            <span v-if="message.direction === 'out'" class="line-avatar" aria-hidden="true">
+              <AvatarBadge :avatar="auth.avatar" :name="auth.nickname ?? '我'" :size="32" />
             </span>
           </div>
         </template>
@@ -768,6 +781,15 @@ watch(
 
 .line.out {
   justify-content: flex-end;
+}
+
+/* 气泡旁的头像：每条消息都有（对方在左、自己在右），与头部同尺寸 32。
+   `.line` 默认 `align-items: flex-end` 是为了让状态文案贴着气泡底边；
+   头像要贴气泡顶边（多行消息时头像不跟着往下掉），所以单独 `flex-start`。 */
+.line-avatar {
+  display: block;
+  flex: none;
+  align-self: flex-start;
 }
 
 .bubble {
