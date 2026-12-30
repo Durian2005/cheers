@@ -585,16 +585,26 @@ impl LocalStore {
         Ok(items)
     }
 
-    /// 把卡在 `sending` 的消息退回 `queued`。
+    /// 把卡在 `sending` 的普通外发文本退回 `queued`。
     ///
     /// 补发时先标 `sending` 再发帧，如果进程恰好这时被杀，这条消息既不在队列里、
     /// 也没送出——不修的话它会永远停在 `sending`：界面显示"发送中"，永远不会变。
     /// 每次建立连接时跑一次（有索引、量很小）。
+    ///
+    /// **必须排除闪照与文件**：闪照 `content` 为空（原文发出即焚）且 `burn=true`，
+    /// 退回队列会把一条空消息当普通文本补发出去（违反 D9 / FR-B11）；文件走 `fileMeta`
+    /// 自己的状态机（落盘 `type` 为 `file`/`image`），不能塞进文本队列。
     pub async fn requeue_stuck(&self, owner_id: &str) -> Result<u64, StoreError> {
         let result = self
             .messages()
             .update_many(
-                doc! { "ownerId": owner_id, "status": "sending" },
+                doc! {
+                    "ownerId": owner_id,
+                    "direction": "out",
+                    "type": "text",
+                    "burn": false,
+                    "status": "sending",
+                },
                 doc! { "$set": { "status": "queued" } },
             )
             .await?;

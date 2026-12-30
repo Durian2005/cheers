@@ -428,7 +428,13 @@ pub async fn auth_login(
 
     // 消息事件通道只交接一次：转发任务常驻，登出也不停（登出只是不再产生事件）。
     if let Some(rx) = state.msg_rx.lock().expect("消息事件槽位锁中毒").take() {
-        crate::events::spawn_msg_forwarder(app.clone(), rx);
+        crate::events::spawn_msg_forwarder(
+            app.clone(),
+            rx,
+            Arc::clone(&state.session),
+            Arc::clone(&state.profile),
+            state.hub.clone(),
+        );
     }
 
     // 先确保 P2P 监听器在跑：端点要在登录成功后随 ENDPOINT 帧上报，

@@ -805,7 +805,7 @@ impl SendReply {
             SendOutcome::Queued { msg_id } => Self {
                 ok: true,
                 code: Some("queued"),
-                message: Some("对方不在线，消息已排队，上线后自动送达".to_owned()),
+                message: Some("对方暂不可达，消息已排队，恢复直连后自动送达".to_owned()),
                 msg_id: Some(msg_id),
                 status: Some("queued".to_owned()),
             },

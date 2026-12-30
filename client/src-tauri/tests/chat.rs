@@ -669,3 +669,45 @@ async fn 已读回执_只升级到目标为止且不动失败与闪照() {
     let m4 = history.iter().find(|m| m.msg_id == "m4").unwrap();
     assert_eq!(m4.status, "read");
 }
+
+#[tokio::test]
+async fn requeue_stuck_只回退普通外发文本_闪照与文件绝不进队列() {
+    let Some(store) = test_store("requeue_scope").await else {
+        eprintln!("跳过：MongoDB 不可用");
+        return;
+    };
+    let owner = "alice";
+    let ts = 1_700_000_100_000_i64;
+
+    let normal = out_message("stuck-normal", ts, "sending", false);
+    let burn = StoredMessage {
+        burn_meta: Some(peerline_client_lib::store::local::BurnMeta {
+            burned_at: None,
+            reveal_sec: Some(10),
+            enc: None,
+        }),
+        ..out_message("stuck-burn", ts + 1, "sending", true)
+    };
+    let file = StoredMessage {
+        msg_type: "file".to_owned(),
+        ..out_message("stuck-file", ts + 2, "sending", false)
+    };
+    for item in [&normal, &burn, &file] {
+        assert!(store.insert_message(owner, item).await.unwrap());
+    }
+
+    let changed = store.requeue_stuck(owner).await.unwrap();
+    assert_eq!(changed, 1, "只应把普通外发文本退回队列，实际改了 {changed} 条");
+
+    let history = store.history(owner, "bob", None, 10).await.unwrap();
+    let status_of = |id: &str| {
+        history
+            .iter()
+            .find(|m| m.msg_id == id)
+            .map(|m| m.status.as_str())
+            .unwrap()
+    };
+    assert_eq!(status_of("stuck-normal"), "queued");
+    assert_eq!(status_of("stuck-burn"), "sending", "闪照绝不进离线队列");
+    assert_eq!(status_of("stuck-file"), "sending", "文件不塞进文本队列");
+}

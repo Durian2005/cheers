@@ -250,9 +250,26 @@ pub fn state_name(state: &ConnState) -> &'static str {
 /// - `file:progress` `{ peerId, msgId, fileId, transferred, total, bps }`（节流后，只推进度条）
 /// - `file:state` `{ peerId, msgId, fileId, state, reason? }`（阶段切换，终态必发）
 /// - `msg:typing` `{ peerId, isTyping }`（对端输入状态，**不落库**，protocol §4.4）
-pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) {
+pub fn spawn_msg_forwarder(
+    app: AppHandle,
+    mut rx: UnboundedReceiver<MsgEvent>,
+    session: Arc<StdMutex<Option<CtrlSession>>>,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
+    hub: P2pHub,
+) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
+            // 断链触发的内部唤醒：不推前端事件，直接去重后重连补发离线队列。
+            if let MsgEvent::LinkLost { peer_id } = &event {
+                reconnect_for_queue(
+                    peer_id,
+                    Arc::clone(&session),
+                    Arc::clone(&profile),
+                    hub.clone(),
+                );
+                continue;
+            }
+
             let result = match &event {
                 MsgEvent::New { peer_id, message } => {
                     app.emit("msg:new", json!({ "peerId": peer_id, "message": message }))
@@ -313,6 +330,9 @@ pub fn spawn_msg_forwarder(app: AppHandle, mut rx: UnboundedReceiver<MsgEvent>) 
                         "localPath": local_path,
                     }),
                 ),
+
+                // 上面已拦截（continue），列出来只是为了让 match 穷尽且万一漏拦截也不 panic。
+                MsgEvent::LinkLost { .. } => Ok(()),
             };
 
             if let Err(err) = result {
@@ -383,5 +403,58 @@ fn wake_offline_queue(
             // 会自然再试一次；在这里加重试循环只会把失败放大成风暴。
             Err(err) => eprintln!("[cheers] 上线唤醒建连失败：peer={peer} {err}"),
         }
+    });
+}
+
+/// 断链后的主动重连与补发（普通文本断链回队后的闭环）。
+///
+/// 与 [`wake_offline_queue`] 的区别只在三点：
+/// - 先短暂等待再查队列：断链瞬间读循环、发送任务同时醒来，发送任务要把 `queued`
+///   写进本地库才查得到；立刻查会看到 `0` 而漏掉这次重连。
+/// - 新连接已经建好时直接触发 [`P2pHub::flush_queue`]（覆盖"旧连接被替换，但旧链上
+///   刚回队的消息还没被新链补发"的窗口）。
+/// - 用 `P2pHub` 的 `reconnecting` 集合去重：几十条并发消息同时断链回队只会有一次建连。
+fn reconnect_for_queue(
+    user_id: &str,
+    session: Arc<StdMutex<Option<CtrlSession>>>,
+    profile: Arc<RwLock<Option<SelfProfile>>>,
+    hub: P2pHub,
+) {
+    let peer = user_id.to_owned();
+
+    tauri::async_runtime::spawn(async move {
+        if !hub.begin_reconnect(&peer).await {
+            return;
+        }
+
+        let run = async {
+            // 给刚被唤醒的发送任务留出本地库落 `queued` 的时间（Mongo 单条更新通常 <5ms）。
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+            for attempt in 0..2 {
+                if hub.is_online(&peer).await {
+                    hub.flush_queue(&peer).await;
+                    return;
+                }
+
+                if hub.queued_for_peer(&peer).await > 0 {
+                    match crate::commands::ensure_link(&session, &profile, &hub, &peer).await {
+                        // attach 成功会自动补发该会话的队列。
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("[cheers] 断链重连失败（保留队列待下次触发）：peer={peer} {err}");
+                        }
+                    }
+                    return;
+                }
+
+                if attempt == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
+        };
+
+        run.await;
+        hub.end_reconnect(&peer).await;
     });
 }

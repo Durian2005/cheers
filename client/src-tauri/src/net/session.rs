@@ -7,7 +7,8 @@
 //!
 //! 1. **先落库再发帧**。反过来（先发后落）会在崩溃时丢消息，而且没法重发——
 //!    "发出去了但库里没有"是最难补的状态。
-//! 2. **等 `ACK` 才算送达**。10 秒没等到就标 `failed`，不假装成功。
+//! 2. **等 `ACK` 才算送达**。直连断开时普通文本退回 `queued` 等重连补发；10 秒没等到
+//!    `ACK` 标 `failed`（闪照任何时候都不排队，断链直接焚毁标 `failed`）。
 //! 3. **补发必须保序且串行**。前一条没 `ACK` 不放下一条；并发补发会让对方看到乱序，
 //!    而乱序在聊天里是"语义错误"，不只是显示问题。
 //!
@@ -132,6 +133,14 @@ pub enum MsgEvent {
         /// 只写库不带路径的话，用户要重开会话才看得见这个按钮。
         local_path: Option<String>,
     },
+    /// 当前直连已断开（内部信号，不推给前端）。
+    ///
+    /// 转发任务收到后检查该好友是否还有 `queued` 消息，有就主动重连补发，
+    /// 不再干等对端下一次上线（`Presence`）。
+    LinkLost {
+        /// 对方 userId。
+        peer_id: String,
+    },
 }
 
 /// 发送结果。
@@ -142,7 +151,7 @@ pub enum SendOutcome {
         /// 消息 id。
         msg_id: String,
     },
-    /// 对方不在线，已压入本地队列。
+    /// 对方不在线或直连中断，已压入本地队列（重连后自动补发）。
     Queued {
         /// 消息 id。
         msg_id: String,
@@ -202,6 +211,16 @@ struct LinkHandle {
     /// 这条是本端发起的还是接下的。双连去重要判断"该留哪一条"，只看 id 不够：
     /// 两条连接的 `role` 不同，同一条在两端看到的 `role` 也相反。
     role: Role,
+}
+
+/// 一条正在等 `ACK` 的发送：记下它走的是哪条连接。
+///
+/// 只按 `peer_id` 批量中止会误伤「旧链断开、新链刚建好时刚发出的消息」——
+/// 同一好友可以换连接，只有 `writer` 指针相同才说明消息真的死在这条链上。
+struct PendingAck {
+    peer_id: String,
+    writer: Arc<Mutex<P2pWriter>>,
+    reply: oneshot::Sender<()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -404,10 +423,12 @@ pub struct P2pHub {
     owner: Arc<RwLock<Option<SelfProfile>>>,
     store: Arc<RwLock<Option<LocalStore>>>,
     links: Arc<Mutex<HashMap<String, LinkHandle>>>,
-    /// 等待 `ACK` 的消息：`msgId` → 回执通道。
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    /// 等待 `ACK` 的消息：`msgId` → 等待项（含它所属的那条连接）。
+    pending: Arc<Mutex<HashMap<String, PendingAck>>>,
     /// 正在补发的会话，用于防抖（一次上线可能触发多个事件）。
     flushing: Arc<Mutex<HashSet<String>>>,
+    /// 正在因断链重连的会话，防止并发发送一起失败时同时发起几十次握手。
+    reconnecting: Arc<Mutex<HashSet<String>>>,
     /// 等 `FILE_OFFER` 表态的发送方：`(peerId, fileId)` → 回执通道。
     ///
     /// **先登记再发 OFFER**：如果后登记，对端反应快时 ACCEPT 会在登记前到达，
@@ -437,6 +458,7 @@ impl P2pHub {
             links: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             flushing: Arc::new(Mutex::new(HashSet::new())),
+            reconnecting: Arc::new(Mutex::new(HashSet::new())),
             file_waiters: Arc::new(Mutex::new(HashMap::new())),
             transfers: Arc::new(Mutex::new(HashMap::new())),
             incoming: Arc::new(Mutex::new(HashMap::new())),
@@ -454,6 +476,74 @@ impl P2pHub {
     /// 某条连接是否在池里。UI 判断"能不能直接发"用。
     pub async fn is_online(&self, peer_id: &str) -> bool {
         self.links.lock().await.contains_key(peer_id)
+    }
+
+    /// 标记开始一次断链重连；已有重连在进行时返回 `false`，调用方直接退出。
+    pub(crate) async fn begin_reconnect(&self, peer_id: &str) -> bool {
+        self.reconnecting
+            .lock()
+            .await
+            .insert(peer_id.to_owned())
+    }
+
+    /// 重连流程结束（无论成败），允许下一次断链再触发。
+    pub(crate) async fn end_reconnect(&self, peer_id: &str) {
+        self.reconnecting.lock().await.remove(peer_id);
+    }
+
+    /// 把一条连接从池里摘除，并立即中止**写在这条连接上**的所有 ACK 等待者。
+    ///
+    /// 两个细节缺一不可：
+    /// - `Arc::ptr_eq`：旧连接被新连接顶替后再退出，绝不能把池里的新连接删掉，
+    ///   也不能停掉新连接的在途文件传输；
+    /// - 按 `writer` 过滤 `pending`：只唤醒真正死在这条链上的发送方，它们收到
+    ///   `Err(RecvError)` 后立刻收尾（普通文本退回 `queued`、闪照焚毁），不再白等 10s。
+    ///
+    /// 返回 `(是否摘掉了当前池内连接, 中止的等待者数量)`。
+    async fn retire_link(
+        &self,
+        peer_id: &str,
+        writer: &Arc<Mutex<P2pWriter>>,
+    ) -> (bool, usize) {
+        let removed_current = {
+            let mut links = self.links.lock().await;
+            match links.get(peer_id) {
+                Some(current) if Arc::ptr_eq(&current.writer, writer) => {
+                    links.remove(peer_id);
+                    true
+                }
+                _ => false,
+            }
+        };
+
+        let aborted = {
+            let mut pending = self.pending.lock().await;
+            let keys: Vec<String> = pending
+                .iter()
+                .filter(|(_, item)| {
+                    item.peer_id == peer_id && Arc::ptr_eq(&item.writer, writer)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            let count = keys.len();
+            for key in keys {
+                // remove 即 drop sender，所有对应 `reply_rx` 立即醒来。
+                pending.remove(&key);
+            }
+            count
+        };
+
+        if removed_current {
+            self.fail_peer_transfers(peer_id).await;
+        }
+
+        (removed_current, aborted)
+    }
+
+    fn emit_link_lost(&self, peer_id: &str) {
+        let _ = self.events.send(MsgEvent::LinkLost {
+            peer_id: peer_id.to_owned(),
+        });
     }
 
     async fn store(&self) -> Option<LocalStore> {
@@ -569,7 +659,12 @@ impl P2pHub {
             loop {
                 match reader.recv().await {
                     Ok(Some(P2pInbound::Message(msg))) => {
-                        hub.handle_inbound(&read_peer, msg, &writer).await
+                        // BYE 是对端明确告别：立刻跳出读循环走摘链收尾，不再多等一次 TCP EOF。
+                        let is_bye = matches!(msg, P2pMsg::Bye(_));
+                        hub.handle_inbound(&read_peer, msg, &writer).await;
+                        if is_bye {
+                            break;
+                        }
                     }
                     Ok(Some(P2pInbound::Chunk { header, data })) => {
                         hub.handle_inbound_chunk(&read_peer, header, data).await
@@ -584,23 +679,11 @@ impl P2pHub {
                 }
             }
 
-            // 只清理"自己这条"：新连接可能已经顶替进来。
-            let removed_current = {
-                let mut links = hub.links.lock().await;
-                match links.get(&read_peer) {
-                    Some(current) if Arc::ptr_eq(&current.writer, &writer) => {
-                        links.remove(&read_peer);
-                        true
-                    }
-                    _ => false,
-                }
-            };
-
-            // 只有"当前这条"断了才作废在途传输。被顶替的那条（重连前的旧连接）
-            // 不能去动传输：那些传输已经在新的连接上重新跑着了，误判会让它
-            // 显示"传输失败"却其实还在传。
-            if removed_current {
-                hub.fail_peer_transfers(&read_peer).await;
+            // retire_link 内部只摘"自己这条"，并按 writer 指针中止这条链上的 ACK 等待者：
+            // 新连接已经顶替进来时，不会误删新链，也不会动新链上的在途传输。
+            let (removed_current, aborted) = hub.retire_link(&read_peer, &writer).await;
+            if removed_current || aborted > 0 {
+                hub.emit_link_lost(&read_peer);
             }
         });
 
@@ -733,9 +816,9 @@ impl P2pHub {
             }
 
             P2pMsg::Ack(ack) => {
-                if let Some(reply) = self.pending.lock().await.remove(&ack.msg_id) {
+                if let Some(item) = self.pending.lock().await.remove(&ack.msg_id) {
                     // 发送方可能已经超时放弃，send 失败是正常情况。
-                    let _ = reply.send(());
+                    let _ = item.reply.send(());
                 }
             }
 
@@ -864,7 +947,9 @@ impl P2pHub {
 
     /// 发送一条文本。
     ///
-    /// 在线：落库 `sending` → 发帧 → 等 `ACK`（10 秒）→ `delivered` / `failed`。
+    /// 在线：落库 `sending` → 发帧 → 等 `ACK`（10 秒）→ `delivered`。
+    /// 直连中断：普通文本退回 `queued` 并触发重连补发（`(ownerId, msgId)` 唯一索引保证幂等）；
+    /// 闪照断链不排队，仍走 `failed` 并焚毁。10 秒无 `ACK` 才判 `failed`（`ack_timeout`）。
     /// 离线：落库 `queued`，等对方上线由 [`Self::flush_queue`] 补发。
     ///
     /// `burn=true` 时是本端**发出即焚**：原文从不落库（`content` 存空），
@@ -953,7 +1038,14 @@ impl P2pHub {
         self.emit_status(peer_id, &msg_id, MessageStatus::Sending);
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.pending.lock().await.insert(msg_id.clone(), reply_tx);
+        self.pending.lock().await.insert(
+            msg_id.clone(),
+            PendingAck {
+                peer_id: peer_id.to_owned(),
+                writer: Arc::clone(&link.writer),
+                reply: reply_tx,
+            },
+        );
 
         // 帧里仍是明文：链路已 TLS（protocol §8.2）。加密只发生在**接收方落库**这一步。
         let frame = P2pMsg::Text(Text {
@@ -966,12 +1058,8 @@ impl P2pHub {
 
         if link.writer.lock().await.send(&frame).await.is_err() {
             self.pending.lock().await.remove(&msg_id);
-            self.settle_text(&owner, peer_id, &msg_id, MessageStatus::Failed, burn)
-                .await;
-            return Ok(SendOutcome::Failed {
-                msg_id,
-                reason: "connection_lost",
-            });
+            let _ = self.retire_link(peer_id, &link.writer).await;
+            return self.finish_interrupted_text(&owner, peer_id, &msg_id, burn).await;
         }
 
         match timeout(ACK_TIMEOUT, reply_rx).await {
@@ -980,13 +1068,24 @@ impl P2pHub {
                     .await;
                 Ok(SendOutcome::Delivered { msg_id })
             }
-            // 超时或回执通道被丢弃：都不算送达。
-            _ => {
+            // 回执通道被 retire_link 主动丢弃 = 这条链已经死了：普通文本退回队列等重连，
+            // 不白等 10 秒，也不把一次网络抖动直接变成用户眼里的"发送失败"。
+            Ok(Err(_)) => {
                 self.pending.lock().await.remove(&msg_id);
+                self.finish_interrupted_text(&owner, peer_id, &msg_id, burn).await
+            }
+            // 真超时（10 秒没 ACK）：TCP 有序可靠，要么链路半开、要么对端迟迟落不了库，
+            // 这条连接本身已可疑——摘掉它并触发重连，消息本身保持 failed 交还用户判断。
+            Err(_) => {
+                self.pending.lock().await.remove(&msg_id);
+                let (removed_current, _) = self.retire_link(peer_id, &link.writer).await;
                 // D9：闪照超时也焚毁（原文本来就没留），只是状态标成 failed——
                 // "以为发了其实没发"比"看到发送失败"更糟。
                 self.settle_text(&owner, peer_id, &msg_id, MessageStatus::Failed, burn)
                     .await;
+                if removed_current {
+                    self.emit_link_lost(peer_id);
+                }
                 Ok(SendOutcome::Failed {
                     msg_id,
                     reason: "ack_timeout",
@@ -1017,6 +1116,36 @@ impl P2pHub {
         }
 
         self.emit_status(peer_id, msg_id, status);
+    }
+
+    /// 直连中断（写失败或连接被摘除）时普通文本回队列，闪照按 D9 焚毁为 `failed`。
+    ///
+    /// 重投安全性由两条保证：接收方按 `(ownerId, msgId)` 去重、重投仍回 `ACK`；
+    /// 发送方本地库里已有同一 `msgId`（状态从 `failed`/`sending` 改回 `queued`），
+    /// 重连后 [`Self::flush_queue`] 会按同一个 `msgId` 补发。
+    async fn finish_interrupted_text(
+        &self,
+        owner: &str,
+        peer_id: &str,
+        msg_id: &str,
+        burn: bool,
+    ) -> Result<SendOutcome, SendError> {
+        if burn {
+            self.settle_text(owner, peer_id, msg_id, MessageStatus::Failed, true)
+                .await;
+            self.emit_link_lost(peer_id);
+            return Ok(SendOutcome::Failed {
+                msg_id: msg_id.to_owned(),
+                reason: "connection_lost",
+            });
+        }
+
+        self.settle_text(owner, peer_id, msg_id, MessageStatus::Queued, false)
+            .await;
+        self.emit_link_lost(peer_id);
+        Ok(SendOutcome::Queued {
+            msg_id: msg_id.to_owned(),
+        })
     }
 
     /// 入队（对方不在线）。
@@ -1129,26 +1258,30 @@ impl P2pHub {
                     reveal_sec: None,
                 });
 
-                // 先改 sending 再发：补发的中途崩溃时，这条不会既不在队列又没发出去。
-                // 它停在 `sending`，重启后既不会被补发也不会被误认为已送达。
+                // 先改 sending 再发：补发的中途进程被杀时不会既不在队列又显示已送达；
+                // 下次 attach 时 `requeue_stuck` 会把卡住的普通文本退回 `queued`。
                 let _ = store
                     .mark_status(&owner, &msg.msg_id, MessageStatus::Sending)
                     .await;
                 self.emit_status(peer_id, &msg.msg_id, MessageStatus::Sending);
 
                 let (reply_tx, reply_rx) = oneshot::channel();
-                self.pending
-                    .lock()
-                    .await
-                    .insert(msg.msg_id.clone(), reply_tx);
+                self.pending.lock().await.insert(
+                    msg.msg_id.clone(),
+                    PendingAck {
+                        peer_id: peer_id.to_owned(),
+                        writer: Arc::clone(&link.writer),
+                        reply: reply_tx,
+                    },
+                );
 
                 if link.writer.lock().await.send(&frame).await.is_err() {
                     self.pending.lock().await.remove(&msg.msg_id);
-                    // 发不出去：退回 queued，等下次上线。
-                    let _ = store
-                        .mark_status(&owner, &msg.msg_id, MessageStatus::Queued)
+                    let _ = self.retire_link(peer_id, &link.writer).await;
+                    // 发不出去：退回 queued，并主动触发一次重连（不必干等上线）。
+                    self.settle(&owner, peer_id, &msg.msg_id, MessageStatus::Queued)
                         .await;
-                    self.emit_status(peer_id, &msg.msg_id, MessageStatus::Queued);
+                    self.emit_link_lost(peer_id);
                     return Ok(());
                 }
 
@@ -1157,13 +1290,23 @@ impl P2pHub {
                         self.settle(&owner, peer_id, &msg.msg_id, MessageStatus::Delivered)
                             .await;
                     }
-                    _ => {
-                        self.pending.lock().await.remove(&msg.msg_id);
-                        // 没等到 ACK：保持 queued，下次上线再试。
-                        let _ = store
-                            .mark_status(&owner, &msg.msg_id, MessageStatus::Queued)
+                    Ok(Err(_)) => {
+                        // 补发途中断链：本条保持 queued，retire_link 已摘链，唤醒重连补发。
+                        self.settle(&owner, peer_id, &msg.msg_id, MessageStatus::Queued)
                             .await;
-                        self.emit_status(peer_id, &msg.msg_id, MessageStatus::Queued);
+                        self.emit_link_lost(peer_id);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        self.pending.lock().await.remove(&msg.msg_id);
+                        // 超时：保持 queued 下次再试，但把可疑死链摘掉并触发重连。
+                        let (removed_current, _) =
+                            self.retire_link(peer_id, &link.writer).await;
+                        self.settle(&owner, peer_id, &msg.msg_id, MessageStatus::Queued)
+                            .await;
+                        if removed_current {
+                            self.emit_link_lost(peer_id);
+                        }
                         return Ok(());
                     }
                 }
@@ -2752,4 +2895,322 @@ fn preview_of(content: &str) -> String {
 /// 当前毫秒时间戳。
 fn now_millis() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64 / 1_000_000
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod tests {
+    use super::*;
+    use crate::net::p2p::{
+        connect_peer, P2pEvent, P2pListener, PeerDirectory, PeerEndpointInfo, PeerResolver,
+        ResolveError,
+    };
+    use peerline_protocol::identity::Identity;
+    use peerline_protocol::msg::Bye;
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::watch;
+
+    struct NullResolver(Option<String>);
+
+    impl PeerResolver for NullResolver {
+        fn resolve<'a>(
+            &'a self,
+            _fingerprint: &'a str,
+        ) -> Pin<Box<dyn Future<Output = crate::net::p2p::ResolveResult> + Send + 'a>> {
+            let answer = self.0.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    struct FixedDir(PeerEndpointInfo);
+
+    impl PeerDirectory for FixedDir {
+        fn endpoint<'a>(
+            &'a self,
+            _user_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<PeerEndpointInfo>, ResolveError>> + Send + 'a>>
+        {
+            let answer = Some(self.0.clone());
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    struct BobServer {
+        dir: PeerEndpointInfo,
+        events: mpsc::UnboundedReceiver<P2pEvent>,
+        shutdown: watch::Sender<bool>,
+        _dir: PathBuf,
+    }
+
+    impl Drop for BobServer {
+        fn drop(&mut self) {
+            let _ = self.shutdown.send(true);
+            let _ = std::fs::remove_dir_all(&self._dir);
+        }
+    }
+
+    async fn start_bob() -> BobServer {
+        let path = std::env::temp_dir().join(format!("cheers-test-bob-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("建临时目录失败");
+        let identity = Identity::load_or_create(&path).expect("生成身份失败");
+        let listener = P2pListener::bind(
+            identity,
+            Arc::new(RwLock::new(Some(SelfProfile {
+                user_id: "bob".to_owned(),
+                nickname: "bob".to_owned(),
+            }))),
+        )
+        .await
+        .expect("监听失败");
+        let endpoint = PeerEndpointInfo {
+            ip: "127.0.0.1".to_owned(),
+            port: listener.port(),
+            fingerprint: listener.fingerprint().to_owned(),
+        };
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        tokio::spawn(listener.run(
+            Arc::new(NullResolver(Some("alice".to_owned()))),
+            events_tx,
+            shutdown_rx,
+        ));
+        BobServer {
+            dir: endpoint,
+            events,
+            shutdown,
+            _dir: path,
+        }
+    }
+
+    /// 连一条到 `bob` 的 TLS 直连，并把对端 session 交还调用方持有。
+    async fn connect_pair(bob: &mut BobServer) -> (P2pSession, P2pSession) {
+        let path = std::env::temp_dir().join(format!("cheers-test-alice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("建临时目录失败");
+        let identity = Identity::load_or_create(&path).expect("生成身份失败");
+        let local = SelfProfile {
+            user_id: "alice".to_owned(),
+            nickname: "alice".to_owned(),
+        };
+        let directory = FixedDir(bob.dir.clone());
+        let connected = connect_peer(&directory, &identity, &local, "bob")
+            .await
+            .expect("直连失败");
+        let _ = std::fs::remove_dir_all(&path);
+        let event = timeout(Duration::from_secs(5), bob.events.recv())
+            .await
+            .expect("等对端 Ready 超时")
+            .expect("对端事件通道关闭");
+        let P2pEvent::Ready(peer_session) = event else {
+            panic!("期望对端 Ready");
+        };
+        (connected, *peer_session)
+    }
+
+    fn bare_hub() -> (P2pHub, mpsc::UnboundedReceiver<MsgEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let hub = P2pHub::new(
+            Arc::new(RwLock::new(Some(SelfProfile {
+                user_id: "alice".to_owned(),
+                nickname: "alice".to_owned(),
+            }))),
+            Arc::new(RwLock::new(None)),
+            tx,
+        );
+        (hub, rx)
+    }
+
+    async fn wait_pending(hub: &P2pHub, msg_id: &str) {
+        timeout(Duration::from_secs(2), async {
+            while !hub.pending.lock().await.contains_key(msg_id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("消息未及时登记 ACK 等待");
+    }
+
+    #[tokio::test]
+    async fn retire_link_按连接指针清理_不误删新链也不中止新链在途请求() {
+        let (hub, _rx) = bare_hub();
+        let mut bob = start_bob().await;
+
+        let (alice1, bob1) = connect_pair(&mut bob).await;
+        let (alice2, bob2) = connect_pair(&mut bob).await;
+        let w1 = Arc::new(Mutex::new(alice1.split().1));
+        let w2 = Arc::new(Mutex::new(alice2.split().1));
+
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let (tx3, mut rx3) = oneshot::channel();
+        {
+            let mut links = hub.links.lock().await;
+            links.insert(
+                "bob".to_owned(),
+                LinkHandle {
+                    writer: Arc::clone(&w1),
+                    role: Role::Initiator,
+                },
+            );
+            // 新连接 w2 顶替旧连接 w1。
+            links.insert(
+                "bob".to_owned(),
+                LinkHandle {
+                    writer: Arc::clone(&w2),
+                    role: Role::Initiator,
+                },
+            );
+            let mut pending = hub.pending.lock().await;
+            pending.insert(
+                "old-link".to_owned(),
+                PendingAck {
+                    peer_id: "bob".to_owned(),
+                    writer: Arc::clone(&w1),
+                    reply: tx1,
+                },
+            );
+            pending.insert(
+                "new-link".to_owned(),
+                PendingAck {
+                    peer_id: "bob".to_owned(),
+                    writer: Arc::clone(&w2),
+                    reply: tx2,
+                },
+            );
+            pending.insert(
+                "other-peer".to_owned(),
+                PendingAck {
+                    peer_id: "carol".to_owned(),
+                    writer: Arc::clone(&w1),
+                    reply: tx3,
+                },
+            );
+        }
+
+        // 旧链退出：不是池里的当前连接，只中止绑在 w1 上且属于 bob 的那一项。
+        let (removed, aborted) = hub.retire_link("bob", &w1).await;
+        assert!(!removed, "池里已是 w2，旧链退出不能返回 removed=true");
+        assert_eq!(aborted, 1);
+        assert!(hub.is_online("bob").await, "新连接必须还在池里");
+        assert!(
+            matches!(timeout(Duration::from_millis(100), &mut rx1).await, Ok(Err(_))),
+            "旧链上的等待者应立即收到通道关闭"
+        );
+        assert!(timeout(Duration::from_millis(50), &mut rx2).await.is_err());
+        assert!(timeout(Duration::from_millis(50), &mut rx3).await.is_err());
+
+        // 当前链退出：摘除池内连接并唤醒它自己的等待者。
+        let (removed_now, aborted_now) = hub.retire_link("bob", &w2).await;
+        assert!(removed_now);
+        assert_eq!(aborted_now, 1);
+        assert!(!hub.is_online("bob").await);
+        assert!(matches!(
+            timeout(Duration::from_millis(100), &mut rx2).await,
+            Ok(Err(_))
+        ));
+
+        drop((bob1, bob2));
+    }
+
+    #[tokio::test]
+    async fn 断链在途请求立即唤醒_普通文本退回queued_闪照保持failed() {
+        let (hub, mut rx) = bare_hub();
+        let mut bob = start_bob().await;
+
+        // 1. 普通文本：已写入帧但还没 ACK 时把对端连接直接掐掉。
+        let (alice1, bob1) = connect_pair(&mut bob).await;
+        hub.attach(alice1).await;
+        let send_hub = hub.clone();
+        let task = tokio::spawn(async move {
+            send_hub
+                .send_text("bob", "断链时应回队", Some("m-normal".to_owned()), false)
+                .await
+        });
+        wait_pending(&hub, "m-normal").await;
+        let started = Instant::now();
+        drop(bob1);
+        let outcome = timeout(Duration::from_secs(3), task)
+            .await
+            .expect("断链后不能挂到 10s 超时才返回")
+            .expect("发送任务不应 panic")
+            .expect("send_text 返回错误");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "应在毫秒内被唤醒，实际 {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(outcome, SendOutcome::Queued { ref msg_id } if msg_id == "m-normal"),
+            "普通文本断链应回队列，实际 {outcome:?}"
+        );
+
+        // 等所有由本次断链产生的事件进 channel，确认发过 LinkLost 与 Queued 状态。
+        let mut saw_link_lost = false;
+        let mut saw_queued = false;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(200), rx.recv()).await {
+            match event {
+                MsgEvent::LinkLost { .. } => saw_link_lost = true,
+                MsgEvent::Status {
+                    status: MessageStatus::Queued,
+                    ..
+                } => saw_queued = true,
+                _ => {}
+            }
+        }
+        assert!(saw_link_lost, "断链应广播 LinkLost 以触发主动重连");
+        assert!(saw_queued, "普通文本断链应广播 queued 状态");
+
+        // 2. 闪照：同样断链，但必须 failed（connection_lost），绝不转 queued。
+        let (alice2, bob2) = connect_pair(&mut bob).await;
+        hub.attach(alice2).await;
+        let burn_hub = hub.clone();
+        let burn_task = tokio::spawn(async move {
+            burn_hub
+                .send_text("bob", "闪照不排队", Some("m-burn".to_owned()), true)
+                .await
+        });
+        wait_pending(&hub, "m-burn").await;
+        drop(bob2);
+        let burn_outcome = timeout(Duration::from_secs(3), burn_task)
+            .await
+            .expect("闪照断链也不应等满 10s")
+            .expect("闪照任务不应 panic")
+            .expect("send_text 返回错误");
+        assert!(
+            matches!(burn_outcome, SendOutcome::Failed { reason, .. } if reason == "connection_lost"),
+            "闪照断链必须立即失败且不排队，实际 {burn_outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn 收到BYE立即摘链并触发LinkLost() {
+        let (hub, mut rx) = bare_hub();
+        let mut bob = start_bob().await;
+        let (alice, mut bob_session) = connect_pair(&mut bob).await;
+        hub.attach(alice).await;
+        assert!(hub.is_online("bob").await);
+
+        bob_session
+            .send(&P2pMsg::Bye(Bye {
+                reason: "test_close".to_owned(),
+            }))
+            .await
+            .expect("发 BYE 失败");
+
+        timeout(Duration::from_secs(2), async {
+            while hub.is_online("bob").await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("收到 BYE 后应立即从连接池摘除");
+
+        let mut saw_link_lost = false;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(200), rx.recv()).await {
+            if matches!(event, MsgEvent::LinkLost { .. }) {
+                saw_link_lost = true;
+            }
+        }
+        assert!(saw_link_lost, "BYE 摘链后应广播 LinkLost");
+    }
 }
