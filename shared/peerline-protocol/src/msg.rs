@@ -385,8 +385,14 @@ pub struct ProfileUpdated {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocAccountOk {
-    /// 形如 `U-2026-0001`，大写；登录时用它当 `username`。
+    /// 形如 `202600001`；失败应答为空串，登录时用它当 `username`。
     pub username: String,
+    /// 失败原因码（如 `1008` 存储不可用）；成功时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    /// 面向用户的失败说明；成功时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// 修改密码请求（type 74）。
@@ -857,6 +863,8 @@ mod tests {
             ControlMsg::AllocAccount(Empty {}),
             ControlMsg::AllocAccountOk(AllocAccountOk {
                 username: "U-2026-0001".into(),
+                code: None,
+                message: None,
             }),
             // 改密码两帧：请求带新旧两段 stage1，应答是纯结果。
             ControlMsg::ChangePassword(ChangePassword {

@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Threading.Channels;
+using MongoDB.Driver;
 using Peerline.Server.Db;
 using Peerline.Server.Handlers;
 using Peerline.Server.Net;
@@ -207,6 +208,34 @@ internal sealed class Session : IDisposable
             return;
         }
 
+        try
+        {
+            await DispatchCoreAsync(message, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsStorageFailure(ex, cancellationToken))
+        {
+            // 日志只记异常类型名：Mongo 写异常可能回显命令文档（含 passwordHash），绝不能落日志（AGENTS §11）。
+            Console.Error.WriteLine(
+                $"[cheers] 存储操作失败（type={(byte)message.Type}，{ex.GetType().Name}），按 1008 / 关闭会话处理");
+
+            var failure = StorageFailureReply(message);
+            if (failure is not null)
+            {
+                // 用 None 而不是可能已被取消的令牌：存储刚超时失败，这条 1008 必须尽力写出。
+                await SendAsync(failure, CancellationToken.None).ConfigureAwait(false);
+            }
+            else
+            {
+                // 纯列表/端点查询的应答没有 code 字段，伪造空列表会把界面清空、伪造 online=false 会把在线好友判离线。
+                // 关闭本会话（写循环排空后断开），客户端在途请求立即得 ConnectionLost 并 3s 自动重连。
+                Close();
+            }
+        }
+    }
+
+    /// <summary>真正执行各业务处理器的分派。存储异常统一由外层 <see cref="DispatchAsync"/> 兜底。</summary>
+    private async Task DispatchCoreAsync(IMessage message, CancellationToken cancellationToken)
+    {
         switch (message)
         {
             case Ping:
@@ -464,7 +493,36 @@ internal sealed class Session : IDisposable
                 Console.WriteLine($"[cheers] 暂未处理的消息 {message.Type}（来自 {_remote}）");
                 break;
         }
-    }
+        }
+
+    /// <summary>
+    /// 判断是否属于「服务端存储暂不可用」：Mongo 驱动异常、驱动/命令超时，或非本会话取消导致的取消。
+    /// 进程退出（cancellationToken 已取消）不算存储故障，照常抛出让会话退出。
+    /// </summary>
+    private static bool IsStorageFailure(Exception ex, CancellationToken cancellationToken) =>
+        ex is MongoException or TimeoutException
+        || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested);
+
+    /// <summary>
+    /// 为带错误字段的请求构造 <c>1008</c> 失败应答；返回 <c>null</c> 表示该应答无 <c>code</c> 字段，
+    /// 调用方应关闭会话而不是伪造空结果。<c>PEER_IDENTIFY</c> 例外：<c>userId:null</c> 本来就是「归属未知」的安全语义。
+    /// </summary>
+    private static IMessage? StorageFailureReply(IMessage request) => request switch
+    {
+        AllocAccount => new AllocAccountOk(string.Empty, ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        Login => new LoginErr(ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        Register => new RegisterResult(false, ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        ChangePassword => new ChangePasswordResult(false, ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        FriendAdd => new FriendAddResult(false, ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        FriendAccept => new FriendAcceptResult(false, ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        FriendReject => new FriendRejectResult(false, ErrorCodes.StorageUnavailable, StorageFailureMessage),
+        ProfileUpdate => new ProfileUpdated(false, ErrorCodes.StorageUnavailable, StorageFailureMessage, User: null),
+        PeerIdentifyReq => new PeerIdentify(UserId: null),
+        _ => null,
+    };
+
+    /// <summary>1008 统一文案：与 <c>docs/protocol.md</c> §3.3 一致。</summary>
+    private const string StorageFailureMessage = "服务存储暂不可用，请稍后重试";
 
     /// <summary>
     /// 校验本连接的业务帧资格。不通过时回 1003 并关闭会话。

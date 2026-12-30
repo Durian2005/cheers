@@ -204,6 +204,8 @@ async fn spawn_register_server(
                 Ok(Some(ControlMsg::AllocAccount(_))) => {
                     let allocated = ControlMsg::AllocAccountOk(AllocAccountOk {
                         username: TEST_ACCOUNT.to_owned(),
+                        code: None,
+                        message: None,
                     });
                     if let Ok(body) = allocated.encode() {
                         let header = Header::new(allocated.ty(), body.len() as u32);
@@ -272,6 +274,61 @@ async fn 注册_端到端_被拒_回协议错误码1002() {
     assert_eq!(
         seen[0].password_hash, stage1,
         "服务端收到的必须是派生串而非明文"
+    );
+}
+
+#[tokio::test]
+async fn 注册_取号返回1008_直接带存储错误码且不发REGISTER帧() {
+    let dir = TempDir::new("auth-alloc-1008");
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定失败");
+    let addr = listener.local_addr().expect("读取地址失败").to_string();
+    let acceptor = TlsAcceptor::from(server_config(&identity));
+
+    let (extra_tx, extra_rx) = tokio::sync::oneshot::channel::<bool>();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept 失败");
+        let mut stream = acceptor.accept(tcp).await.expect("TLS 握手失败");
+        let (header, _) = read_frame(&mut stream).await.expect("读 ALLOC_ACCOUNT");
+        assert_eq!(header.ty, 72);
+        let fail = ControlMsg::AllocAccountOk(AllocAccountOk {
+            username: String::new(),
+            code: Some(1008),
+            message: Some("服务存储暂不可用，请稍后重试".to_owned()),
+        });
+        let body = fail.encode().expect("编码失败");
+        write_frame(&mut stream, Header::new(fail.ty(), body.len() as u32), &body)
+            .await
+            .expect("写应答失败");
+
+        // 客户端若在 1s 内还发来第二帧（REGISTER），说明它拿空 username 继续派生了。
+        let extra = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_frame(&mut stream),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some();
+        let _ = extra_tx.send(extra);
+    });
+
+    let outcome = register_once(
+        &addr,
+        &dir.path().join("known_hosts.json"),
+        DEMO_PASSWORD,
+        "不应落库",
+    )
+    .await
+    .expect("1008 是业务结果而非网络层 Err");
+
+    assert!(!outcome.ok);
+    assert_eq!(outcome.code.as_deref(), Some("1008"));
+    assert_eq!(outcome.username, None);
+    server.await.expect("服务端任务失败");
+    assert!(
+        !extra_rx.await.expect("接收断言通道失败"),
+        "取号失败后客户端不应继续发送 REGISTER"
     );
 }
 

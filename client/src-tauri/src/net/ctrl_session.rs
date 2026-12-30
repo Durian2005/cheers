@@ -16,8 +16,10 @@
 //! 两条**不自动重连**的路径（改动前先想清楚为什么）：
 //! 1. **指纹不符是安全事件**：静默循环等于反复向冒充者证明"这里有人在乎这个地址"，
 //!    必须停下来让用户决策。
-//! 2. **凭据被拒是确定性失败**：错密码重试一百次还是错，只会把服务端的哈希算力
+//! 2. **凭据被拒（1001/1003）是确定性失败**：错密码重试一百次还是错，只会把服务端的哈希算力
 //!    白白烧掉。用户改密码后重新登录即可。
+//!
+//! 例外：`LOGIN_ERR` 带 `1008`（服务存储暂不可用）属临时故障，与网络断线一样走自动重连。
 //!
 //! 日志纪律：任何地方不得打印 `password_hash` / `token`（AGENTS §11）。
 
@@ -44,6 +46,9 @@ pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 
 /// 登录应答超时。服务端要算一次 PBKDF2（约 10ms），留足余量。
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 服务存储不可用错误码（protocol §5）：登录收到它按可重试故障处理，不进凭据错误终态。
+const STORAGE_UNAVAILABLE_CODE: u16 = 1008;
 
 /// 90s 无任何帧则发 PING（协议 §2.3）。
 pub const HEARTBEAT_AFTER: Duration = Duration::from_secs(90);
@@ -643,6 +648,11 @@ async fn connect_and_login(addr: &str, trust_path: &PathBuf, credentials: &Crede
                         };
                     }
                     Ok(Some(ControlMsg::LoginErr(err))) => {
+                        // 1008 是服务存储暂不可用（MongoDB 抖动），不是密码错：走可重试分支，
+                        // 3s 后自动重连，库恢复后用户无需重新输密码（协议 §3.3 / §5）。
+                        if err.code == STORAGE_UNAVAILABLE_CODE {
+                            return Attempt::Network(format!("服务端存储暂不可用：{}", err.message));
+                        }
                         return Attempt::LoginRejected { code: err.code, message: err.message };
                     }
                     // 其他帧（如插队的 PONG）：丢弃继续等，连接还在。

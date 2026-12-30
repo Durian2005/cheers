@@ -46,6 +46,15 @@ export const useFriendStore = defineStore('friend', () => {
   /** 最近一次搜索的结果。新搜索会整组替换，不与历史混排。 */
   const searchEntries = ref<SearchEntry[]>([])
   const searchLoading = ref(false)
+  /** 最近一次搜索失败的原因（连接断开/存储不可用）。非空时界面不得显示「没有找到」假阴性。 */
+  const searchError = ref<string | null>(null)
+
+  /** 把 invoke 抛出的字符串/Error 规整成可读文案：Tauri 的 Err(String) 拒给的是字符串。 */
+  function errorText(err: unknown, fallback: string): string {
+    if (typeof err === 'string' && err.trim()) return err
+    if (err instanceof Error && err.message) return err.message
+    return fallback
+  }
 
   /** 红点数（FR-F5）。由 pending 派生，不单独存，避免两处状态对不上。 */
   const pendingCount = computed(() => pending.value.length)
@@ -63,6 +72,9 @@ export const useFriendStore = defineStore('friend', () => {
     try {
       const reply = await friendList()
       if (reply.ok) friends.value = reply.items
+    } catch {
+      // 拉取失败（如存储故障导致连接重连）保留现有列表，后台重连成功后会有新登录事件再拉；
+      // 这里不往外抛，避免 `void loadFriends()` 变成未处理的 Promise 拒绝。
     } finally {
       loadingList.value = false
     }
@@ -73,6 +85,8 @@ export const useFriendStore = defineStore('friend', () => {
     try {
       const reply = await friendPendingList()
       if (reply.ok) pending.value = reply.items
+    } catch {
+      // 同 loadFriends：保留现有待处理列表，静默等下一次事件刷新。
     } finally {
       loadingPending.value = false
     }
@@ -81,20 +95,28 @@ export const useFriendStore = defineStore('friend', () => {
   /**
    * 搜索（FR-F1）。空关键词直接清空结果，不发起请求——
    * 搜索是高频输入框动作，每次击键都打一发网络请求没有必要。
+   * 失败不抛异常：写入 `searchError` 由弹窗内联展示。
    */
   async function search(keyword: string): Promise<void> {
     const trimmed = keyword.trim()
     if (trimmed.length === 0) {
       searchEntries.value = []
+      searchError.value = null
       return
     }
 
     searchLoading.value = true
+    searchError.value = null
     try {
       const reply = await friendSearch(trimmed)
       if (reply.ok) {
         searchEntries.value = reply.items.map((item) => ({ ...item, keyword: trimmed }))
+      } else {
+        searchError.value = reply.message ?? '搜索失败，请稍后重试'
       }
+    } catch (err) {
+      searchEntries.value = []
+      searchError.value = errorText(err, '搜索请求未送达，连接恢复后请重试')
     } finally {
       searchLoading.value = false
     }
@@ -102,31 +124,43 @@ export const useFriendStore = defineStore('friend', () => {
 
   /** 发送申请（FR-F2）。成功后刷新搜索结果的关系标注（「可添加」→「已申请」）。 */
   async function addFriend(toUserId: string, message: string): Promise<FriendOpReply> {
-    const reply = await friendAdd(toUserId, message)
-    if (reply.ok) {
-      searchEntries.value = searchEntries.value.map((entry) =>
-        entry.userId === toUserId ? { ...entry, relation: 'pending_out' as Relation } : entry,
-      )
+    try {
+      const reply = await friendAdd(toUserId, message)
+      if (reply.ok) {
+        searchEntries.value = searchEntries.value.map((entry) =>
+          entry.userId === toUserId ? { ...entry, relation: 'pending_out' as Relation } : entry,
+        )
+      }
+      return reply
+    } catch (err) {
+      return { ok: false, message: errorText(err, '发送失败，请稍后重试') }
     }
-    return reply
   }
 
   /** 同意申请（FR-F3）。成功后该条从待处理移除，好友列表交给 `friend:added` 推送刷新。 */
   async function acceptPending(fromUserId: string): Promise<FriendOpReply> {
-    const reply = await friendAccept(fromUserId)
-    if (reply.ok) {
-      pending.value = pending.value.filter((item) => item.fromUserId !== fromUserId)
+    try {
+      const reply = await friendAccept(fromUserId)
+      if (reply.ok) {
+        pending.value = pending.value.filter((item) => item.fromUserId !== fromUserId)
+      }
+      return reply
+    } catch (err) {
+      return { ok: false, message: errorText(err, '操作失败，请稍后重试') }
     }
-    return reply
   }
 
   /** 拒绝申请（FR-F3）。不通知申请方；本地直接移除即可。 */
   async function rejectPending(fromUserId: string): Promise<FriendOpReply> {
-    const reply = await friendReject(fromUserId)
-    if (reply.ok) {
-      pending.value = pending.value.filter((item) => item.fromUserId !== fromUserId)
+    try {
+      const reply = await friendReject(fromUserId)
+      if (reply.ok) {
+        pending.value = pending.value.filter((item) => item.fromUserId !== fromUserId)
+      }
+      return reply
+    } catch (err) {
+      return { ok: false, message: errorText(err, '操作失败，请稍后重试') }
     }
-    return reply
   }
 
   /** 登出 / 被踢回登录页时清空：换账号不得看到上一个账号的数据（FR-A3）。 */
@@ -135,6 +169,7 @@ export const useFriendStore = defineStore('friend', () => {
     pending.value = []
     searchEntries.value = []
     searchLoading.value = false
+    searchError.value = null
     loadingList.value = false
     loadingPending.value = false
   }
@@ -193,6 +228,7 @@ export const useFriendStore = defineStore('friend', () => {
   }
 
   return {
+    searchError,
     friends,
     friendsSorted,
     pending,

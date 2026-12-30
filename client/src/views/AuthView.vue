@@ -109,6 +109,8 @@ function serverErrorMessage(code: string | undefined, message: string | undefine
       return message ?? '输入格式不正确'
     case '1003':
       return '该连接已绑定其他身份，请重新打开应用'
+    case '1008':
+      return '服务端数据库暂不可用，请稍后重试（非网络问题）'
     case 'invalid_account':
       return '请输入服务端分配的账号编号'
     case 'invalid_password':

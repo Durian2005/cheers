@@ -65,6 +65,8 @@ struct ServerOptions {
     respond_pings: Arc<AtomicBool>,
     /// 收到 LOGIN 是否拒绝（回 1001）。
     reject_login: Arc<AtomicBool>,
+    /// 收到 LOGIN 是否回 1008（服务存储暂不可用）：模拟 MongoDB 抖动后恢复。
+    storage_down_login: Arc<AtomicBool>,
     seen: Arc<StdMutex<Vec<Seen>>>,
     /// 脚本化应答：收到某 type 的请求帧时，回预置的这条消息（用它自己的 type 写出）。
     scripted: Arc<StdMutex<HashMap<u8, ControlMsg>>>,
@@ -79,6 +81,7 @@ impl ServerOptions {
             up: up_rx,
             respond_pings: Arc::new(AtomicBool::new(true)),
             reject_login: Arc::new(AtomicBool::new(false)),
+            storage_down_login: Arc::new(AtomicBool::new(false)),
             seen: Arc::new(StdMutex::new(Vec::new())),
             scripted: Arc::new(StdMutex::new(HashMap::new())),
             pushes: Arc::new(StdMutex::new(Vec::new())),
@@ -171,7 +174,15 @@ async fn spawn_server(identity: &Identity, opts: ServerOptions) -> String {
                 match header.ty {
                     TY_LOGIN => {
                         opts.push_seen(Seen::Login);
-                        let (reply, ty) = if opts.reject_login.load(Ordering::SeqCst) {
+                        let (reply, ty) = if opts.storage_down_login.load(Ordering::SeqCst) {
+                            (
+                                ControlMsg::LoginErr(LoginErr {
+                                    code: 1008,
+                                    message: "服务存储暂不可用，请稍后重试".to_owned(),
+                                }),
+                                TY_LOGIN_ERR,
+                            )
+                        } else if opts.reject_login.load(Ordering::SeqCst) {
                             (
                                 ControlMsg::LoginErr(LoginErr {
                                     code: 1001,
@@ -429,6 +440,48 @@ async fn 凭据被拒_停止重连不再尝试() {
         "凭据被拒后不应重试，实际服务端看到 {:?}",
         opts.seen()
     );
+
+    session.shutdown();
+}
+
+#[tokio::test]
+async fn 登录存储不可用1008_不进凭据终态_库恢复后自动登录成功() {
+    let dir = TempDir::new("session-storage-1008");
+    let identity = Identity::load_or_create(dir.path()).expect("生成身份失败");
+    let (opts, _gate) = ServerOptions::new();
+    opts.storage_down_login.store(true, Ordering::SeqCst);
+    let addr = spawn_server(&identity, opts.clone()).await;
+    let trust_path = dir.path().join("known_hosts.json");
+
+    let (session, events) = CtrlSession::spawn(addr, trust_path, test_credentials("202600099"));
+    let events = collect(events);
+
+    // 首次 1008 应进入 Reconnecting，而不是 LoginRejected → Offline。
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::State(ConnState::Reconnecting)),
+        "Reconnecting",
+        5,
+    )
+    .await;
+
+    // 等过一个 3s 重连周期：服务端应已看到至少 2 次自动重试（未停重连）。
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+    assert!(
+        opts.seen_count(&Seen::Login) >= 2,
+        "1008 应自动重试，实际服务端只看到 {} 次 LOGIN",
+        opts.seen_count(&Seen::Login)
+    );
+
+    // 模拟 MongoDB 恢复：客户端必须在没有用户干预的情况下自动登录成功。
+    opts.storage_down_login.store(false, Ordering::SeqCst);
+    wait_event(
+        &events,
+        |e| matches!(e, SessionEvent::LoginOk { .. }),
+        "库恢复后的 LoginOk",
+        10,
+    )
+    .await;
 
     session.shutdown();
 }

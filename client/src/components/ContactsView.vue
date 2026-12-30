@@ -29,6 +29,8 @@ const showAdd = ref(false)
 
 /** 正在处理中的申请（同意/拒绝期间按钮转圈禁用，防双击重复提交）。 */
 const busy = ref(new Set<string>())
+/** 同意/拒绝失败的行内提示（如存储不可用 1008 或连接重连中），不能静默吞掉。 */
+const pendingError = ref<string | null>(null)
 
 const requestsSorted = computed(() =>
   [...friend.pending].sort((a, b) => b.ts - a.ts),
@@ -37,12 +39,17 @@ const requestsSorted = computed(() =>
 async function handle(fromUserId: string, action: 'accept' | 'reject'): Promise<void> {
   if (busy.value.has(fromUserId)) return
   busy.value.add(fromUserId)
+  pendingError.value = null
   try {
-    if (action === 'accept') {
-      await friend.acceptPending(fromUserId)
-    } else {
-      await friend.rejectPending(fromUserId)
+    const reply =
+      action === 'accept'
+        ? await friend.acceptPending(fromUserId)
+        : await friend.rejectPending(fromUserId)
+    if (!reply.ok) {
+      pendingError.value = reply.message ?? '操作失败，请稍后重试'
     }
+  } catch (err) {
+    pendingError.value = err instanceof Error ? err.message : String(err || '操作失败，请稍后重试')
   } finally {
     busy.value.delete(fromUserId)
   }
@@ -195,6 +202,7 @@ function timeLabel(ts: number): string {
 
     <!-- 待处理面板 -->
     <template v-else>
+      <p v-if="pendingError" class="pending-error" role="alert">{{ pendingError }}</p>
       <div v-if="requestsSorted.length > 0" class="list">
         <div v-for="req in requestsSorted" :key="req.fromUserId" class="request">
           <span class="avatar" aria-hidden="true">
@@ -243,6 +251,12 @@ function timeLabel(ts: number): string {
 </template>
 
 <style scoped>
+.pending-error {
+  margin: 0 var(--sp-4) var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--danger);
+}
+
 .contacts {
   display: flex;
   flex-direction: column;

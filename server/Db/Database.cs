@@ -23,12 +23,24 @@ internal sealed class Database : IDisposable
 
     private readonly MongoClient _client;
 
+    /// <summary>
+    /// 选服超时：MongoDB 驱动默认 30s，远大于客户端 5s 的登录/请求超时，会让客户端先误报「网络超时」。
+    /// 压到 3s 保证服务端先于客户端放弃，回明确的 1008（或关闭无错误字段的查询会话）。
+    /// </summary>
+    public static readonly TimeSpan ServerSelectionTimeout = TimeSpan.FromSeconds(3);
+
+    /// <summary>TCP 连接超时同样压到 3s，避免半开地址挂到系统 TCP 超时（可达数十秒）。</summary>
+    public static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
+
     public Database(string? connectionString = null)
     {
         var cs = connectionString
             ?? Environment.GetEnvironmentVariable("PEERLINE_MONGO")
             ?? DefaultConnectionString;
-        _client = new MongoClient(cs);
+        var settings = MongoClientSettings.FromConnectionString(cs);
+        settings.ServerSelectionTimeout = ServerSelectionTimeout;
+        settings.ConnectTimeout = ConnectTimeout;
+        _client = new MongoClient(settings);
     }
 
     /// <summary>服务端库句柄。</summary>

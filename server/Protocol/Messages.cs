@@ -478,9 +478,14 @@ public sealed record AllocAccount : IMessage
     public MessageType Type => MessageType.AllocAccount;
 }
 
-/// <summary>账号编号分配结果（type 73）：形如 <c>U-2026-0001</c>。</summary>
+/// <summary>
+/// 账号编号分配结果（type 73）：成功时 <paramref name="Username"/> 形如 <c>202600001</c>；
+/// 失败（如存储不可用 <c>1008</c>）时 <paramref name="Username"/> 为空串、<paramref name="Code"/> 非空。
+/// </summary>
 public sealed record AllocAccountOk(
-    [property: JsonPropertyName("username")] string Username) : IMessage
+    [property: JsonPropertyName("username")] string Username,
+    [property: JsonPropertyName("code")] ushort? Code = null,
+    [property: JsonPropertyName("message")] string? Message = null) : IMessage
 {
     /// <inheritdoc/>
     [JsonIgnore]

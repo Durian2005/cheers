@@ -134,7 +134,7 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 | 70 | C→S | `PROFILE_UPDATE` | `{nickname?, signature?, avatar?}` | 改昵称 / 签名 / 内置头像 |
 | 71 | S→C | `PROFILE_UPDATED` | `{ok, code?, message?, user?}` | 告知结果，并回传落库后的完整资料 |
 | 72 | C→S | `ALLOC_ACCOUNT` | `{}` | 注册前必须先拿到编号，见下 |
-| 73 | S→C | `ALLOC_ACCOUNT_OK` | `{username}` | 分配到的账号编号，形如 `202600001` |
+| 73 | S→C | `ALLOC_ACCOUNT_OK` | `{username, code?, message?}` | 分配到的账号编号（形如 `202600001`）；失败时 `username=""` 且带 `code`（如 `1008`） |
 | 74 | C→S | `CHANGE_PASSWORD` | `{oldStage1, newStage1}` | 已登录用户改密码，先验旧密码 |
 | 75 | S→C | `CHANGE_PASSWORD_RESULT` | `{ok, code?, message?}` | 告知结果；成功后该用户的 token 作废 |
 
@@ -159,6 +159,17 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 - **编号变更后旧号仍可登录**：`LOGIN` 与 `FRIEND_SEARCH` 不校验形态（只做归一化），
   所以 `account-number.js` 迁移前后的编号在同一套服务端上都能用；校验形态只发生在 `REGISTER`。
 - `ALLOC_ACCOUNT` 无应答超时重试：客户端失败即整体失败，重试会白拿一个号。
+- **存储不可用（错误码 `1008`）**：MongoDB 不可达或操作超时时，服务端应在选服超时（3s，
+  小于客户端 5s 应答超时）内给出明确结果，而不是把异常憋到客户端超时或掐断 TLS 后让客户端误报网络故障：
+  - `ALLOC_ACCOUNT` 回 `ALLOC_ACCOUNT_OK{username:"", code:1008, message?}`；`username` 为空串即失败，
+    客户端不得拿空串去派生 stage1。`code`/`message` 是可选字段，成功应答两个都不带，老客户端忽略它们。
+  - `LOGIN` 回 `LOGIN_ERR(1008)`：与 `1001`（凭据错）不同，客户端**按可重试故障处理**（进 `Reconnecting`，
+    3s 后自动重连），库恢复后无需用户重输密码即可上线。
+  - `REGISTER` / `CHANGE_PASSWORD` / `PROFILE_UPDATE` / `FRIEND_ADD` / `FRIEND_ACCEPT` / `FRIEND_REJECT`
+    回各自的 `{ok:false, code:1008, message}`。以上 `1008` 应答**都不关闭连接**，同连接的 `PING`/`PONG` 照常。
+  - 纯列表/查询应答（`FRIEND_LIST` / `FRIEND_SEARCH_RESULT` / `FRIEND_PENDING` / `PEER_ENDPOINT`）没有
+    `code` 字段，存储故障时服务端**主动关闭当前控制连接**而不是伪造空列表或 `online=false`；客户端按连接断开
+    处理（在途请求立即得 `ConnectionLost`、不等待自身超时，随后 3s 自动重连）。`PEER_IDENTIFY` 回 `userId:null`（未知即拒绝本次直连，不影响控制连接）。
 
 **改密码（74 → 75）**：
 
@@ -342,6 +353,7 @@ P2P 被动方在握手后拿得到对端证书指纹，却不知道这个指纹�
 | `1005` | 已经是好友 / 已有待处理申请 | `FRIEND_ADD` |
 | `1006` | 对方不在线，无法直连 | `PEER_ENDPOINT` 返回 `online=false` 后由客户端**本地**映射为提示文案，不占用线上字段 |
 | `1007` | 输入格式非法 | `REGISTER_RESULT`（username 不是 `U-\d{4}-\d{4,}` 形态 / nickname 超长 / passwordHash 格式错）；`FRIEND_ADD_RESULT`（加自己为好友、验证消息超 100 字符）；`PROFILE_UPDATED`（昵称/签名/头像非法，或三项全缺省） |
+| `1008` | 服务存储暂不可用（MongoDB 不可达/超时） | `ALLOC_ACCOUNT_OK`、`LOGIN_ERR`（可重试）、`REGISTER_RESULT`、`CHANGE_PASSWORD_RESULT`、`PROFILE_UPDATED`、`FRIEND_ADD_RESULT`、`FRIEND_ACCEPT_RESULT`、`FRIEND_REJECT_RESULT`；无 `code` 字段的查询帧按 §3.3 关闭会话处理 |
 | `2001` | 文件校验失败 | `FILE_ERROR{reason:"sha256_mismatch"}` 的语义编号；**帧里只有 `reason`，不出现这个码** |
 | `2002` | 磁盘空间不足 | `FILE_ERROR{reason:"disk_full"}` 的语义编号；同上 |
 

@@ -22,4 +22,10 @@ internal static class ErrorCodes
 
     /// <summary>输入格式非法。服务端不能信任客户端本地校验，垃圾输入在这里兜底。</summary>
     public const ushort InvalidInput = 1007;
+
+    /// <summary>
+    /// 服务存储暂不可用（MongoDB 不可达或操作超时）。与凭据错误区分：客户端对登录 1008 自动重试，
+    /// 不当作密码错终态。
+    /// </summary>
+    public const ushort StorageUnavailable = 1008;
 }

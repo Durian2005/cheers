@@ -293,7 +293,21 @@ pub async fn register_once(
         .map_err(|_| CtrlError::Timeout("账号编号应答", LOGIN_TIMEOUT))??;
 
     let username = match ControlMsg::decode(header.ty, &payload) {
-        Ok(Some(ControlMsg::AllocAccountOk(allocated))) => allocated.username,
+        Ok(Some(ControlMsg::AllocAccountOk(allocated))) => {
+            // 存储不可用等失败应答：username 为空串、带 code/message（协议 §3.3）。
+            // 绝不能拿空串去派生 stage1，更不能把服务端明确给出的 1008 变成超时误报。
+            if allocated.username.is_empty() || allocated.code.is_some() {
+                let code = allocated
+                    .code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "storage_unavailable".to_owned());
+                let message = allocated
+                    .message
+                    .unwrap_or_else(|| "服务存储暂不可用，请稍后重试".to_owned());
+                return Ok(AuthOutcome::fail(code, message));
+            }
+            allocated.username
+        }
         Ok(Some(_)) | Ok(None) => return Err(CtrlError::UnexpectedReply(header.ty)),
         Err(err) => return Err(CtrlError::Protocol(err.to_string())),
     };

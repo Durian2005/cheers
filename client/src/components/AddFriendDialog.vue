@@ -114,13 +114,13 @@ function close(): void {
         />
       </label>
 
-      <p v-if="error" class="error" role="alert">{{ error }}</p>
+      <p v-if="error || friend.searchError" class="error" role="alert">{{ error || friend.searchError }}</p>
 
       <div class="results">
         <p v-if="friend.searchLoading" class="hint">搜索中…</p>
 
         <p
-          v-else-if="keyword.trim().length > 0 && friend.searchEntries.length === 0"
+          v-else-if="!friend.searchError && keyword.trim().length > 0 && friend.searchEntries.length === 0"
           class="hint"
         >
           没有找到「{{ keyword.trim() }}」，确认一下拼写

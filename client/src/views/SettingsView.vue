@@ -299,6 +299,8 @@ function passwordErrorMessage(code?: string, fallback?: string): string {
       return fallback ?? '密码格式不合法'
     case '1003':
       return '登录已失效，请重新登录'
+    case '1008':
+      return fallback ?? '服务端数据库暂不可用，请稍后重试'
     case 'network':
     case 'timeout':
     case 'connection_lost':

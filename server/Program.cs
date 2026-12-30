@@ -59,7 +59,17 @@ internal static class Program
         // M1 起账号数据落库：连接是惰性的，构造不抛错；启动时探一次只为日志可观测——
         // 库不可达不阻止服务起来（心跳等无库功能照常），注册/登录会在处理时报错。
         using var database = new Database();
-        await ProbeMongoAsync(database);
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+
+        var mongoReachable = await ProbeMongoAsync(database);
+        // 后台探活只在状态翻转时打一行日志：运维能从 server-<port>.log 直接看出「库挂了多久、何时恢复」，
+        // 而不是靠客户端报超时来猜。10s 周期 + 3s 探针超时，不会把库压出额外负载。
+        _ = MonitorMongoAsync(database, mongoReachable, cts.Token);
 
         // 好友关系与在线目录要被多处共享：会话处理好友请求、在线广播查好友表，
         // 各建一份实例会让「谁是谁的好友」「谁在线」两处读到不同结果。
@@ -82,21 +92,14 @@ internal static class Program
         Console.WriteLine($"server fingerprint = {identity.Fingerprint}");
 
         // Ctrl+C 走正常退出路径：取消后 accept 退出，连接与证书按序释放，而不是硬杀进程。
-        using var cts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) =>
-        {
-            e.Cancel = true;
-            cts.Cancel();
-        };
-
         await server.RunAsync(cts.Token).ConfigureAwait(false);
 
         Console.WriteLine("[cheers] 已停止");
         return 0;
     }
 
-    /// <summary>启动时对库做一次 ping，只产出日志，不决定进程生死。</summary>
-    private static async Task ProbeMongoAsync(Database database)
+    /// <summary>启动时对库做一次 ping，只产出日志，不决定进程生死；返回库当前是否可达。</summary>
+    private static async Task<bool> ProbeMongoAsync(Database database)
     {
         try
         {
@@ -105,11 +108,60 @@ internal static class Program
                 new BsonDocumentCommand<BsonDocument>(new BsonDocument("ping", 1)),
                 cancellationToken: timeout.Token).ConfigureAwait(false);
             Console.WriteLine("[cheers] MongoDB 可达");
+            return true;
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine(
-                $"[cheers] 警告：MongoDB 不可达（{ex.GetType().Name}），注册/登录不可用；其余功能不受影响");
+                $"[cheers] 警告：MongoDB 不可达（{ex.GetType().Name}），注册/登录与好友存储操作暂不可用（回 1008）");
+            return false;
+        }
+    }
+
+    /// <summary>周期性探活 MongoDB，仅在「可达 ↔ 不可达」状态翻转时记日志，供事后追溯故障窗口。</summary>
+    private static async Task MonitorMongoAsync(Database database, bool reachable, CancellationToken stopToken)
+    {
+        while (!stopToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), stopToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            var nowReachable = false;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await database.ServerDb.RunCommandAsync(
+                    new BsonDocumentCommand<BsonDocument>(new BsonDocument("ping", 1)),
+                    cancellationToken: timeout.Token).ConfigureAwait(false);
+                nowReachable = true;
+            }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception) when (!stopToken.IsCancellationRequested)
+            {
+                nowReachable = false;
+            }
+
+            if (nowReachable != reachable)
+            {
+                reachable = nowReachable;
+                if (reachable)
+                {
+                    Console.WriteLine("[cheers] MongoDB 已恢复可达，存储类请求恢复处理");
+                }
+                else
+                {
+                    Console.Error.WriteLine("[cheers] MongoDB 转为不可达，存储类请求开始返回 1008");
+                }
+            }
         }
     }
 

@@ -18,8 +18,8 @@ public sealed class ContractTests
     /// 控制通道样本：基础段 1–19 + 反查 50–59 + 好友域 60–69 + 账号扩展 70–79（同一目录、同一连接）。
     /// </summary>
     /// <remarks>
-    /// <c>expectedCount</c> 数的是**去重后的 type 数**（34），不是文件数（36）：
-    /// 71 有成功与失败两份样本，覆盖 <c>user</c> 有值与缺省两种形态。
+    /// <c>expectedCount</c> 数的是**去重后的 type 数**（34），不是文件数（37）：
+    /// 71 有成功与失败两份样本（覆盖 <c>user</c> 有值与缺省），73 有成功与存储不可用（1008）两份样本。
     /// </remarks>
     [Fact]
     public void ControlFixturesRoundTrip() =>
