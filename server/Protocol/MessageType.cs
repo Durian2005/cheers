@@ -131,7 +131,7 @@ public enum MessageType : byte
     /// <summary>23 · 正在输入（P2P）。</summary>
     Typing = 23,
 
-    /// <summary>24 · 已读回执（P2P，本期保留不使用）。</summary>
+    /// <summary>24 · 已读回执（P2P）。</summary>
     Read = 24,
 
     /// <summary>30 · 文件提议（P2P）。</summary>

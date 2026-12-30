@@ -130,6 +130,10 @@
 | `transferred` | int | 已传字节数，用于重启后的进度显示（不追求精确到块） |
 | `localPath` | string | 本地路径；闪照图片指向密文 `<sha256前16>.burn` |
 
+> `status` 只往右走：`delivered` 收到对方 `READ(24)` 回执后升级为 `read`（protocol §4.5）；
+> `failed` / `queued` / `sending` / `burned` 不参与升级。`read` 只表示对方看过本端发出的消息，
+> 不影响对方发来的消息（`direction=in` 恒为 `delivered`）。
+
 **为什么 `state` 不并进 `status`**：`status` 回答"这条消息有没有送到对方"，
 `state` 回答"这份文件传到哪一步了"。合并会让所有既有 `status` 渲染逻辑（气泡四态、补发、未读）
 都要重新理解一遍文件语义，而它们与文件无关。

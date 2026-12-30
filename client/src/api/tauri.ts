@@ -325,9 +325,9 @@ export async function friendList(): Promise<ListReply<FriendItem>> {
 /**
  * 消息状态。
  *
- * `delivered` 的含义是「对端 `ACK` 确认收到」，**不是**「已读」——
- * 已读回执是 `read`，M4 才落地。界面上把两者混成一句话，会让用户以为
- * 对方看过消息，而实际上可能只是程序收下了。
+ * `delivered` 的含义是「对端 `ACK` 确认收到」，**不是**「已读」；
+ * `read` 才是对端打开会话后回 `READ(24)` 的已读回执。界面上把两者混成一句话，
+ * 会让用户以为对方看过消息，而实际上可能只是程序收下了。
  */
 export type MessageStatus =
   | 'queued'
@@ -457,6 +457,17 @@ export async function sendText(
 export async function sendTyping(friendId: string, isTyping: boolean): Promise<boolean> {
   if (!inTauri()) return false
   return invoke<boolean>('send_typing', { friendId, isTyping })
+}
+
+/**
+ * 回一条已读回执（protocol §4.5）。
+ *
+ * 表示「到 `msgId` 这条为止已读」：对端会把该会话里不晚于它的本端消息升级为已读。
+ * 只走当前 P2P 直连，不排队；返回 `false` 说明没发出去，调用方不必提示。
+ */
+export async function sendReadReceipt(friendId: string, msgId: string): Promise<boolean> {
+  if (!inTauri()) return false
+  return invoke<boolean>('send_read_receipt', { friendId, msgId })
 }
 
 /**

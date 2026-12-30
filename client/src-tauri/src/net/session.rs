@@ -35,8 +35,8 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::time::timeout;
 
 use peerline_protocol::msg::{
-    Ack, FileAccept, FileChunkHeader, FileDone, FileError, FileOffer, FileReject, P2pMsg, Text,
-    Typing, FILE_CHUNK,
+    Ack, FileAccept, FileChunkHeader, FileDone, FileError, FileOffer, FileReject, P2pMsg, Read,
+    Text, Typing, FILE_CHUNK,
 };
 
 use super::p2p::{should_keep, P2pInbound, P2pSession, P2pWriter, Role, SelfProfile};
@@ -790,10 +790,57 @@ impl P2pHub {
                 });
             }
 
+            // 已读回执（protocol §4.5）：对方打开会话后回的一条，表示「到这条为止已读」。
+            // 不回 ACK、不落对方消息：回执丢了下次打开会再发，幂等且不影响消息送达。
+            P2pMsg::Read(read) => {
+                let Some(owner) = self.owner_id().await else {
+                    return;
+                };
+                let Some(store) = self.store().await else {
+                    eprintln!("[cheers] 本地库不可用，忽略已读回执（{peer_id}）");
+                    return;
+                };
+
+                match store.mark_read_up_to(&owner, peer_id, &read.msg_id).await {
+                    Ok(changed) => {
+                        for msg_id in changed {
+                            self.emit_status(peer_id, &msg_id, MessageStatus::Read);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[cheers] 已读回执落库失败（{peer_id} / {}）：{err}",
+                            read.msg_id
+                        );
+                    }
+                }
+            }
+
             // FileChunk 走二进制分流（P2pInbound::Chunk），到不了这里。
-            // `READ` 尚未接线（M5 再评估），其余未知类型静默丢弃。
+            // 其余未知类型静默丢弃。
             _ => {}
         }
+    }
+
+    /// 回一条已读回执（protocol §4.5）。
+    ///
+    /// 只走当前 P2P 直连：不排队、不回 ACK、不落库。对方不在线时返回 `false`，
+    /// 由调用方决定要不要在下次可见时重试——协议侧不为一条可丢的回执保留状态。
+    pub async fn send_read(&self, peer_id: &str, msg_id: &str) -> bool {
+        if msg_id.is_empty() {
+            return false;
+        }
+
+        let link = self.links.lock().await.get(peer_id).cloned();
+        let Some(link) = link else {
+            return false;
+        };
+
+        let frame = P2pMsg::Read(Read {
+            msg_id: msg_id.to_owned(),
+        });
+        let mut writer = link.writer.lock().await;
+        writer.send(&frame).await.is_ok()
     }
 
     /// 告诉对端"我正在输入"（protocol §4.4）。

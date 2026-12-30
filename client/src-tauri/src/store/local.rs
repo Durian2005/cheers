@@ -26,7 +26,7 @@ pub enum MessageStatus {
     Delivered,
     /// 超时未收到 `ACK`。
     Failed,
-    /// 已读（M4 的已读回执用）。
+    /// 已读（对方打开会话后回 `READ`，从 `delivered` 升级而来）。
     Read,
 }
 
@@ -230,6 +230,76 @@ impl LocalStore {
         Ok(())
     }
 
+    /// 已读回执（protocol §4.5）：把 `msg_id` 及更早（`ts <=` 它）的本端外发
+    /// `delivered` 消息升级为 `read`，返回实际被改动的 msgId 列表。
+    ///
+    /// 只动本端发出的消息：`READ` 是对方发来的回执，不该改写对方发来的那半段历史。
+    /// 只升不降：`failed` / `queued` / `sending` / `burned` 保持原状——没送达的消息
+    /// 不能因为"后面那条已读"就假装对方看过；闪照已经焚毁，升级成已读没有意义。
+    pub async fn mark_read_up_to(
+        &self,
+        owner_id: &str,
+        peer_id: &str,
+        msg_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let target = self
+            .messages()
+            .find_one(doc! {
+                "ownerId": owner_id,
+                "convId": peer_id,
+                "msgId": msg_id,
+                "direction": "out",
+                "deleted": false,
+            })
+            .await?;
+        let Some(target) = target else {
+            // 不认识的 msgId（旧帧重放 / 对端记错了）：静默忽略，不回错误帧。
+            return Ok(Vec::new());
+        };
+        let Some(ts) = target
+            .get_datetime("ts")
+            .map(|value| value.timestamp_millis())
+            .ok()
+        else {
+            return Ok(Vec::new());
+        };
+
+        let filter = doc! {
+            "ownerId": owner_id,
+            "convId": peer_id,
+            "direction": "out",
+            "status": MessageStatus::Delivered.as_str(),
+            "burn": { "$ne": true },
+            "deleted": false,
+            "ts": { "$lte": mongodb::bson::DateTime::from_millis(ts) },
+        };
+
+        let mut changed = Vec::new();
+        let mut cursor = self
+            .messages()
+            .find(filter.clone())
+            .projection(doc! { "msgId": 1 })
+            .await?;
+        while cursor.advance().await? {
+            let document = cursor.deserialize_current()?;
+            if let Ok(id) = document.get_str("msgId") {
+                changed.push(id.to_owned());
+            }
+        }
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+
+        self.messages()
+            .update_many(
+                filter,
+                doc! { "$set": { "status": MessageStatus::Read.as_str() } },
+            )
+            .await?;
+
+        Ok(changed)
+    }
+
     /// 拉历史：按时间**倒序**取 `limit` 条，再翻成升序返回。
     ///
     /// `before_ts` 是向上加载更早消息的游标（严格小于）。不提供它时取最新一页。
@@ -378,7 +448,10 @@ impl LocalStore {
     pub async fn clear_all_messages(&self, owner_id: &str) -> Result<u64, StoreError> {
         let result = self
             .messages()
-            .update_many(doc! { "ownerId": owner_id, "deleted": false }, delete_mark())
+            .update_many(
+                doc! { "ownerId": owner_id, "deleted": false },
+                delete_mark(),
+            )
             .await?;
 
         self.conversations()
@@ -985,7 +1058,11 @@ fn preview_of_document(document: &Document) -> String {
     }
 
     let content = document.get_str("content").unwrap_or_default();
-    content.chars().take(40).collect::<String>().replace('\n', " ")
+    content
+        .chars()
+        .take(40)
+        .collect::<String>()
+        .replace('\n', " ")
 }
 
 fn file_meta_to_bson(meta: &FileMeta) -> Document {

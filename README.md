@@ -5,7 +5,7 @@
 **桌面端点对点即时通信。消息在客户端之间直连传输，服务端只做信令。**
 
 ![ci](https://github.com/Durian2005/cheers/actions/workflows/ci.yml/badge.svg)
-![status](https://img.shields.io/badge/status-M4%20complete-brightgreen)
+![status](https://img.shields.io/badge/status-M5%20complete-brightgreen)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2B-lightgrey)
 ![stack](https://img.shields.io/badge/Rust-Tauri%20v2-orange)
 ![frontend](https://img.shields.io/badge/Vue-3%20%2B%20Vite-42b883)
@@ -27,7 +27,7 @@
 > 服务端只负责账号、好友关系与端点发现（含 P2P 身份反查）。可以用抓包或服务端日志验证——
 > 服务端日志里没有消息正文。
 >
-> 还没开始的：安装包与完整验收文档（M5）。
+> M5 的验收用例、界面截图与设计文档已交付；桌面一键启动脚本见下文「装成本机应用」。
 >
 > CI 覆盖协议层、客户端、服务端与前端四条构建链，全部在 Windows 上跑（服务端依赖 Schannel、
 > 客户端依赖 WebView2，换平台跑绿没有意义）。界面级验收脚本各起三个真实客户端进程：
@@ -61,7 +61,7 @@ Cheers 把服务端降级为**信令节点**——它只回答两个问题：
 
 ## 能力范围
 
-已完成（M0–M3）：
+已完成：
 
 - [x] 账号注册与登录（PBKDF2 加盐，明文口令不出本机；服务端只存二次哈希）
 - [x] 控制通道常驻、心跳判活、断线自动重连并重新登录
@@ -82,13 +82,12 @@ Cheers 把服务端降级为**信令节点**——它只回答两个问题：
 - [x] **闪照**：文字（按住拖动揭开 + 倒计时）与图片（长按 + 松手即焚）；
       接收方落库/落盘皆为 AES-256-GCM 密文，焚毁后磁盘检索不到明文
 - [x] **正在输入**：对端输入状态（发送节流 1.5 s / 接收 3 s 过期）
+- [x] **已读回执**：打开会话且窗口可见时回 `READ(24)`，发送方气泡从单勾「已送达」升级为双勾 + 「已读」
 - [x] 统一空态占位、动效与浅色主题对比度校准（正文 ≥ 4.5:1）
 
-未开始（按里程碑排期）：
+未开始（不在当前范围）：
 
-- [ ] 安装包与验收文档（M5）
-- [ ] 已读回执（协议已留 `READ(24)`，未接线）
-- [ ] 群聊、云同步 —— 不在当前范围（见[已知限制](#已知限制)）
+- [ ] 群聊、云同步 —— 见[已知限制](#已知限制)
 
 ## 技术栈
 
@@ -110,12 +109,12 @@ Cheers 把服务端降级为**信令节点**——它只回答两个问题：
 | [docs/protocol.md](docs/protocol.md) | 帧格式、消息类型表、错误码、TLS、契约样本 |
 | [docs/data-model.md](docs/data-model.md) | 集合与字段、索引、一致性约定 |
 | [docs/prd.md](docs/prd.md) | 产品需求：决策记录、7 组功能需求、验收标准 |
-| [docs/decisions.md](docs/decisions.md) | 11 条设计决策的背景 / 决定 / 代价 |
+| [docs/decisions.md](docs/decisions.md) | 14 条设计决策的背景 / 决定 / 代价 |
 | [docs/tasks/M0.md](docs/tasks/M0.md) | M0 的 10 张任务卡（可执行、可验收） |
 | [docs/tasks/M1.md](docs/tasks/M1.md) | M1 账号体系任务卡 + 完成记录 |
 | [docs/tasks/M2.md](docs/tasks/M2.md) | M2 好友域任务卡 + 界面实测留档 |
 | [docs/tasks/M3.md](docs/tasks/M3.md)、[M4.md](docs/tasks/M4.md)、[M5.md](docs/tasks/M5.md) | 后续里程碑的任务卡与完成记录（含撞出的真缺陷） |
-| [docs/test-cases.md](docs/test-cases.md) | 49 条黑盒验收用例，每条带可复跑的脚本断言或单测证据 |
+| [docs/test-cases.md](docs/test-cases.md) | 58 条黑盒验收用例，每条带可复跑的脚本断言或单测证据 |
 | [AGENTS.md](AGENTS.md) | 开发约定、里程碑、验收清单（面向协作的 AI 代理） |
 
 ## 目录结构（规划）
@@ -218,7 +217,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
 | P2P 通道不做应用层心跳 | 空闲连接靠 TLS/TCP 自身的超时与读错误发现断开；加心跳要两端各起一个定时器，收益（更快发现"半开连接"）不足以支撑这份复杂度。断线后的重连由控制通道的 `presence` 推送触发 |
 | `npm audit` 的告警只复核等级、未升级 | 告警集中在构建期依赖（Vite 生态的传递依赖），不进入产物、不接触运行时数据；升级需重跑整条构建与打包链，按"先复核可利用性、再决定升级时机"处理 |
 | 多窗口是「多实例 + 独立档案」，不是同一实例内的多窗口 | 点一次图标开一个窗口，按 `w1`…`w5` 分配独立的本地库、证书与 WebView2 目录（最多 6 个）。同一账号不能在两处同时登录（token 单发，后登录顶掉前者）；「把某个会话单独开到新窗口」未实现 |
-| 已读回执（`READ(24)`）协议号已留、收发未接线 | 不影响当前功能闭环，留作后续 |
+| 已读回执只在当前直连生效 | 不排队、不落服务端：对方不在线或连接刚断时回执丢弃，下次会话可见时再发 |
 | 一键启动依赖 Windows 脚本宿主与 PowerShell | 桌面图标经 `wscript.exe` 调 `launch.ps1`；被组策略禁用脚本时退回命令行：先 `dotnet run --project server` 再双击 `Cheers.exe` |
 
 ## 路线图
@@ -230,7 +229,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
 | M2 | 好友体系与在线状态 | **完成** |
 | M3 | P2P 直连、文本收发、多会话并发、本地落库 | **完成** |
 | M4 | 文件传输、设置页、界面精修、闪照 | **完成** |
-| M5 | 测试用例、界面截图、设计文档 | **完成**（49 条用例 + 22 张截图 + 设计文档） |
+| M5 | 测试用例、界面截图、设计文档 | **完成**（58 条用例 + 22 张截图 + 设计文档） |
 
 ## 许可
 

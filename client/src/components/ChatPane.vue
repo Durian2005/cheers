@@ -5,17 +5,18 @@
  * 三条容易做错的地方，在下面代码里各自有注释：
  * - **中文输入法组词时按 Enter 不能发**（`compositionstart` / `compositionend`）。
  *   中文用户在候选词上按 Enter 是选词，误发会让人不敢打字。
- * - **`delivered` 不是「已读」**。文案写「已送达」，不写「已读」——已读回执是 M4。
+ * - **`delivered` 不是「已读」**。`delivered` 是对端客户端确认收下；对方打开会话后
+ *   回 `READ` 才升级为已读（protocol §4.5）。
  * - **状态挂在 store 上，不挂组件**。切到别的会话时，那条正在等 ACK 的消息
  *   仍然要能变成已送达（FR-M8）。
  */
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useAuthStore } from '../stores/auth'
 import { useBurnStore } from '../stores/burn'
 import { useChatStore } from '../stores/chat'
 import { useFriendStore } from '../stores/friend'
 import { useSettingsStore } from '../stores/settings'
-import { pickFile, sendFile, type StoredMessage } from '../api/tauri'
+import { pickFile, sendFile, sendReadReceipt, type StoredMessage } from '../api/tauri'
 import FileCard from './FileCard.vue'
 import AvatarBadge from './AvatarBadge.vue'
 import BurnBubble from './BurnBubble.vue'
@@ -179,9 +180,50 @@ function statusText(message: StoredMessage): string {
       return '未送达'
     case 'sending':
       return '发送中'
+    case 'read':
+      return '已读'
     default:
       return ''
   }
+}
+
+// ---------------------------------------------------------------------------
+// 已读回执（protocol §4.5）：会话可见时回 READ
+// ---------------------------------------------------------------------------
+
+/**
+ * 已上报过的已读位置（peerId → msgId）。
+ *
+ * 只放内存：重复的 READ 对端是幂等的，丢了这层记忆只会多一帧；发失败时删掉，
+ * 下次会话可见 / 来新消息再试。
+ */
+const readReported: Record<string, string> = {}
+
+/**
+ * 向对端回「已读」。
+ *
+ * 三个条件同时成立才发：当前打开的就是这个会话、组件还挂着（设置页 / 登录页会卸载它）、
+ * 窗口确实可见（最小化时不能替用户假装看过）。取**最新一条**非闪照的对方消息发 READ，
+ * 对端按「到这条为止」把更早的本端消息一起升级，不必逐条刷帧。
+ */
+async function reportRead(): Promise<void> {
+  const peerId = chat.activeId
+  if (!peerId || typeof document === 'undefined' || document.visibilityState !== 'visible') return
+
+  const latest = [...chat.activeMessages]
+    .reverse()
+    .find((message) => message.direction === 'in' && !message.burnMeta)
+  if (!latest) return
+  if (readReported[peerId] === latest.msgId) return
+
+  readReported[peerId] = latest.msgId
+  const sent = await sendReadReceipt(peerId, latest.msgId)
+  // 对端离线 / 连接刚断：不提示用户；清掉记忆等下次触发时再补。
+  if (!sent) delete readReported[peerId]
+}
+
+function onVisibilityChange(): void {
+  if (document.visibilityState === 'visible') void reportRead()
 }
 
 async function scrollToBottom(): Promise<void> {
@@ -362,12 +404,24 @@ watch(draft, (value) => {
   chat.pingTyping(peerId, value.trim().length > 0)
 })
 
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  void reportRead()
+})
+
 onUnmounted(() => {
   // 关窗口 / 路由离开：同样要烧掉。
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   void burn.stop()
   // 也别忘了告诉对方"我不打字了"，否则对面要等 3 秒兜底才消掉。
   if (chat.activeId) chat.stopTyping(chat.activeId)
 })
+
+// 会话切换、历史载入、对方新消息到达：任一变化都重新评估要不要回一条 READ。
+watch(
+  () => [chat.activeId, chat.activeMessages.length] as const,
+  () => void reportRead(),
+)
 
 // 新消息：只有本来就在底部时才跟着滚，否则会把正在翻历史的用户拽回去。
 watch(
@@ -461,7 +515,7 @@ watch(
               </svg>
 
               <svg
-                v-else-if="message.status === 'delivered' || message.status === 'read'"
+                v-else-if="message.status === 'delivered'"
                 viewBox="0 0 16 16"
                 width="12"
                 height="12"
@@ -469,6 +523,33 @@ watch(
               >
                 <path
                   d="M3.4 8.4 6.4 11.4 12.6 5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+
+              <!-- 已读用双勾 + 「已读」文案：与「已送达」的单勾一眼可分 -->
+              <svg
+                v-else-if="message.status === 'read'"
+                class="read-mark"
+                viewBox="0 0 16 16"
+                width="14"
+                height="12"
+                aria-hidden="true"
+              >
+                <path
+                  d="M2.2 8.6 4.8 11.2 9.2 5.8"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M6.4 8.6 9 11.2 13.8 5.8"
                   fill="none"
                   stroke="currentColor"
                   stroke-width="1.7"
@@ -860,6 +941,10 @@ watch(
 
 .state-text {
   white-space: nowrap;
+}
+
+.read-mark {
+  color: var(--accent);
 }
 
 .spin {

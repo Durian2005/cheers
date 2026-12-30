@@ -4,7 +4,8 @@
  * 起三个真实客户端进程（A/B/C），各自独立的 WebView2 数据目录、本地库与调试端口，
  * 断言的是**界面上真的出现了什么**，而不是内部状态好不好看：
  *
- *   链一 主链：A 从联系人点 B → 发文本 → 双向上屏 → 状态从 sending 变 delivered
+ *   链一 主链：A 从联系人点 B → 发文本 → 双向上屏 → 状态从 sending 变 delivered；
+ *         B 打开会话后回 READ，A 侧升级为已读
  *   链二 不串台：A 同时与 B、C 对话，两条会话的内容互不污染
  *   链三 离线补发：杀掉 B → A 发 → 「等待对方上线」→ B 重启登录 → 自动补发并变 delivered
  *   链四 重启历史：A 重启登录 → 历史与顺序仍在
@@ -546,6 +547,17 @@ async function main() {
     )
     check('B 点开会话看到原文', !!bOpened, JSON.stringify(await B.cdp.eval(`window.__e2e.bubbleTexts()`)))
 
+    // 已读回执（protocol §4.5）：B 打开会话后回 READ，A 侧第一条从已送达升级为已读。
+    const aRead = await A.cdp.waitFor(
+      `(() => { const b = window.__e2e.bubbles()[0]; return b && b.state === '已读' && b.delivered ? b : null })()`,
+      10000,
+    )
+    check(
+      'B 打开会话后 A 侧气泡变为已读',
+      !!aRead,
+      JSON.stringify(await A.cdp.eval(`window.__e2e.bubbles()`)),
+    )
+
     const dotCleared = await B.cdp.waitFor(`window.__e2e.navDot('消息') === null`, 8000)
     check('B 打开会话后角标清零', !!dotCleared, String(await B.cdp.eval(`window.__e2e.navDot('消息')`)))
 
@@ -632,8 +644,10 @@ async function main() {
     check('B 重启后登录成功', !!bBack)
 
     // 补发触发链：B 上线 → 服务端 presence → A 收到 → 建连 → attach → 补发
+    // B 登录后会接回上次会话并立刻回 READ：这条可能直接从「等待对方上线」变成「已读」，
+    // 所以两种收敛都算通过（`delivered` 对勾仍在）。
     const replayed = await A.cdp.waitFor(
-      `(() => { const b = window.__e2e.bubbles().find(x => x.content === '你离线时发的'); return b && b.state === '' && !b.failed && b.delivered ? b : null })()`,
+      `(() => { const b = window.__e2e.bubbles().find(x => x.content === '你离线时发的'); return b && (b.state === '' || b.state === '已读') && !b.failed && b.delivered ? b : null })()`,
       30000,
     )
     check('B 上线后离线消息自动补发并变已送达', !!replayed, JSON.stringify(await A.cdp.eval(`window.__e2e.bubbles()`)))

@@ -467,7 +467,10 @@ pub struct Typing {
     pub is_typing: bool,
 }
 
-/// 已读回执（本期协议保留、产品暂不使用）。
+/// 已读回执（protocol §4.5）。
+///
+/// 接收方打开会话后发出，表示「`msgId` 这条及更早的消息已读」；
+/// 只走当前 P2P 直连，不排队、不落服务端。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Read {

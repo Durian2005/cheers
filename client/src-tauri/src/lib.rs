@@ -65,6 +65,7 @@ pub fn run() {
             commands::p2p_ensure_session,
             commands::send_text,
             commands::send_typing,
+            commands::send_read_receipt,
             commands::history,
             commands::delete_message,
             commands::delete_conversation,

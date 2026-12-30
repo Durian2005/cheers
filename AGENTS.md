@@ -13,7 +13,7 @@
 | [docs/data-model.md](docs/data-model.md) | 动数据库、加字段、写查询前 |
 | [docs/decisions.md](docs/decisions.md) | 想推翻既有方案前，先看当初为什么这么定 |
 | [docs/prd.md](docs/prd.md) | 功能范围、优先级、验收标准（产品视角） |
-| [docs/test-cases.md](docs/test-cases.md) | 黑盒验收用例表（49 条，每条带可复跑的证据），复核验收或写测试章节前 |
+| [docs/test-cases.md](docs/test-cases.md) | 黑盒验收用例表（58 条，每条带可复跑的证据），复核验收或写测试章节前 |
 | [docs/tasks/M0.md](docs/tasks/M0.md) | M0 的 10 张任务卡（已完成，作为格式样板） |
 | [docs/tasks/M1.md](docs/tasks/M1.md) | M1 账号体系（已完成） |
 | [docs/tasks/M2.md](docs/tasks/M2.md) | M2 好友域（已完成，含界面实测留档） |
@@ -129,13 +129,13 @@ peerline/
 | **M2 好友** | 搜索、申请、同意、列表、在线状态 | A 加 B，B 同意，两边同步；B 下线 A 头像变灰 |
 | **M3 P2P** | 端点上报、直连握手去重、文本 + ACK、本地落库、多会话 | 三端在线，A 同发 B、C 不串台；重启后历史还在；P2P TLS 与指纹校验通过 |
 | **M4 文件 + 设置 + 闪照** ✅ | 文件分块 + SHA-256、文件卡片、设置页（含资料编辑）、深浅主题、文字与图片闪照、正在输入 | 已验收：`scripts/e2e-m4-files.mjs` 53 条断言连跑三轮全绿（20MB 哈希一致、201MB 即拒、传输中取消、取消后仍能发文本、闪照焚毁后磁盘无明文、服务端日志 0 命中） |
-| **M5 测试与文档** ✅ | 49 条用例、22 张截图、设计文档 | 见 §9；用例表 `docs/test-cases.md`，截图脚本 `scripts/capture-m5-shots.mjs` |
+| **M5 测试与文档** ✅ | 58 条用例、22 张截图、设计文档 | 见 §9；用例表 `docs/test-cases.md`，截图脚本 `scripts/capture-m5-shots.mjs` |
 
 铁律：**先打通端到端最小闭环，再扩功能**。不要先写 UI 再补网络。
 
 任务卡：M0–M5 全部拆完并完成（M4 见 [docs/tasks/M4.md](docs/tasks/M4.md)，T4.0–T4.11 分五组；
 M5 见 [docs/tasks/M5.md](docs/tasks/M5.md)，T5.1–T5.6 分测试核查/截图/文档三组）。
-后续工作（不在 M0–M5 范围）：多窗口、已读回执、断点续传、NAT 穿透、.NET 10 升级。
+后续工作（不在 M0–M5 范围）：多窗口、断点续传、NAT 穿透、.NET 10 升级。
 
 提交：每个能跑的状态 commit 一次，`feat|fix|docs(模块): 说明`。
 
@@ -243,7 +243,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop\install-desk
       （`e2e-m4-files.mjs` 链六：重启后「消息已销毁」；设置组实测：重启后 light + 1.3077 保留）
 - [x] 服务端日志无任何聊天正文（`e2e-m4-files.mjs` 链八：日志对文件名与正文 0 命中）
 - [x] 测试用例 ≥ 20 条，含失败路径（错密码、重复加好友、超长消息、文件校验失败）
-      （`docs/test-cases.md`：**49 条**，失败 / 拒绝 / 异常路径 **16 条**，每条带脚本断言或单测证据）
+      （`docs/test-cases.md`：**58 条**，失败 / 拒绝 / 异常路径 **16 条**，每条带脚本断言或单测证据）
 - [x] 闪照：文字拖选后整条揭开并倒计时，重启后显示「消息已销毁」；图片松手即焚，
       数据目录检索不到明文原图；已焚毁 `msgId` 重投不重复显示
       （前三项由 `scripts/e2e-m4-files.mjs` 断言；重投幂等由 `tests/burn.rs` 覆盖）

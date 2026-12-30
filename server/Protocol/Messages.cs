@@ -570,7 +570,7 @@ public sealed record Typing(
     public MessageType Type => MessageType.Typing;
 }
 
-/// <summary>已读回执。本期协议保留、产品暂不使用。</summary>
+/// <summary>已读回执（protocol §4.5）：对方打开会话后回一条，表示到 <see cref="MsgId"/> 为止已读。</summary>
 public sealed record Read(
     [property: JsonPropertyName("msgId")] string MsgId) : IMessage
 {

@@ -23,7 +23,7 @@ use peerline_client_lib::net::p2p::{
     ResolveError, ResolveResult, SelfProfile,
 };
 use peerline_client_lib::net::session::{MsgEvent, P2pHub, SendError, MAX_TEXT_CHARS};
-use peerline_client_lib::store::local::MessageStatus;
+use peerline_client_lib::store::local::{MessageStatus, StoredMessage};
 use peerline_client_lib::store::LocalStore;
 use peerline_protocol::identity::Identity;
 use tokio::sync::{mpsc, watch, RwLock};
@@ -505,4 +505,167 @@ async fn 输入提示_到达对端但不落库() {
 
     // 对端不在线：不发也不报错（提示性帧允许直接丢）。
     assert!(!alice.hub.set_typing("nobody", true).await);
+}
+
+/// `READ(24)`：对方回执后，发送方的气泡从 `delivered` 升级为 `read`（protocol §4.5）。
+#[tokio::test]
+async fn 已读回执_把已送达的消息升级为已读() {
+    let (Some(mut alice), Some(mut bob)) = (
+        build_peer("a2r_alice", "alice").await,
+        build_peer("a2r_bob", "bob").await,
+    ) else {
+        eprintln!("跳过：MongoDB 不可用");
+        return;
+    };
+
+    let mut passive = Passive::start("bob", "alice").await;
+
+    let dir = TempDir::new("chat-alice-read");
+    let identity = Identity::load_or_create(dir.path()).expect("生成发起方身份失败");
+    let local = SelfProfile {
+        user_id: "alice".to_owned(),
+        nickname: "alice".to_owned(),
+    };
+
+    let directory = FakeDirectory(passive.endpoint());
+    let session = connect_peer(&directory, &identity, &local, "bob")
+        .await
+        .expect("建连失败");
+
+    alice.hub.attach(session).await;
+
+    let P2pEvent::Ready(theirs) = passive.next_event().await else {
+        panic!("期望 Ready");
+    };
+    bob.hub.attach(*theirs).await;
+
+    let outcome = alice
+        .hub
+        .send_text("bob", "读我", None, false)
+        .await
+        .expect("发送失败");
+    let msg_id = match outcome {
+        peerline_client_lib::net::session::SendOutcome::Delivered { msg_id } => msg_id,
+        other => panic!("期望 Delivered，实际 {other:?}"),
+    };
+    let (_, content) = wait_new(&mut bob.events).await;
+    assert_eq!(content, "读我");
+
+    assert!(bob.hub.send_read("alice", &msg_id).await, "已读回执应发出");
+
+    wait_until(|| async {
+        let history = alice
+            .store
+            .history("alice", "bob", None, 10)
+            .await
+            .unwrap_or_default();
+        history.len() == 1 && history[0].status == MessageStatus::Read.as_str()
+    })
+    .await;
+
+    // 界面靠 `msg:status` 实时更新，不能等重开会话才从库里读出来。
+    let mut saw_read_event = false;
+    for _ in 0..10 {
+        let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(2), alice.events.recv()).await
+        else {
+            break;
+        };
+        if let MsgEvent::Status {
+            msg_id: id, status, ..
+        } = event
+        {
+            if id == msg_id && status == MessageStatus::Read {
+                saw_read_event = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_read_event, "应推送 `read` 状态事件");
+
+    // 对方不在线：回执发不出去也不报错（可丢提示帧，不排队）。
+    assert!(!bob.hub.send_read("nobody", &msg_id).await);
+}
+
+/// 造一条本端外发消息，给「已读到哪条为止」的边界用例用。
+fn out_message(msg_id: &str, ts: i64, status: &str, burn: bool) -> StoredMessage {
+    StoredMessage {
+        msg_id: msg_id.to_owned(),
+        conv_id: "bob".to_owned(),
+        direction: "out".to_owned(),
+        content: if burn {
+            String::new()
+        } else {
+            msg_id.to_owned()
+        },
+        ts,
+        status: status.to_owned(),
+        msg_type: "text".to_owned(),
+        file_meta: None,
+        burn_meta: burn.then_some(peerline_client_lib::store::local::BurnMeta {
+            burned_at: None,
+            reveal_sec: None,
+            enc: None,
+        }),
+    }
+}
+
+/// `mark_read_up_to` 的边界：只升级目标及更早的 `delivered`，只升不降，幂等。
+#[tokio::test]
+async fn 已读回执_只升级到目标为止且不动失败与闪照() {
+    let Some(store) = test_store("readup").await else {
+        eprintln!("跳过：MongoDB 不可用");
+        return;
+    };
+
+    let owner = "alice";
+    let base = 1_700_000_000_000_i64;
+    for item in [
+        out_message("m1", base + 1000, "delivered", false),
+        out_message("m2", base + 2000, "failed", false),
+        out_message("m3", base + 3000, "delivered", true), // 闪照
+        out_message("m4", base + 4000, "delivered", false),
+        out_message("m5", base + 5000, "delivered", false),
+    ] {
+        assert!(store.insert_message(owner, &item).await.unwrap());
+    }
+
+    // 回执到 m4 为止：m1、m4 升级为 read；m2 failed / m3 闪照 / m5 更晚都不动。
+    let changed = store.mark_read_up_to(owner, "bob", "m4").await.unwrap();
+    assert_eq!(changed.len(), 2, "实际改动 {changed:?}");
+    assert!(changed.contains(&"m1".to_owned()) && changed.contains(&"m4".to_owned()));
+
+    let history = store.history(owner, "bob", None, 10).await.unwrap();
+    let status_of = |id: &str| {
+        history
+            .iter()
+            .find(|m| m.msg_id == id)
+            .map(|m| m.status.clone())
+            .unwrap()
+    };
+    assert_eq!(status_of("m1"), "read");
+    assert_eq!(status_of("m2"), "failed");
+    assert_eq!(status_of("m3"), "delivered");
+    assert_eq!(status_of("m4"), "read");
+    assert_eq!(status_of("m5"), "delivered");
+
+    // 重复回执幂等；未知 msgId 静默忽略；更早的回执不能把已读降回去。
+    assert!(store
+        .mark_read_up_to(owner, "bob", "m4")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .mark_read_up_to(owner, "bob", "不存在")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .mark_read_up_to(owner, "bob", "m1")
+        .await
+        .unwrap()
+        .is_empty());
+    let history = store.history(owner, "bob", None, 10).await.unwrap();
+    let m4 = history.iter().find(|m| m.msg_id == "m4").unwrap();
+    assert_eq!(m4.status, "read");
 }

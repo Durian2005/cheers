@@ -744,6 +744,25 @@ pub async fn send_typing(
     Ok(state.hub.set_typing(friend_id, is_typing).await)
 }
 
+/// 回一条已读回执（protocol §4.5）。
+///
+/// 返回是否真的发出去了。**界面不该为 `false` 弹提示**：对端离线或连接刚断时
+/// 这条可丢的回执没必要打扰用户，下次会话可见时再发即可。
+#[tauri::command]
+pub async fn send_read_receipt(
+    state: State<'_, AppState>,
+    friend_id: String,
+    msg_id: String,
+) -> Result<bool, String> {
+    let friend_id = friend_id.trim();
+    let msg_id = msg_id.trim();
+    if friend_id.is_empty() || msg_id.is_empty() {
+        return Ok(false);
+    }
+
+    Ok(state.hub.send_read(friend_id, msg_id).await)
+}
+
 /// 发送结果。
 ///
 /// `rename_all` 不是风格问题：前端读的是 `msgId`，漏掉它这里就会静默变成
