@@ -344,6 +344,23 @@ window.__m5 = {
     const pinia = document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
     return pinia?.state?.value?.auth?.userId ?? null
   },
+  /**
+   * 登录状态机快照：判断"这一轮登录结果落定了没有"只看 store，不看 DOM。
+   *
+   * DOM 的 .form-error 会滞后（store 清空 loginError 后要等 nextTick 才更新），
+   * 拿它当等待条件会读到上一轮的残留而提前返回。
+   */
+  authState() {
+    const pinia = document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
+    const a = pinia?.state?.value?.auth
+    if (!a) return null
+    return {
+      phase: a.phase ?? null,
+      submitting: !!a.loginSubmitting,
+      pending: !!a.loginPending,
+      error: a.loginError?.code ?? null,
+    }
+  },
   cards() {
     return [...document.querySelectorAll('.thread .card')].map((c) => ({
       name: c.querySelector('.name')?.textContent.trim() ?? '',
@@ -455,10 +472,21 @@ async function submitForm(cdp, tab, account, password, nickname) {
   return account
 }
 
-/** 等登录页出现表单级错误并返回文案。 */
+/**
+ * 等登录页出现表单级错误并返回文案。
+ *
+ * 必须等**这一轮**的结果在 store 里落定（命令已返回 + 事件已到达），不能只等 DOM 文本：
+ * `login()` 开头清空 `loginError` 后 DOM 要等 nextTick 才更新，只看 `.form-error`
+ * 会读到上一轮的残留而提前返回，紧接着的下一次提交就落在命令在途窗口里被忽略。
+ */
 async function waitFormError(cdp, ms = 8000) {
-  const got = await cdp.waitFor(`window.__m5.formError()`, ms)
-  return got ?? null
+  const settled = await cdp.waitFor(
+    `(() => { const s = window.__m5.authState(); return !!s && s.submitting === false && s.pending === false && !!s.error })()`,
+    ms,
+  )
+  if (!settled) return null
+  // store 落定后 DOM 还要过一个 tick，再等一下文案。
+  return (await cdp.waitFor(`window.__m5.formError()`, 3000)) ?? null
 }
 
 /** 打开加好友弹层并搜索；返回结果列表。目标没等到时带快照抛错，别让错误往后传。 */
@@ -615,16 +643,16 @@ async function main() {
 
     // 对照组：正确密码能进主界面（证明上面两条是"针对性拒绝"）
     await submitForm(A.cdp, '登录', USER_A, PASS, null)
-    await A.cdp.waitFor(`!!window.__m5.nav('联系人')`, 15000)
-    check('正确密码登录成功（对照）', true)
+    const aLanded = await A.cdp.waitFor(`!!window.__m5.nav('联系人')`, 15000)
+    check('正确密码登录成功（对照）', !!aLanded)
 
     /* ===== 链二：好友失败路径 ===== */
     B = await newClient('b', 9602)
     USER_B = await submitForm(B.cdp, '注册', '', PASS, NICK_B)
     await sleep(1200)
     await submitForm(B.cdp, '登录', USER_B, PASS, null)
-    await B.cdp.waitFor(`!!window.__m5.nav('联系人')`, 15000)
-    check('B 注册并登录', true)
+    const bLanded = await B.cdp.waitFor(`!!window.__m5.nav('联系人')`, 15000)
+    check('B 注册并登录', !!bLanded)
 
     // 搜未注册用户：结果为空，且不报错
     const empty = await searchUser(A.cdp, '2026999999', null)
@@ -662,9 +690,9 @@ async function main() {
     await searchUser(A.cdp, USER_B, NICK_B)
     await sendRequest(A.cdp, '正常申请')
     await sleep(800)
-    await acceptFirstRequest(B.cdp)
+    const accepted = await acceptFirstRequest(B.cdp)
     await sleep(600)
-    check('正常申请与同意成功（前置）', true)
+    check('正常申请与同意成功（前置）', accepted === true)
 
     // 重复申请：UI 层——已是好友的搜索结果按钮直接变成禁用的「已是好友」。
     // B 端同意的落库与 A 端看到"已是好友"之间有秒级窗口，轮询等它到位。

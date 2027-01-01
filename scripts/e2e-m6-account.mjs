@@ -169,6 +169,21 @@ window.__e2e = {
   },
   /** 消息气泡数量（.thread 里每条消息一个 .line）。 */
   bubbles() { return document.querySelectorAll('.thread .line').length },
+  /**
+   * 登录状态机快照：判断"这一轮登录结果落定了没有"只看 store，不看 DOM。
+   * DOM 的 .form-error 会滞后一帧，拿它当等待条件可能读到上一轮的残留。
+   */
+  authState() {
+    const pinia = document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
+    const a = pinia?.state?.value?.auth
+    if (!a) return null
+    return {
+      phase: a.phase ?? null,
+      submitting: !!a.loginSubmitting,
+      pending: !!a.loginPending,
+      error: a.loginError?.code ?? null,
+    }
+  },
 }
 true
 `
@@ -440,7 +455,13 @@ async function main() {
     check('改完密码回到登录页', !!(await B.cdp.waitFor(`!!document.querySelector('.card')`, 20000)))
 
     await submitForm(B.cdp, '登录', USER_B, PASS, '')
-    const oldRejected = await B.cdp.waitFor(`window.__e2e.text('.form-error')`, 12000)
+    // 等这一轮在 store 里落定（命令已返回 + 事件已到达）再读文案：
+    // 只等 DOM 会读到上一轮残留，紧接着的下一次提交就落在命令在途窗口里被忽略。
+    const oldSettled = await B.cdp.waitFor(
+      `(() => { const s = window.__e2e.authState(); return !!s && s.submitting === false && s.pending === false && !!s.error })()`,
+      12000,
+    )
+    const oldRejected = oldSettled ? await B.cdp.waitFor(`window.__e2e.text('.form-error')`, 3000) : null
     check('旧密码登录被拒', !!oldRejected, String(oldRejected))
 
     await sleep(1200)
