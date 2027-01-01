@@ -67,7 +67,7 @@ Windows 桌面端点对点 IM：登录、加好友、多会话聊天、基本配
 ## 4. 目录结构与边界
 
 ```
-peerline/
+cheers/
 ├─ shared/peerline-protocol/   # Rust crate：帧编解码 + 消息枚举（仅客户端依赖）
 ├─ server/                     # C# 项目（.NET 9）：Net / Protocol / Session / Handlers / Db
 ├─ client/
