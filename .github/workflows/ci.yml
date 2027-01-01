@@ -57,8 +57,11 @@ jobs:
         with:
           prefix-key: protocol
 
+      # 只查本 crate：客户端的排版归 client job 管。
+      # 曾经这里用 --all 顺带检查整个 workspace，而 client job 没装 rustfmt，
+      # 于是客户端一旦格式漂移，报红的是「协议层」这个 job —— 失败原因与 job 名对不上。
       - name: 格式检查
-        run: cargo fmt --all --check
+        run: cargo fmt -p peerline-protocol --check
 
       - name: Clippy（告警即错误）
         run: cargo clippy -p peerline-protocol --all-targets -- -D warnings
@@ -129,12 +132,16 @@ jobs:
       - name: 安装 Rust 1.98.0
         uses: dtolnay/rust-toolchain@1.98.0
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: 恢复 Cargo 缓存
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: client
+
+      # 与 protocol job 同一条版本线（同为 1.98.0 的 rustfmt），排版判定不随版本漂移
+      - name: 格式检查
+        run: cargo fmt -p peerline-client --check
 
       - name: Clippy（告警即错误）
         run: cargo clippy -p peerline-client --all-targets -- -D warnings
