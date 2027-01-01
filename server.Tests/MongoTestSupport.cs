@@ -22,6 +22,12 @@ internal static class MongoTestSupport
             await database.ServerDb.RunCommandAsync(
                 new BsonDocumentCommand<BsonDocument>(new BsonDocument("ping", 1)),
                 cancellationToken: timeout.Token);
+
+            // CI runner 上是空库，没跑过 scripts/init-db.js：索引由服务端同一份定义建齐，
+            // 测试的自足性不依赖外部脚本的执行次序（依赖唯一索引的用例才能在全新库上真跑）。
+            // 另起计时：首次建集合 + 5 条索引可能超过上面 ping 的 3 秒预算。
+            using var schemaTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await MongoSchema.EnsureIndexesAsync(database.ServerDb, schemaTimeout.Token);
             return database;
         }
         catch (Exception ex)

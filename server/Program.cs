@@ -67,6 +67,11 @@ internal static class Program
         };
 
         var mongoReachable = await ProbeMongoAsync(database);
+        if (mongoReachable)
+        {
+            await EnsureSchemaAsync(database);
+        }
+
         // 后台探活只在状态翻转时打一行日志：运维能从 server-<port>.log 直接看出「库挂了多久、何时恢复」，
         // 而不是靠客户端报超时来猜。10s 周期 + 3s 探针超时，不会把库压出额外负载。
         _ = MonitorMongoAsync(database, mongoReachable, cts.Token);
@@ -118,6 +123,24 @@ internal static class Program
         }
     }
 
+    /// <summary>
+    /// 把服务端库索引对齐到 <see cref="MongoSchema"/> 的定义。失败只留痕不拦启动：
+    /// 心跳等无库功能照常，但「唯一索引兜底失效」这件事必须能从日志里看出来。
+    /// </summary>
+    private static async Task EnsureSchemaAsync(Database database)
+    {
+        try
+        {
+            await MongoSchema.EnsureIndexesAsync(database.ServerDb).ConfigureAwait(false);
+            Console.WriteLine("[cheers] 库索引已对齐");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(
+                $"[cheers] 警告：库索引对齐失败（{ex.GetType().Name}：{ex.Message}）——唯一索引的并发兜底可能暂不生效");
+        }
+    }
+
     /// <summary>周期性探活 MongoDB，仅在「可达 ↔ 不可达」状态翻转时记日志，供事后追溯故障窗口。</summary>
     private static async Task MonitorMongoAsync(Database database, bool reachable, CancellationToken stopToken)
     {
@@ -156,6 +179,8 @@ internal static class Program
                 if (reachable)
                 {
                     Console.WriteLine("[cheers] MongoDB 已恢复可达，存储类请求恢复处理");
+                    // 启动时库不可达就错过了建索引：恢复时补一次，幂等。
+                    await EnsureSchemaAsync(database).ConfigureAwait(false);
                 }
                 else
                 {
