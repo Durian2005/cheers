@@ -61,6 +61,14 @@ export const useAuthStore = defineStore('auth', () => {
 
   /** `auth_login` 返回 ok 后、`auth:login_result` 事件到达前的过渡。 */
   const loginPending = ref(false)
+  /**
+   * `auth_login` 命令在途（本地校验 + PBKDF2 派生 + 建连）。
+   *
+   * 与 `loginPending` 分开是因为两者时序不同、出口也不同：命令在途时**还不能取消**——
+   * 会话还没建起来，此刻点"取消"只会把随后建好的会话变成没人认领的孤儿连接。
+   * 所以按钮在途期间显示"登录中…"，命令返回后才变成可点的"取消登录"。
+   */
+  const loginSubmitting = ref(false)
   /** 登录被拒（含重连后凭据失效被踢回）。显示在登录表单内联区。 */
   const loginError = ref<AuthError | null>(null)
   /** 安全资信失败（指纹不符 / 信任存储损坏）——与普通登录错误分开呈现。 */
@@ -187,25 +195,49 @@ export const useAuthStore = defineStore('auth', () => {
   /**
    * 登录。返回 false 表示本地就拦下了（校验失败/重复点击），界面直接内联提示；
    * 返回 true 表示会话已启动，去留由 `auth:login_result` 事件决定。
+   *
+   * `loginPending` 必须在**发命令之前**置位。服务端对「未注册 / 错密码」是立即拒绝，
+   * `auth:login_result` 经常抢在命令返回之前就到达——事件处理器此时已把 pending 复位、
+   * 并把 `loginError` 写好。若等命令返回再置 true，就会把刚复位的 pending 覆盖回 true，
+   * 界面从此永久停在「取消登录（连接中…）」，再点只会走取消分支，用户再也登不进去。
+   * （现象：先输错一次、再输正确密码，登录按钮毫无反应、状态栏显示未连接。）
    */
   async function login(addr: string, username: string, password: string): Promise<boolean> {
-    if (loginPending.value) return false
+    if (loginSubmitting.value || loginPending.value) return false
     loginError.value = null
     securityError.value = null
     registeredUsername.value = null
     lastUsername.value = username
 
-    const outcome = await authLogin(addr, username, password)
-    if (!outcome.ok) {
-      loginError.value = {
-        code: outcome.code ?? 'invalid_input',
-        message: outcome.message ?? '输入格式不正确',
+    loginSubmitting.value = true
+    loginPending.value = true
+    try {
+      const outcome = await authLogin(addr, username, password)
+      if (!outcome.ok) {
+        // 本地校验就没过：会话没启动，不会有事件来复位 pending，得自己收。
+        loginPending.value = false
+        loginError.value = {
+          code: outcome.code ?? 'invalid_input',
+          message: outcome.message ?? '输入格式不正确',
+        }
+        return false
+      }
+      // 注意这里**不能**再置 pending：命令在途期间事件可能已经定论（成功或被拒）。
+      return true
+    } catch (err) {
+      // 命令本身抛异常（命令不存在 / 参数序列化失败）时不能让 pending 永久卡住。
+      // 只在事件还没定论时覆盖，否则会把已经到达的拒绝原因冲掉。
+      if (loginPending.value) {
+        loginPending.value = false
+        loginError.value = {
+          code: 'invoke_failed',
+          message: err instanceof Error ? err.message : String(err),
+        }
       }
       return false
+    } finally {
+      loginSubmitting.value = false
     }
-
-    loginPending.value = true
-    return true
   }
 
   /**
@@ -266,6 +298,7 @@ export const useAuthStore = defineStore('auth', () => {
     signature,
     lastUsername,
     loginPending,
+    loginSubmitting,
     loginError,
     securityError,
     registeredUsername,

@@ -9,6 +9,8 @@
  * 登录是异步的：命令返回 ok 只代表会话已启动，去留由 `auth:login_result`
  * 事件决定（stores/auth.ts）。pending 期间按钮变"取消登录"——网络不通时
  * 会话会在后台一直重连，不给用户出口就会看起来像卡死。
+ * 命令还在途（`loginSubmitting`）时按钮只显示"登录中…"、点了不算取消：
+ * 会话尚未建起来，此刻"取消"只会留下孤儿连接。
  *
  * 依赖 store：auth（状态机）、connection（服务端地址默认值）。
  */
@@ -141,9 +143,14 @@ const formError = computed(() => {
   return null
 })
 
-const pending = computed(() => auth.loginPending)
+const pending = computed(() => auth.loginPending && !auth.loginSubmitting)
 
 async function submitLogin(): Promise<void> {
+  if (auth.loginSubmitting) {
+    // 命令还在途（本地校验 + 口令派生 + 建连），会话尚未建起来：重复点击直接忽略。
+    // 这时若当成"取消"去 logout，随后建好的会话就成了没人认领的孤儿连接。
+    return
+  }
   if (pending.value) {
     // 第二次点击 = 取消。会话终止（offline）后 pending 由 store 复位。
     await auth.logout()
@@ -351,9 +358,15 @@ function onSubmit(): void {
             <div v-if="formError" class="form-error" role="alert">{{ formError }}</div>
           </Transition>
 
-          <button class="submit" type="submit" :class="{ pending: pending }">
+          <button class="submit" type="submit" :class="{ pending: pending, busy: auth.loginSubmitting }">
             <span v-if="tab === 'login'">
-              {{ pending ? '取消登录（连接中…）' : '登 录' }}
+              {{
+                auth.loginSubmitting
+                  ? '登录中…'
+                  : pending
+                    ? '取消登录（连接中…）'
+                    : '登 录'
+              }}
             </span>
             <span v-else>创建账号</span>
           </button>
@@ -648,6 +661,16 @@ function onSubmit(): void {
 .submit.pending:hover {
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+/* 命令在途：按钮不可当"取消"用，视觉上压一档但不做危险色 hover */
+.submit.busy {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.submit.busy:hover {
+  background: var(--accent);
 }
 
 /* 横幅/字段的进出动效：高度参与过渡太抖，只做透明度 */
