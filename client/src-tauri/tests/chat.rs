@@ -697,7 +697,10 @@ async fn requeue_stuck_只回退普通外发文本_闪照与文件绝不进队�
     }
 
     let changed = store.requeue_stuck(owner).await.unwrap();
-    assert_eq!(changed, 1, "只应把普通外发文本退回队列，实际改了 {changed} 条");
+    assert_eq!(
+        changed, 1,
+        "只应把普通外发文本退回队列，实际改了 {changed} 条"
+    );
 
     let history = store.history(owner, "bob", None, 10).await.unwrap();
     let status_of = |id: &str| {

@@ -635,7 +635,12 @@ msg_set!(
         (73, "账号编号分配结果", AllocAccountOk, AllocAccountOk),
         // 74/75 同属账号域，但要求已登录（不在守卫白名单里）。
         (74, "修改密码", ChangePassword, ChangePassword),
-        (75, "修改密码结果", ChangePasswordResult, ChangePasswordResult),
+        (
+            75,
+            "修改密码结果",
+            ChangePasswordResult,
+            ChangePasswordResult
+        ),
     ]
 );
 

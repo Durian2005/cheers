@@ -47,9 +47,18 @@ async fn 删单条_历史少一条且摘要跟着重算() {
         return;
     };
 
-    store.insert_message("alice", &text("m1", "bob", "第一条", 1)).await.unwrap();
-    store.insert_message("alice", &text("m2", "bob", "第二条", 2)).await.unwrap();
-    store.touch_conversation("alice", "bob", 2, "第二条", 0).await.unwrap();
+    store
+        .insert_message("alice", &text("m1", "bob", "第一条", 1))
+        .await
+        .unwrap();
+    store
+        .insert_message("alice", &text("m2", "bob", "第二条", 2))
+        .await
+        .unwrap();
+    store
+        .touch_conversation("alice", "bob", 2, "第二条", 0)
+        .await
+        .unwrap();
 
     let conv = store.delete_message("alice", "m2").await.unwrap();
     assert_eq!(conv.as_deref(), Some("bob"), "应带回归属会话");
@@ -71,12 +80,22 @@ async fn 删到一条不剩_会话摘要消失() {
         return;
     };
 
-    store.insert_message("alice", &text("m1", "bob", "唯一一条", 1)).await.unwrap();
-    store.touch_conversation("alice", "bob", 1, "唯一一条", 0).await.unwrap();
+    store
+        .insert_message("alice", &text("m1", "bob", "唯一一条", 1))
+        .await
+        .unwrap();
+    store
+        .touch_conversation("alice", "bob", 1, "唯一一条", 0)
+        .await
+        .unwrap();
 
     store.delete_message("alice", "m1").await.unwrap();
 
-    assert!(store.history("alice", "bob", None, 50).await.unwrap().is_empty());
+    assert!(store
+        .history("alice", "bob", None, 50)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(
         store.list_conversations("alice").await.unwrap().is_empty(),
         "没有消息了，会话不该还留在列表里"
@@ -90,7 +109,11 @@ async fn 删除不存在的消息返回None() {
         return;
     };
 
-    assert!(store.delete_message("alice", "no-such-msg").await.unwrap().is_none());
+    assert!(store
+        .delete_message("alice", "no-such-msg")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -110,7 +133,11 @@ async fn 删掉的msgId仍能挡住重传() {
         !store.insert_message("alice", &message).await.unwrap(),
         "已删除的消息被重传时不应重新插入"
     );
-    assert!(store.history("alice", "bob", None, 50).await.unwrap().is_empty());
+    assert!(store
+        .history("alice", "bob", None, 50)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -120,18 +147,41 @@ async fn 删整个会话_只影响该会话() {
         return;
     };
 
-    store.insert_message("alice", &text("m1", "bob", "给 bob 一", 1)).await.unwrap();
-    store.insert_message("alice", &text("m2", "bob", "给 bob 二", 2)).await.unwrap();
-    store.insert_message("alice", &text("m3", "carol", "给 carol", 3)).await.unwrap();
-    store.touch_conversation("alice", "bob", 2, "给 bob 二", 0).await.unwrap();
-    store.touch_conversation("alice", "carol", 3, "给 carol", 0).await.unwrap();
+    store
+        .insert_message("alice", &text("m1", "bob", "给 bob 一", 1))
+        .await
+        .unwrap();
+    store
+        .insert_message("alice", &text("m2", "bob", "给 bob 二", 2))
+        .await
+        .unwrap();
+    store
+        .insert_message("alice", &text("m3", "carol", "给 carol", 3))
+        .await
+        .unwrap();
+    store
+        .touch_conversation("alice", "bob", 2, "给 bob 二", 0)
+        .await
+        .unwrap();
+    store
+        .touch_conversation("alice", "carol", 3, "给 carol", 0)
+        .await
+        .unwrap();
 
     let deleted = store.delete_conversation("alice", "bob").await.unwrap();
     assert_eq!(deleted, 2);
 
-    assert!(store.history("alice", "bob", None, 50).await.unwrap().is_empty());
+    assert!(store
+        .history("alice", "bob", None, 50)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(
-        store.history("alice", "carol", None, 50).await.unwrap().len(),
+        store
+            .history("alice", "carol", None, 50)
+            .await
+            .unwrap()
+            .len(),
         1,
         "别的会话一条都不能少"
     );
@@ -148,18 +198,41 @@ async fn 清空全部_两个会话都清且不碰别人的数据() {
         return;
     };
 
-    store.insert_message("alice", &text("m1", "bob", "一", 1)).await.unwrap();
-    store.insert_message("alice", &text("m2", "carol", "二", 2)).await.unwrap();
-    store.insert_message("bob", &text("m3", "alice", "别人的消息", 3)).await.unwrap();
-    store.touch_conversation("alice", "bob", 1, "一", 0).await.unwrap();
-    store.touch_conversation("alice", "carol", 2, "二", 0).await.unwrap();
+    store
+        .insert_message("alice", &text("m1", "bob", "一", 1))
+        .await
+        .unwrap();
+    store
+        .insert_message("alice", &text("m2", "carol", "二", 2))
+        .await
+        .unwrap();
+    store
+        .insert_message("bob", &text("m3", "alice", "别人的消息", 3))
+        .await
+        .unwrap();
+    store
+        .touch_conversation("alice", "bob", 1, "一", 0)
+        .await
+        .unwrap();
+    store
+        .touch_conversation("alice", "carol", 2, "二", 0)
+        .await
+        .unwrap();
 
     let deleted = store.clear_all_messages("alice").await.unwrap();
     assert_eq!(deleted, 2);
 
     assert!(store.list_conversations("alice").await.unwrap().is_empty());
-    assert!(store.history("alice", "bob", None, 50).await.unwrap().is_empty());
-    assert!(store.history("alice", "carol", None, 50).await.unwrap().is_empty());
+    assert!(store
+        .history("alice", "bob", None, 50)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .history("alice", "carol", None, 50)
+        .await
+        .unwrap()
+        .is_empty());
 
     // ownerId 是隔离键：清空 alice 不该动到 bob 自己的那份。
     assert_eq!(

@@ -164,7 +164,8 @@ impl AppState {
             return Some(store);
         }
 
-        *self.store_retry_at.lock().expect("本地库重试时刻锁中毒") = Some(std::time::Instant::now());
+        *self.store_retry_at.lock().expect("本地库重试时刻锁中毒") =
+            Some(std::time::Instant::now());
 
         match LocalStore::connect(&crate::config::mongo_uri(), &crate::config::db_name()).await {
             Ok(store) => {
@@ -958,7 +959,10 @@ impl DeleteReply {
 
 /// 删除一条消息（**仅本机副本**，对方设备上的记录不受影响）。
 #[tauri::command]
-pub async fn delete_message(state: State<'_, AppState>, msg_id: String) -> Result<DeleteReply, String> {
+pub async fn delete_message(
+    state: State<'_, AppState>,
+    msg_id: String,
+) -> Result<DeleteReply, String> {
     let Some(store) = state.local_store().await else {
         return Ok(DeleteReply::failure(
             "storage_unavailable",
@@ -2423,19 +2427,27 @@ mod avatar_validation_tests {
     fn 三种白名单格式_通过() {
         assert!(is_valid_avatar(JPEG));
         assert!(is_valid_avatar("data:image/png;base64,iVBORw0KGgo="));
-        assert!(is_valid_avatar("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBE="));
+        assert!(is_valid_avatar(
+            "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBE="
+        ));
     }
 
     /// 最重要的一条：SVG 能内嵌脚本，渲染即 XSS，必须与服务端一起拒掉。
     #[test]
     fn svg_被拒() {
-        assert!(!is_valid_avatar("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="));
-        assert!(!is_valid_avatar("data:image/svg+xml,<svg onload=alert(1)></svg>"));
+        assert!(!is_valid_avatar(
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+        ));
+        assert!(!is_valid_avatar(
+            "data:image/svg+xml,<svg onload=alert(1)></svg>"
+        ));
     }
 
     #[test]
     fn 其它非白名单格式_被拒() {
-        assert!(!is_valid_avatar("data:image/gif;base64,R0lGODlhAQABAAAAACw="));
+        assert!(!is_valid_avatar(
+            "data:image/gif;base64,R0lGODlhAQABAAAAACw="
+        ));
         assert!(!is_valid_avatar("data:image/bmp;base64,Qk1v"));
         assert!(!is_valid_avatar("https://example.com/a.png"));
         assert!(!is_valid_avatar("avatar.jpg"));

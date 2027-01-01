@@ -214,14 +214,9 @@ async fn 本端id较大_对方没发起时也要连得上() {
     let directory = FakeDirectory::new(vec![Some(passive.endpoint())]);
 
     // "zoe" > "passive_user"：这是旧实现里必然判负的一侧。
-    let session = connect_peer(
-        directory.as_ref(),
-        &identity,
-        &local("zoe"),
-        "passive_user",
-    )
-    .await
-    .expect("id 较大也要连得上——对方没发起，没有第二条可等");
+    let session = connect_peer(directory.as_ref(), &identity, &local("zoe"), "passive_user")
+        .await
+        .expect("id 较大也要连得上——对方没发起，没有第二条可等");
 
     assert_eq!(session.user_id(), "passive_user");
     assert!(session.role().is_initiator());

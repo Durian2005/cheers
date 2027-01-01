@@ -480,10 +480,7 @@ impl P2pHub {
 
     /// 标记开始一次断链重连；已有重连在进行时返回 `false`，调用方直接退出。
     pub(crate) async fn begin_reconnect(&self, peer_id: &str) -> bool {
-        self.reconnecting
-            .lock()
-            .await
-            .insert(peer_id.to_owned())
+        self.reconnecting.lock().await.insert(peer_id.to_owned())
     }
 
     /// 重连流程结束（无论成败），允许下一次断链再触发。
@@ -500,11 +497,7 @@ impl P2pHub {
     ///   `Err(RecvError)` 后立刻收尾（普通文本退回 `queued`、闪照焚毁），不再白等 10s。
     ///
     /// 返回 `(是否摘掉了当前池内连接, 中止的等待者数量)`。
-    async fn retire_link(
-        &self,
-        peer_id: &str,
-        writer: &Arc<Mutex<P2pWriter>>,
-    ) -> (bool, usize) {
+    async fn retire_link(&self, peer_id: &str, writer: &Arc<Mutex<P2pWriter>>) -> (bool, usize) {
         let removed_current = {
             let mut links = self.links.lock().await;
             match links.get(peer_id) {
@@ -520,9 +513,7 @@ impl P2pHub {
             let mut pending = self.pending.lock().await;
             let keys: Vec<String> = pending
                 .iter()
-                .filter(|(_, item)| {
-                    item.peer_id == peer_id && Arc::ptr_eq(&item.writer, writer)
-                })
+                .filter(|(_, item)| item.peer_id == peer_id && Arc::ptr_eq(&item.writer, writer))
                 .map(|(key, _)| key.clone())
                 .collect();
             let count = keys.len();
@@ -1059,7 +1050,9 @@ impl P2pHub {
         if link.writer.lock().await.send(&frame).await.is_err() {
             self.pending.lock().await.remove(&msg_id);
             let _ = self.retire_link(peer_id, &link.writer).await;
-            return self.finish_interrupted_text(&owner, peer_id, &msg_id, burn).await;
+            return self
+                .finish_interrupted_text(&owner, peer_id, &msg_id, burn)
+                .await;
         }
 
         match timeout(ACK_TIMEOUT, reply_rx).await {
@@ -1072,7 +1065,8 @@ impl P2pHub {
             // 不白等 10 秒，也不把一次网络抖动直接变成用户眼里的"发送失败"。
             Ok(Err(_)) => {
                 self.pending.lock().await.remove(&msg_id);
-                self.finish_interrupted_text(&owner, peer_id, &msg_id, burn).await
+                self.finish_interrupted_text(&owner, peer_id, &msg_id, burn)
+                    .await
             }
             // 真超时（10 秒没 ACK）：TCP 有序可靠，要么链路半开、要么对端迟迟落不了库，
             // 这条连接本身已可疑——摘掉它并触发重连，消息本身保持 failed 交还用户判断。
@@ -1300,8 +1294,7 @@ impl P2pHub {
                     Err(_) => {
                         self.pending.lock().await.remove(&msg.msg_id);
                         // 超时：保持 queued 下次再试，但把可疑死链摘掉并触发重连。
-                        let (removed_current, _) =
-                            self.retire_link(peer_id, &link.writer).await;
+                        let (removed_current, _) = self.retire_link(peer_id, &link.writer).await;
                         self.settle(&owner, peer_id, &msg.msg_id, MessageStatus::Queued)
                             .await;
                         if removed_current {
@@ -3093,7 +3086,10 @@ mod tests {
         assert_eq!(aborted, 1);
         assert!(hub.is_online("bob").await, "新连接必须还在池里");
         assert!(
-            matches!(timeout(Duration::from_millis(100), &mut rx1).await, Ok(Err(_))),
+            matches!(
+                timeout(Duration::from_millis(100), &mut rx1).await,
+                Ok(Err(_))
+            ),
             "旧链上的等待者应立即收到通道关闭"
         );
         assert!(timeout(Duration::from_millis(50), &mut rx2).await.is_err());

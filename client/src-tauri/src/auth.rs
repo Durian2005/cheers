@@ -552,7 +552,10 @@ pub async fn auth_change_password(
     // 本地先挡一遍：密码规则与注册一致，新旧相同直接拒。
     // 服务端也会拒这两种，但那是两次 PBKDF2（各 10 万轮）的往返，没必要。
     if new_password.chars().count() < PASSWORD_MIN {
-        return Ok(ChangePasswordOutcome::fail("invalid_password", "新密码至少 8 位"));
+        return Ok(ChangePasswordOutcome::fail(
+            "invalid_password",
+            "新密码至少 8 位",
+        ));
     }
     if old_password == new_password {
         return Ok(ChangePasswordOutcome::fail(

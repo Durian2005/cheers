@@ -83,11 +83,7 @@ pub fn spawn_forwarder(
 
                     // 登录后主动补发：对方「本来就在线」时没有 presence 事件可等，
                     // 队列里那些消息会一直挂着，用户看到的是"发了但对面没收到"。
-                    resume_queued_sends(
-                        Arc::clone(&session),
-                        Arc::clone(&profile),
-                        hub.clone(),
-                    );
+                    resume_queued_sends(Arc::clone(&session), Arc::clone(&profile), hub.clone());
 
                     app.emit(
                         "auth:login_result",
@@ -442,7 +438,9 @@ fn reconnect_for_queue(
                         // attach 成功会自动补发该会话的队列。
                         Ok(_) => {}
                         Err(err) => {
-                            eprintln!("[cheers] 断链重连失败（保留队列待下次触发）：peer={peer} {err}");
+                            eprintln!(
+                                "[cheers] 断链重连失败（保留队列待下次触发）：peer={peer} {err}"
+                            );
                         }
                     }
                     return;

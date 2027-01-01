@@ -88,7 +88,10 @@ fn 登录校验_正例通过() {
 fn 登录校验_账号为空不发网络() {
     // 编号由服务端分配，客户端不再按"3–20 位字母数字"卡格式；这里只剩"必须填"。
     assert_eq!(validate_login("", "longenough1"), Some("invalid_account"));
-    assert_eq!(validate_login("   ", "longenough1"), Some("invalid_account"));
+    assert_eq!(
+        validate_login("   ", "longenough1"),
+        Some("invalid_account")
+    );
 
     // 编号形态与小写抄写都放行（归一化在 auth_login 里做）
     assert_eq!(validate_login("U-2026-0001", "longenough1"), None);
@@ -134,10 +137,7 @@ fn 注册校验_昵称规则与服务端一致() {
         Some("invalid_nickname")
     );
     // trim 后非空即合法
-    assert_eq!(
-        validate_registration("longenough1", " 演示甲 "),
-        None
-    );
+    assert_eq!(validate_registration("longenough1", " 演示甲 "), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,19 +297,21 @@ async fn 注册_取号返回1008_直接带存储错误码且不发REGISTER帧() 
             message: Some("服务存储暂不可用，请稍后重试".to_owned()),
         });
         let body = fail.encode().expect("编码失败");
-        write_frame(&mut stream, Header::new(fail.ty(), body.len() as u32), &body)
-            .await
-            .expect("写应答失败");
-
-        // 客户端若在 1s 内还发来第二帧（REGISTER），说明它拿空 username 继续派生了。
-        let extra = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            read_frame(&mut stream),
+        write_frame(
+            &mut stream,
+            Header::new(fail.ty(), body.len() as u32),
+            &body,
         )
         .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some();
+        .expect("写应答失败");
+
+        // 客户端若在 1s 内还发来第二帧（REGISTER），说明它拿空 username 继续派生了。
+        let extra =
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut stream))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some();
         let _ = extra_tx.send(extra);
     });
 
