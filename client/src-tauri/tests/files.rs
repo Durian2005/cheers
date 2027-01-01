@@ -11,7 +11,7 @@
 //! 4. 超限：200 MB 上限在选择时就拒，不产生任何消息；
 //! 5. 文件名净化：对端报来的恶意名字落盘时必须还在数据目录里。
 //!
-//! MongoDB 不可用时跳过（CI 口径），理由与 `chat.rs` 相同。
+//! MongoDB 不可用时跳过（理由与 `chat.rs` 相同）；CI 设 `PEERLINE_REQUIRE_MONGO=1` 时改为硬失败。
 
 // 中文用例名不满足 snake_case：测试专用，模块级放行。
 #![allow(non_snake_case)]
@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use common::TempDir;
+use common::{test_store, TempDir};
 use peerline_client_lib::config;
 use peerline_client_lib::net::file::{digest_hex, sha256_of_file, CHUNK_SIZE};
 use peerline_client_lib::net::p2p::{
@@ -46,14 +46,6 @@ fn ensure_files_dir() -> &'static TempDir {
         std::env::set_var("PEERLINE_FILES_DIR", dir.0.to_string_lossy().to_string());
         dir
     })
-}
-
-async fn test_store(tag: &str) -> Option<LocalStore> {
-    let db = format!("im_client_test_{tag}");
-    let store = LocalStore::connect(&config::mongo_uri(), &db).await.ok()?;
-    store.drop_database().await.ok()?;
-    store.ensure_indexes().await.ok()?;
-    Some(store)
 }
 
 struct NullResolver(Option<String>);

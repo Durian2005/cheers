@@ -1,7 +1,7 @@
 //! 删除聊天记录（本机副本）验收：单条 / 整个会话 / 全部清空。
 //!
 //! 用**真 MongoDB**：删除的语义全在"库里剩下什么"，假 store 只能验证函数被调用过。
-//! MongoDB 不可用时跳过而不是失败（与 chat.rs 同口径，CI 上没有 mongod）。
+//! MongoDB 不可用时跳过而不是失败（与 chat.rs 同口径）；CI 设 `PEERLINE_REQUIRE_MONGO=1` 时改为硬失败。
 //!
 //! 三个必须守住的性质：
 //! 1. 删单条后 **会话摘要跟着重算**——否则列表继续显示已删内容，等于没删；
@@ -13,18 +13,8 @@
 
 mod common;
 
-use peerline_client_lib::config;
+use common::test_store;
 use peerline_client_lib::store::local::StoredMessage;
-use peerline_client_lib::store::LocalStore;
-
-/// 每个用例一个独立库，跑完即弃。
-async fn test_store(tag: &str) -> Option<LocalStore> {
-    let db = format!("im_client_test_del_{tag}");
-    let store = LocalStore::connect(&config::mongo_uri(), &db).await.ok()?;
-    store.drop_database().await.ok()?;
-    store.ensure_indexes().await.ok()?;
-    Some(store)
-}
 
 fn text(msg_id: &str, conv_id: &str, content: &str, ts: i64) -> StoredMessage {
     StoredMessage {

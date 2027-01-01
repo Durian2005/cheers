@@ -3,8 +3,9 @@
 //! 全部用**真 TLS + 真 MongoDB**：这几条路径的价值就在"跨进程真的写出去了"，
 //! 用假 store 只能证明函数被调用过，证明不了消息真的到了对面、真的落了库。
 //!
-//! MongoDB 不可用时**跳过**而不是失败：CI 上没有 mongod，把"环境缺依赖"报成
-//! "功能坏了"，久了就没人看 CI 了。
+//! MongoDB 不可用时**跳过**而不是失败：CI 上把"环境缺依赖"报成
+//! "功能坏了"，久了就没人看 CI 了。但 CI 设了 `PEERLINE_REQUIRE_MONGO=1`，
+//! 此时跳过会变成硬失败——CI 的绿灯必须建立在用例真实执行之上。
 
 // 中文用例名不满足 snake_case：测试专用，模块级放行。
 #![allow(non_snake_case)]
@@ -16,8 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::TempDir;
-use peerline_client_lib::config;
+use common::{test_store, TempDir};
 use peerline_client_lib::net::p2p::{
     connect_peer, P2pEvent, P2pListener, PeerDirectory, PeerEndpointInfo, PeerResolver,
     ResolveError, ResolveResult, SelfProfile,
@@ -27,22 +27,6 @@ use peerline_client_lib::store::local::{MessageStatus, StoredMessage};
 use peerline_client_lib::store::LocalStore;
 use peerline_protocol::identity::Identity;
 use tokio::sync::{mpsc, watch, RwLock};
-
-/// 连一个测试专用库。MongoDB 不可用返回 `None`，调用方跳过用例。
-///
-/// 每个用例一个独立库名：并行跑时共用一个库会互相看到对方的消息，
-/// 而症状是"偶尔多出一条"，最难查。
-async fn test_store(tag: &str) -> Option<LocalStore> {
-    let db = format!("im_client_test_{tag}");
-    let store = LocalStore::connect(&config::mongo_uri(), &db).await.ok()?;
-
-    // 先清库再建索引：库名固定，不清就会读到上一轮留下的消息，
-    // 症状是"断言里的条数多出来几条"，而代码本身没错。
-    store.drop_database().await.ok()?;
-    store.ensure_indexes().await.ok()?;
-
-    Some(store)
-}
 
 struct NullResolver(Option<String>);
 

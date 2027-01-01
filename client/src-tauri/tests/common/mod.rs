@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use peerline_client_lib::config;
+use peerline_client_lib::store::LocalStore;
 use peerline_protocol::identity::Identity;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
@@ -82,4 +84,41 @@ pub fn server_config(identity: &Identity) -> Arc<ServerConfig> {
         .expect("服务端证书与私钥不匹配");
 
     Arc::new(config)
+}
+
+/// 连接测试专用库：先清库再建索引，避免上一轮的遗留数据改变断言。
+///
+/// 每个用例一个独立库名：测试并行跑，共用一个库会互相看见对方的消息，
+/// 症状是"偶尔多出一条"，最难查。
+///
+/// MongoDB 不可用时默认返回 `None`，由调用方跳过——本机没起 mongod 时，
+/// 把"环境缺依赖"报成"功能坏了"会让测试跑不下去。
+/// 但设了 `PEERLINE_REQUIRE_MONGO=1` 就改成 **直接 panic**：CI 会设这个变量，
+/// 这样 runner 上 Mongo 万一没起来，失败发生在测试里而不是被"跳过"掩盖成假绿。
+pub async fn test_store(tag: &str) -> Option<LocalStore> {
+    let db = format!("im_client_test_{tag}");
+    let uri = config::mongo_uri();
+
+    let store = match LocalStore::connect(&uri, &db).await {
+        Ok(store) => store,
+        Err(err) => return mongo_unavailable(&uri, format!("连接失败：{err}")),
+    };
+    if let Err(err) = store.drop_database().await {
+        return mongo_unavailable(&uri, format!("清库失败：{err}"));
+    }
+    if let Err(err) = store.ensure_indexes().await {
+        return mongo_unavailable(&uri, format!("建索引失败：{err}"));
+    }
+
+    Some(store)
+}
+
+/// 按 `PEERLINE_REQUIRE_MONGO` 决定：允许跳过（返回 `None`）还是硬失败（panic）。
+fn mongo_unavailable(uri: &str, detail: String) -> Option<LocalStore> {
+    if std::env::var("PEERLINE_REQUIRE_MONGO").as_deref() == Ok("1") {
+        panic!(
+            "MongoDB 不可用（{uri}）：{detail}——PEERLINE_REQUIRE_MONGO=1 要求集成用例必须真实运行"
+        );
+    }
+    None
 }

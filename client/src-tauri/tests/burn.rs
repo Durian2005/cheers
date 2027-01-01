@@ -5,22 +5,15 @@
 //! 它们都发生在落库层，跟网络无关。
 //!
 //! 走真 MongoDB；不可用时跳过（与 `chat.rs` 同一口径：环境缺依赖不算功能坏）。
+//! CI 会设 `PEERLINE_REQUIRE_MONGO=1` 把跳过变成硬失败，保证用例真的跑了。
 
 #![allow(non_snake_case)]
 
-use peerline_client_lib::config;
+mod common;
+
+use common::test_store;
 use peerline_client_lib::crypto;
 use peerline_client_lib::store::local::{BurnMeta, EncBlob, MessageStatus, StoredMessage};
-use peerline_client_lib::store::LocalStore;
-
-/// 连一个测试专用库（每用例独立库名，跑完即清）。
-async fn test_store(tag: &str) -> Option<LocalStore> {
-    let db = format!("im_client_test_burn_{tag}");
-    let store = LocalStore::connect(&config::mongo_uri(), &db).await.ok()?;
-    store.drop_database().await.ok()?;
-    store.ensure_indexes().await.ok()?;
-    Some(store)
-}
 
 /// 按接收方的落库形态造一条闪照：`content` 空、密文进 `enc`。
 fn sealed_message(msg_id: &str, plain: &str) -> StoredMessage {
