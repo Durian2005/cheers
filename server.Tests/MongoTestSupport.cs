@@ -10,7 +10,8 @@ internal static class MongoTestSupport
 {
     /// <summary>
     /// 探活并返回 Database。不可达时直接红并给出原因——这些用例打 Category=Integration，
-    /// CI（runner 无 Mongo）按 filter 排除，本地验收必须跑；静默跳过是假绿，比红更危险。
+    /// CI 与本地都要求 MongoDB 可达（CI 由 start-mongodb action 拉起 runner 预装的服务）；
+    /// 静默跳过是假绿，比红更危险。
     /// </summary>
     public static async Task<Database> RequireMongoAsync()
     {

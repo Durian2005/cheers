@@ -1,0 +1,43 @@
+# 拉起 GitHub runner（windows-2025）预装的 MongoDB 服务，等到 127.0.0.1:27017 可连才返回。
+#
+# 为什么自己起而不是用 services: 容器语法：
+#   services 只在 Linux runner 上支持，本项目的 CI 必须全跑 Windows
+#   （服务端依赖 Schannel、客户端依赖 WebView2，Linux 上绿是假信号）。
+#   windows-2025 镜像预装了 MongoDB 7，但服务默认 Stopped 且启动类型是 Disabled，
+#   所以要先放开启动类型再 Start-Service。
+#
+# 为什么轮询 TCP 而不是 Start-Service 后直接开测：
+#   服务状态变成 Running 时端口未必已监听；固定 sleep 既慢又靠运气。
+#   轮询 27017 最多 60 秒，超时即失败并打印服务状态，失败原因留在日志里。
+name: 启动 MongoDB
+description: 拉起 runner 预装的 MongoDB 服务并等待 27017 就绪
+
+runs:
+  using: composite
+  steps:
+    - name: 启动 MongoDB 并等待就绪
+      shell: pwsh
+      run: |
+        $svc = Get-Service -Name MongoDB -ErrorAction SilentlyContinue
+        if (-not $svc) {
+          Write-Host "::error::runner 上找不到名为 MongoDB 的服务（windows-2025 镜像应预装 MongoDB）"
+          exit 1
+        }
+        Set-Service -Name MongoDB -StartupType Manual
+        Start-Service -Name MongoDB
+
+        $deadline = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $deadline) {
+          try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $client.Connect('127.0.0.1', 27017)
+            $client.Close()
+            Write-Host "MongoDB 已就绪：127.0.0.1:27017"
+            exit 0
+          } catch {
+            Start-Sleep -Milliseconds 500
+          }
+        }
+        Write-Host "::error::MongoDB 未在 60 秒内监听 127.0.0.1:27017"
+        Get-Service -Name MongoDB | Format-List Name, Status
+        exit 1

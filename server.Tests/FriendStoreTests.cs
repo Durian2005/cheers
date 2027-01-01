@@ -10,7 +10,7 @@ namespace Peerline.Server.Tests;
 /// 好友存储真库验证：关系批量标注、搜索排序、正则转义。
 /// </summary>
 /// <remarks>
-/// 打 Category=Integration（CI 无 Mongo，按 filter 排除；本地验收必跑）。
+/// 打 Category=Integration：CI 的服务端 job 会先拉起 MongoDB 再全量跑，本地也必须跑。
 /// 每条用例自建随机 userId 并在 finally 里删干净，不污染演示库。
 /// </remarks>
 [Trait("Category", "Integration")]

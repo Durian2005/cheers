@@ -6,8 +6,9 @@ namespace Peerline.Server.Tests;
 
 /// <summary>
 /// MongoUserStore 集成测试：打本机真库，与 scripts/init-db.js 建出的索引对拍。
-/// 打 <c>Category=Integration</c> 标记：CI 的服务端 job 用 --filter 排除（runner 上没有 Mongo），
-/// 本地验收必须跑。库不可达时这些用例直接红并给出原因，不做静默跳过——假绿比红更危险。
+/// 打 <c>Category=Integration</c> 标记：CI 的服务端 job 会先拉起 runner 预装的 MongoDB，
+/// 再全量跑（不再用 --filter 排除）。本地验收同样必须跑。库不可达时这些用例直接红并给出原因，
+/// 不做静默跳过——假绿比红更危险。
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class UserStoreTests

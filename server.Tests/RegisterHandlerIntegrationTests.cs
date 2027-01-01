@@ -9,7 +9,7 @@ namespace Peerline.Server.Tests;
 
 /// <summary>
 /// 注册处理真库冒烟：handler 接 MongoUserStore，落库值必须是二次哈希格式。
-/// 打 Category=Integration，CI 过滤、本地必跑（口径同 UserStoreTests）。
+/// 打 Category=Integration：CI 与本地都在有 MongoDB 的环境下必跑（口径同 UserStoreTests）。
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class RegisterHandlerIntegrationTests

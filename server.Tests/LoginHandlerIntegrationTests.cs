@@ -9,7 +9,7 @@ namespace Peerline.Server.Tests;
 /// <summary>
 /// 登录处理真库冒烟。核心是演示账号端到端证据：C# 复算的客户端派生串（T1.0 的确定性盐方案）
 /// 对真库里的落库值（T1.0 重播种的常量）验证通过——任何一侧哈希参数漂移这条都会红。
-/// 打 Category=Integration，CI 过滤、本地必跑。
+/// 打 Category=Integration：CI 与本地都在有 MongoDB 的环境下必跑（CI 由 start-mongodb 拉起）。
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class LoginHandlerIntegrationTests
