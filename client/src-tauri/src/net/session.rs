@@ -36,8 +36,8 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::time::timeout;
 
 use peerline_protocol::msg::{
-    Ack, FileAccept, FileChunkHeader, FileDone, FileError, FileOffer, FileReject, P2pMsg, Read,
-    Text, Typing, FILE_CHUNK,
+    Ack, Empty, FileAccept, FileChunkHeader, FileDone, FileError, FileOffer, FileReject, P2pMsg,
+    Read, Text, Typing, FILE_CHUNK,
 };
 
 use super::p2p::{should_keep, P2pInbound, P2pSession, P2pWriter, Role, SelfProfile};
@@ -58,6 +58,46 @@ pub const MAX_QUEUED: u64 = 500;
 
 /// 等 `ACK` 的超时。
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// P2P 空闲多久后发 `PING`（协议 §4.6）。
+///
+/// 比控制通道的 90s 短：P2P 连接没有服务端保活，NAT 映射老化 / 睡眠唤醒留下的
+/// 半开连接只能靠两端自己探测发现。
+pub const P2P_HEARTBEAT_AFTER: Duration = Duration::from_secs(30);
+
+/// 发出 `PING` 后等应答的宽限（协议 §4.6）。期间收到**任何**入站帧都算对端还活着。
+pub const P2P_HEARTBEAT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 连续无应答达到这个次数判死链（协议 §4.6）：30 + 10 + 10，最坏约 50s 发现半开连接。
+pub const P2P_HEARTBEAT_MAX_MISSES: u32 = 2;
+
+/// 心跳帧的写入上限。`PING` 只有约 10 字节，10s 还写不进去说明写端已被堵死
+/// （对端 TCP 窗口不消费，或慢速文件块长期占着写锁），链路已不可用。
+const P2P_HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// P2P 心跳参数（协议 §4.6）。
+///
+/// 默认值就是线上的三个常量；做成字段是为了让测试注入毫秒级周期——
+/// 一条"50 秒才判死"的用例没人愿意等，也没必要。
+#[derive(Debug, Clone, Copy)]
+pub struct HeartbeatConfig {
+    /// 连续多久没有入站帧就发 `PING`。
+    pub after: Duration,
+    /// 发出 `PING` 后等多久算一次无应答。
+    pub response_timeout: Duration,
+    /// 连续多少次无应答判死链。
+    pub max_misses: u32,
+}
+
+impl Default for HeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            after: P2P_HEARTBEAT_AFTER,
+            response_timeout: P2P_HEARTBEAT_RESPONSE_TIMEOUT,
+            max_misses: P2P_HEARTBEAT_MAX_MISSES,
+        }
+    }
+}
 
 /// 队列里一次取多少条补发。取太多会让"中途断线"时已标记的状态过于乐观。
 const FLUSH_BATCH: i64 = 50;
@@ -442,6 +482,8 @@ pub struct P2pHub {
     receiving: Arc<Mutex<HashMap<FileKey, RecvContext>>>,
     /// 已取消传输的墓碑：取消后迟到的块静默丢弃，不回协议违规吓对端。
     canceled_keys: Arc<Mutex<HashSet<FileKey>>>,
+    /// 每条 P2P 连接的读循环自带心跳，参数在这里统一注入（协议 §4.6）。
+    heartbeat: HeartbeatConfig,
     events: mpsc::UnboundedSender<MsgEvent>,
 }
 
@@ -464,6 +506,7 @@ impl P2pHub {
             incoming: Arc::new(Mutex::new(HashMap::new())),
             receiving: Arc::new(Mutex::new(HashMap::new())),
             canceled_keys: Arc::new(Mutex::new(HashSet::new())),
+            heartbeat: HeartbeatConfig::default(),
             events,
         }
     }
@@ -643,29 +686,85 @@ impl P2pHub {
             );
         }
 
-        // 读任务：负责收文本、回 ACK、唤醒等 ACK 的发送方、推进文件传输。
+        // 读任务：负责收文本、回 ACK、唤醒等 ACK 的发送方、推进文件传输，
+        // 以及空闲时发 `PING` 探测半开连接（协议 §4.6）。
         let hub = self.clone();
         let read_peer = peer_id.clone();
         tokio::spawn(async move {
+            let hb = hub.heartbeat;
+            // `misses`：连续几次 `PING` 没等到任何入站帧；`next_check`：下次检查时刻。
+            let mut misses: u32 = 0;
+            let mut next_check = Instant::now() + hb.after;
+
             loop {
-                match reader.recv().await {
-                    Ok(Some(P2pInbound::Message(msg))) => {
-                        // BYE 是对端明确告别：立刻跳出读循环走摘链收尾，不再多等一次 TCP EOF。
-                        let is_bye = matches!(msg, P2pMsg::Bye(_));
-                        hub.handle_inbound(&read_peer, msg, &writer).await;
-                        if is_bye {
+                // 与 `ctrl_session` 同一套写法：`recv` 挂进 select，定时分支只在空闲到点时触发。
+                // `recv` 本身不可取消——若恰好在读半帧时被超时分支打断，流会错位；
+                // 但这要求对端发半个帧后整整一个空闲周期不出声（或链路半开），此时连接本就该死，
+                // 错位后会解出非法帧并按断链收尾，fail-closed。
+                tokio::select! {
+                    frame = reader.recv() => match frame {
+                        Ok(Some(P2pInbound::Message(msg))) => {
+                            // 任何入站帧都证明链路活着：清零计数、重新开始空闲计时。
+                            misses = 0;
+                            next_check = Instant::now() + hb.after;
+
+                            // BYE 是对端明确告别：立刻跳出读循环走摘链收尾，不再多等一次 TCP EOF。
+                            let is_bye = matches!(msg, P2pMsg::Bye(_));
+                            hub.handle_inbound(&read_peer, msg, &writer).await;
+                            if is_bye {
+                                break;
+                            }
+                        }
+                        Ok(Some(P2pInbound::Chunk { header, data })) => {
+                            misses = 0;
+                            next_check = Instant::now() + hb.after;
+                            hub.handle_inbound_chunk(&read_peer, header, data).await;
+                        }
+                        // 未知 type：向前兼容，继续读；帧本身仍算活着的证明。
+                        Ok(None) => {
+                            misses = 0;
+                            next_check = Instant::now() + hb.after;
+                        }
+                        // 对端关闭或链路出错：这条连接作废。
+                        Err(err) => {
+                            eprintln!("[cheers] P2P 读循环结束（{read_peer}）：{err}");
                             break;
                         }
-                    }
-                    Ok(Some(P2pInbound::Chunk { header, data })) => {
-                        hub.handle_inbound_chunk(&read_peer, header, data).await
-                    }
-                    // 未知 type：向前兼容，继续读。
-                    Ok(None) => continue,
-                    // 对端关闭或链路出错：这条连接作废。
-                    Err(err) => {
-                        eprintln!("[cheers] P2P 读循环结束（{read_peer}）：{err}");
-                        break;
+                    },
+
+                    _ = tokio::time::sleep_until(next_check.into()) => {
+                        // 连续 `max_misses` 次探测都没换来任何入站帧：半开连接，按死链摘除。
+                        // 摘链后的收尾（唤醒 ACK 等待者、广播 LinkLost、触发重连补发）
+                        // 与读错误完全同一条路径，见本任务末尾。
+                        if misses >= hb.max_misses {
+                            eprintln!(
+                                "[cheers] P2P 心跳超时（{read_peer}）：连续 {misses} 次探测无应答，按死链摘除"
+                            );
+                            break;
+                        }
+
+                        let ping = P2pMsg::Ping(Empty {});
+                        // 写端带超时：文件上传时 `writer` 被分块发送占用，不能让读循环堵在锁上。
+                        // 写失败 / 写不进去都按死链收尾——连 10 字节的 PING 都送不出去，链路已不可用。
+                        match timeout(P2P_HEARTBEAT_WRITE_TIMEOUT, async {
+                            writer.lock().await.send(&ping).await
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                eprintln!("[cheers] P2P 心跳发送失败（{read_peer}）：{err}");
+                                break;
+                            }
+                            Err(_) => {
+                                eprintln!("[cheers] P2P 心跳写入超时（{read_peer}），按死链摘除");
+                                break;
+                            }
+                        }
+
+                        misses += 1;
+                        // 发完 PING 只等一个应答宽限，不再等完整空闲周期。
+                        next_check = Instant::now() + hb.response_timeout;
                     }
                 }
             }
@@ -890,7 +989,29 @@ impl P2pHub {
                 }
             }
 
-            // FileChunk 走二进制分流（P2pInbound::Chunk），到不了这里。
+            // 心跳（协议 §4.6）：收到 `PING` 立即回 `PONG`。
+            // "链路还活着"已由读循环在收到任何入站帧时重置计时，这里只回帧——
+            // 不落库、不进 UI、不回 ACK、不参与去重。
+            P2pMsg::Ping(_) => {
+                let pong = P2pMsg::Pong(Empty {});
+                match timeout(P2P_HEARTBEAT_WRITE_TIMEOUT, async {
+                    writer.lock().await.send(&pong).await
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("[cheers] 回 PONG 失败（{peer_id}）：{err}"),
+                    // 写端被占住超过上限：不回帧即可，读循环的下一次心跳检查会兜底。
+                    Err(_) => {
+                        eprintln!("[cheers] 回 PONG 写入超时（{peer_id}），由心跳检查兜底");
+                    }
+                }
+            }
+
+            // `PONG` 只用于重置心跳计时（读循环已统一处理），这里不需要做任何事。
+            P2pMsg::Pong(_) => {}
+
+            // FileChunk 走二进制分流（`P2pInbound::Chunk`），到不了这里。
             // 其余未知类型静默丢弃。
             _ => {}
         }
@@ -3013,6 +3134,21 @@ mod tests {
         (hub, rx)
     }
 
+    /// 带短周期心跳的 hub：默认的 30s/10s 让心跳用例变成慢测试，这里按毫秒注入（协议 §4.6）。
+    fn hub_with_heartbeat(
+        after: Duration,
+        response_timeout: Duration,
+        max_misses: u32,
+    ) -> (P2pHub, mpsc::UnboundedReceiver<MsgEvent>) {
+        let (mut hub, rx) = bare_hub();
+        hub.heartbeat = HeartbeatConfig {
+            after,
+            response_timeout,
+            max_misses,
+        };
+        (hub, rx)
+    }
+
     async fn wait_pending(hub: &P2pHub, msg_id: &str) {
         timeout(Duration::from_secs(2), async {
             while !hub.pending.lock().await.contains_key(msg_id) {
@@ -3208,5 +3344,193 @@ mod tests {
             }
         }
         assert!(saw_link_lost, "BYE 摘链后应广播 LinkLost");
+    }
+
+    #[tokio::test]
+    async fn 心跳_PING得到PONG时保持在线且不广播LinkLost() {
+        let (hub, mut rx) =
+            hub_with_heartbeat(Duration::from_millis(60), Duration::from_millis(60), 2);
+        let mut bob = start_bob().await;
+        let (alice, mut bob_session) = connect_pair(&mut bob).await;
+        hub.attach(alice).await;
+
+        // 对端像真实客户端一样回 PONG，并统计被探测了几次。
+        let pings = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pings_seen = Arc::clone(&pings);
+        let responder = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_secs(2), bob_session.recv()).await {
+                    Ok(Ok(Some(P2pMsg::Ping(_)))) => {
+                        pings_seen.fetch_add(1, Ordering::SeqCst);
+                        if bob_session.send(&P2pMsg::Pong(Empty {})).await.is_err() {
+                            break;
+                        }
+                    }
+                    // 心跳之外不该有别的帧；真收到也不影响本用例（保持应答循环）。
+                    Ok(Ok(Some(_))) => {}
+                    _ => break,
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(hub.is_online("bob").await, "对端正常回 PONG 时不应摘链");
+        assert!(
+            pings.load(Ordering::SeqCst) >= 2,
+            "空闲超过阈值后应反复发出 PING 并被应答，实际 {} 次",
+            pings.load(Ordering::SeqCst)
+        );
+
+        // 在停掉对端应答之前检查事件流：正常应答期间不该出现 LinkLost。
+        // （abort 之后对端 socket 关闭，摘链广播 LinkLost 是预期行为，不能算进断言。）
+        let mut saw_link_lost = false;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(150), rx.recv()).await {
+            if matches!(event, MsgEvent::LinkLost { .. }) {
+                saw_link_lost = true;
+            }
+        }
+        assert!(!saw_link_lost, "正常应答的链路不应广播 LinkLost");
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn 心跳_连续两次无应答摘链并让在途文本退回queued() {
+        let (hub, mut rx) =
+            hub_with_heartbeat(Duration::from_millis(50), Duration::from_millis(50), 2);
+        let mut bob = start_bob().await;
+        // 对端连接**一直不关**：模拟半开——TCP 没断、读端不再有任何回应。
+        let (alice, _bob_session) = connect_pair(&mut bob).await;
+        hub.attach(alice).await;
+
+        // 在途文本：判死时必须被立即唤醒并退回队列（不能傻等 10s ACK 超时）。
+        let send_hub = hub.clone();
+        let task = tokio::spawn(async move {
+            send_hub
+                .send_text("bob", "半开链路里的消息", Some("m-hb".to_owned()), false)
+                .await
+        });
+        wait_pending(&hub, "m-hb").await;
+
+        let started = Instant::now();
+        timeout(Duration::from_secs(2), async {
+            while hub.is_online("bob").await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("连续两次无应答后应摘链");
+
+        // 不是第一发 PING 就判死：至少要走完「首次探测 + 一次重试」两段应答宽限。
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "判死过早：实际仅 {:?}",
+            started.elapsed()
+        );
+
+        let outcome = timeout(Duration::from_secs(2), task)
+            .await
+            .expect("心跳判死后在途发送应被立即唤醒")
+            .expect("发送任务不应 panic")
+            .expect("send_text 返回错误");
+        assert!(
+            matches!(outcome, SendOutcome::Queued { ref msg_id } if msg_id == "m-hb"),
+            "心跳判死后普通文本应退回队列，实际 {outcome:?}"
+        );
+
+        let mut saw_link_lost = false;
+        let mut saw_queued = false;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(200), rx.recv()).await {
+            match event {
+                MsgEvent::LinkLost { .. } => saw_link_lost = true,
+                MsgEvent::Status {
+                    status: MessageStatus::Queued,
+                    ..
+                } => saw_queued = true,
+                _ => {}
+            }
+        }
+        assert!(saw_link_lost, "心跳判死应广播 LinkLost 以触发重连补发");
+        assert!(saw_queued, "被中断的普通文本应广播 queued 状态");
+    }
+
+    #[tokio::test]
+    async fn 收到PING立即回PONG且不产生界面事件() {
+        // 心跳周期取默认大值：本用例只验证「收到就回」这条即时路径。
+        let (hub, mut rx) = hub_with_heartbeat(
+            P2P_HEARTBEAT_AFTER,
+            P2P_HEARTBEAT_RESPONSE_TIMEOUT,
+            P2P_HEARTBEAT_MAX_MISSES,
+        );
+        let mut bob = start_bob().await;
+        let (alice, mut bob_session) = connect_pair(&mut bob).await;
+        hub.attach(alice).await;
+
+        bob_session
+            .send(&P2pMsg::Ping(Empty {}))
+            .await
+            .expect("发 PING 失败");
+
+        let reply = timeout(Duration::from_secs(2), bob_session.recv())
+            .await
+            .expect("等 PONG 超时")
+            .expect("读 PONG 失败");
+        assert!(
+            matches!(reply, Some(P2pMsg::Pong(_))),
+            "收到 PING 必须立即回 PONG，实际 {reply:?}"
+        );
+
+        // 对端发来的 PONG 同样只重置计时：不报错、不进 UI、链路保持。
+        bob_session
+            .send(&P2pMsg::Pong(Empty {}))
+            .await
+            .expect("发 PONG 失败");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(hub.is_online("bob").await, "心跳帧不应影响链路状态");
+        assert!(
+            rx.try_recv().is_err(),
+            "心跳帧不应产生任何界面事件或落库事件"
+        );
+    }
+
+    #[tokio::test]
+    async fn 持续入站帧时不发PING也不误判断链() {
+        let (hub, mut rx) =
+            hub_with_heartbeat(Duration::from_millis(80), Duration::from_millis(40), 2);
+        let mut bob = start_bob().await;
+        let (alice, mut bob_session) = connect_pair(&mut bob).await;
+        hub.attach(alice).await;
+
+        // 每 30ms 来一条 TYPING（远小于 80ms 空闲阈值），持续约 360ms：
+        // 入站帧不断，就不该触发 PING，更不该判死。
+        for i in 0..12 {
+            bob_session
+                .send(&P2pMsg::Typing(Typing {
+                    is_typing: i % 2 == 0,
+                }))
+                .await
+                .expect("发 TYPING 失败");
+
+            // 每轮瞄一眼对端是否发来了帧：活跃期间不应被心跳探测打扰。
+            match timeout(Duration::from_millis(10), bob_session.recv()).await {
+                Err(_) => {}
+                Ok(Ok(Some(P2pMsg::Ping(_)))) => {
+                    panic!("持续有入站帧时不应发 PING")
+                }
+                Ok(other) => panic!("活跃链路不该收到其他帧：{other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(hub.is_online("bob").await, "持续有入站帧时不应判死");
+
+        let mut typing_events = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                MsgEvent::Typing { .. } => typing_events += 1,
+                MsgEvent::LinkLost { .. } => panic!("活跃链路不应广播 LinkLost"),
+                _ => {}
+            }
+        }
+        assert_eq!(typing_events, 12, "TYPING 事件应照常上抛，不受心跳影响");
     }
 }
