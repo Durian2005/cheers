@@ -40,7 +40,7 @@ public sealed class MessageCodecTests
         }
     }
 
-    /// <summary>数量断言：控制通道 1–19、50–59 反查、60–69 好友域（含 66）、70–79 账号扩展、P2P 11 种 JSON 消息。</summary>
+    /// <summary>数量断言：控制通道 1–19、50–59 反查、60–69 好友域（含 66）、70–79 账号扩展、P2P 13 种 JSON 消息（含 25/26 心跳）。</summary>
     [Fact]
     public void MessageTypeCountsMatchProtocol()
     {
@@ -50,7 +50,7 @@ public sealed class MessageCodecTests
         Assert.Equal(2, all.Count(t => (byte)t is >= 50 and <= 59));
         Assert.Equal(7, all.Count(t => (byte)t is >= 60 and <= 69));
         Assert.Equal(6, all.Count(t => (byte)t is >= 70 and <= 79));  // 70/71 资料 + 72/73 取号 + 74/75 改密码
-        Assert.Equal(11, all.Count(t => (byte)t is >= 20 and <= 49 && t != MessageType.FileChunk));
+        Assert.Equal(13, all.Count(t => (byte)t is >= 20 and <= 49 && t != MessageType.FileChunk));
     }
 
     [Fact]
@@ -76,6 +76,8 @@ public sealed class MessageCodecTests
     {
         Assert.IsType<Ping>(MessageCodec.Decode(MessageType.Ping, ReadOnlySpan<byte>.Empty));
         Assert.IsType<Pong>(MessageCodec.Decode(MessageType.Pong, ReadOnlySpan<byte>.Empty));
+        Assert.IsType<P2pPing>(MessageCodec.Decode(MessageType.P2pPing, ReadOnlySpan<byte>.Empty));
+        Assert.IsType<P2pPong>(MessageCodec.Decode(MessageType.P2pPong, ReadOnlySpan<byte>.Empty));
         Assert.IsType<FriendListReq>(MessageCodec.Decode(MessageType.FriendListReq, ReadOnlySpan<byte>.Empty));
     }
 
@@ -156,6 +158,8 @@ public sealed class MessageCodecTests
         MessageType.Ack => new Ack("m1", 1_730_000_000_000),
         MessageType.Typing => new Typing(true),
         MessageType.Read => new Read("m1"),
+        MessageType.P2pPing => new P2pPing(),
+        MessageType.P2pPong => new P2pPong(),
         MessageType.FileOffer => new FileOffer(7, "photo.png", 2048, new string('e', 64), 65536, true, "a2V5", "aXY="),
         MessageType.FileAccept => new FileAccept(7),
         MessageType.FileReject => new FileReject(7, "磁盘空间不足"),

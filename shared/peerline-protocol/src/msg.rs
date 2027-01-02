@@ -652,6 +652,10 @@ msg_set!(
         (22, "送达回执", Ack, Ack),
         (23, "正在输入", Typing, Typing),
         (24, "已读回执", Read, Read),
+        // 25/26 是 P2P 通道自己的心跳（协议 §4.6），与控制通道的 18/19 不是同一对帧：
+        // 前者两端直连互探，后者客户端向服务端报到。
+        (25, "心跳", Ping, Empty),
+        (26, "心跳应答", Pong, Empty),
         (30, "文件提议", FileOffer, FileOffer),
         (31, "同意接收", FileAccept, FileAccept),
         (32, "拒绝接收", FileReject, FileReject),
@@ -909,6 +913,8 @@ mod tests {
             P2pMsg::Read(Read {
                 msg_id: "m1".into(),
             }),
+            P2pMsg::Ping(Empty {}),
+            P2pMsg::Pong(Empty {}),
             P2pMsg::FileOffer(FileOffer {
                 file_id: 7,
                 name: "报告.pdf".into(),
@@ -964,8 +970,8 @@ mod tests {
     #[test]
     fn p2p_roundtrip_all_types() {
         let samples = p2p_samples();
-        // §4 的 JSON 消息是 11 种，第 12 种 `FILE_CHUNK` 是二进制帧。
-        assert_eq!(samples.len(), 11);
+        // §4 的 JSON 消息是 13 种（含 25/26 心跳），第 14 种 `FILE_CHUNK` 是二进制帧。
+        assert_eq!(samples.len(), 13);
         assert_eq!(samples.len(), P2pMsg::ALL_TYPES.len());
         for msg in samples {
             let body = msg.encode().unwrap();
@@ -979,8 +985,8 @@ mod tests {
         // 契约：旧版本遇到新版本的消息，应忽略而不是断开连接。
         assert!(ControlMsg::decode(99, b"{}").unwrap().is_none());
         assert!(P2pMsg::decode(200, b"{}").unwrap().is_none());
-        // 已分配但未在枚举里的编号（如 25）同样走忽略分支。
-        assert!(P2pMsg::decode(25, b"{}").unwrap().is_none());
+        // 已分配但未在枚举里的编号（如 27）同样走忽略分支。
+        assert!(P2pMsg::decode(27, b"{}").unwrap().is_none());
     }
 
     #[test]
@@ -997,6 +1003,15 @@ mod tests {
         assert_eq!(
             ControlMsg::decode(19, b"").unwrap(),
             Some(ControlMsg::Pong(Empty {}))
+        );
+        // P2P 心跳同样允许零字节 body（协议 §2.1 / §4.6）。
+        assert_eq!(
+            P2pMsg::decode(25, b"").unwrap(),
+            Some(P2pMsg::Ping(Empty {}))
+        );
+        assert_eq!(
+            P2pMsg::decode(26, b"").unwrap(),
+            Some(P2pMsg::Pong(Empty {}))
         );
         // 需要字段的消息不能因为「空」就凭空成功。
         assert!(ControlMsg::decode(1, b"").is_err());

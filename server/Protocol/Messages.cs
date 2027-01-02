@@ -584,6 +584,26 @@ public sealed record Read(
     public MessageType Type => MessageType.Read;
 }
 
+/// <summary>P2P 心跳探测（type 25，空负载，协议 §4.6）。</summary>
+/// <remarks>
+/// 与控制通道的 <see cref="Ping"/> 不是同一条链路上的帧：这一个只走客户端直连，
+/// 空闲时探测半开连接用，服务端只保证契约一致、不参与收发。
+/// </remarks>
+public sealed record P2pPing : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.P2pPing;
+}
+
+/// <summary>P2P 心跳应答（type 26，空负载，协议 §4.6）。</summary>
+public sealed record P2pPong : IMessage
+{
+    /// <inheritdoc/>
+    [JsonIgnore]
+    public MessageType Type => MessageType.P2pPong;
+}
+
 /// <summary>
 /// 文件提议。闪照图片时 <paramref name="Burn"/> 为 <c>true</c>，并带上 AES-256-GCM 的
 /// 密钥与 nonce 前缀（<paramref name="AesKey"/> / <paramref name="Iv"/>，均为 Base64）。

@@ -134,6 +134,12 @@ public enum MessageType : byte
     /// <summary>24 · 已读回执（P2P）。</summary>
     Read = 24,
 
+    /// <summary>25 · P2P 心跳探测（P2P，空负载，协议 §4.6）。</summary>
+    P2pPing = 25,
+
+    /// <summary>26 · P2P 心跳应答（P2P，空负载，协议 §4.6）。</summary>
+    P2pPong = 26,
+
     /// <summary>30 · 文件提议（P2P）。</summary>
     FileOffer = 30,
 

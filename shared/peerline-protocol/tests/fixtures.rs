@@ -128,8 +128,8 @@ fn control_fixtures_roundtrip() {
 fn p2p_fixtures_roundtrip() {
     assert_eq!(
         P2pMsg::ALL_TYPES.len(),
-        11,
-        "协议 §4 应有 11 种 JSON P2P 消息"
+        13,
+        "协议 §4 应有 13 种 JSON P2P 消息（含 25/26 心跳）"
     );
     check("p2p", P2pMsg::ALL_TYPES);
 }

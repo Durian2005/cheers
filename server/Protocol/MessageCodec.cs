@@ -81,6 +81,8 @@ public static class MessageCodec
         MessageType.Ack => Read<Ack>(body),
         MessageType.Typing => Read<Typing>(body),
         MessageType.Read => Read<Read>(body),
+        MessageType.P2pPing => Read<P2pPing>(body),
+        MessageType.P2pPong => Read<P2pPong>(body),
         MessageType.FileOffer => Read<FileOffer>(body),
         MessageType.FileAccept => Read<FileAccept>(body),
         MessageType.FileReject => Read<FileReject>(body),

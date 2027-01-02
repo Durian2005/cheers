@@ -25,8 +25,9 @@ public sealed class ContractTests
     public void ControlFixturesRoundTrip() =>
         CheckFixtures("control", new[] { (1, 19), (50, 59), (60, 69), (70, 79) }, expectedCount: 34);
 
+    /// <summary>P2P 样本：去重后的 type 数 13（含 25/26 心跳），见协议 §4。</summary>
     [Fact]
-    public void P2pFixturesRoundTrip() => CheckFixtures("p2p", new[] { (20, 49) }, expectedCount: 11);
+    public void P2pFixturesRoundTrip() => CheckFixtures("p2p", new[] { (20, 49) }, expectedCount: 13);
 
     private static void CheckFixtures(
         string directoryName,
